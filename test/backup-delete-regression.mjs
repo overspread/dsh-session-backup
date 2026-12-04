@@ -6,18 +6,20 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { apply, backupRoot, createBackup, listBackups, removeBackup, restoreBackup } from '../index.js'
 
+const eventLine = value => `${JSON.stringify({ type: 'fixture', data: value })}\n`
 const cases = []
 const test = (name, run) => cases.push({ name, run })
 
 const exists = (p) => fsstat(p).then(() => true, () => false)
 
 async function fixture(run) {
-  const home = await mkdtemp(join(tmpdir(), 'dsh-backup-regression-'))
+  const home = await realpath(await mkdtemp(join(await realpath(tmpdir()), 'dsh-backup-regression-')))
   const id = `session-${randomUUID()}`
   const dir = join(home, 'sessions', 'project', id)
   const log = join(dir, 'session.v4.jsonl')
   await mkdir(dir, { recursive: true })
-  await writeFile(log, 'original\n')
+  const initialLog = `${JSON.stringify({ type: 'session', id })}\n${eventLine('original')}`
+  await writeFile(log, initialLog)
   const routes = new Map()
   const options = { home }
   const ctx = {
@@ -48,7 +50,7 @@ async function fixture(run) {
     return data
   }
   const backups = () => listBackups(backupRoot(home))
-  try { await run({ home, id, dir, log, ctx, post, postRaw, backups, options }) }
+  try { await run({ home, id, dir, log, initialLog, ctx, post, postRaw, backups, options }) }
   finally {
     const target = await realpath(home)
     assert.ok(target.startsWith(`${await realpath(tmpdir())}/dsh-backup-regression-`))
@@ -58,11 +60,11 @@ async function fixture(run) {
 
 test('changed log: delete preflight refreshes the existing backup, preserving the latest bytes', () => fixture(async f => {
   const first = await createBackup(f.ctx, f.id, f.options)
-  await appendFile(f.log, 'new event\n')
+  await appendFile(f.log, eventLine('new event'))
   const refreshed = await createBackup(f.ctx, f.id, { ...f.options, beforeDelete: true })
   assert.equal((await f.backups()).length, 1, 'pre-delete backup must not add a second directory')
   assert.equal(refreshed.path, first.path)
-  assert.equal(await readFile(join(first.path, 'session.v4.jsonl'), 'utf8'), 'original\nnew event\n')
+  assert.equal(await readFile(join(first.path, 'session.v4.jsonl'), 'utf8'), f.initialLog + eventLine('new event'))
 }))
 
 test('simultaneous manual and pre-delete backups produce exactly one valid backup', () => fixture(async f => {
@@ -76,12 +78,14 @@ test('simultaneous manual and pre-delete backups produce exactly one valid backu
 
 test('equal-sized edits refresh bytes instead of treating the backup as identical', () => fixture(async f => {
   const first = await createBackup(f.ctx, f.id, f.options)
-  await writeFile(f.log, 'modified\n')
-  assert.equal(Buffer.byteLength('original\n'), Buffer.byteLength('modified\n'))
+  const modified = f.initialLog.replace('"original"', '"modified"')
+  await writeFile(f.log, modified)
+  assert.equal(Buffer.byteLength(f.initialLog), Buffer.byteLength(modified))
+  assert.notEqual(modified, f.initialLog, 'the edit changes content while preserving length')
   const updated = await createBackup(f.ctx, f.id, { ...f.options, beforeDelete: true })
   assert.equal(updated.updated, true)
   assert.equal((await f.backups()).length, 1)
-  assert.equal(await readFile(join(first.path, 'session.v4.jsonl'), 'utf8'), 'modified\n')
+  assert.equal(await readFile(join(first.path, 'session.v4.jsonl'), 'utf8'), modified)
 }))
 
 test('v1 backups without inventory are refreshed and keep their original path', () => fixture(async f => {
@@ -91,29 +95,29 @@ test('v1 backups without inventory are refreshed and keep their original path', 
   manifest.version = 1
   delete manifest.inventory
   await writeFile(manifestPath, JSON.stringify(manifest))
-  await appendFile(f.log, 'latest\n')
+  await appendFile(f.log, eventLine('latest'))
   const updated = await createBackup(f.ctx, f.id, { ...f.options, beforeDelete: true })
   assert.equal(updated.path, first.path)
-  assert.equal(updated.version, 2)
+  assert.equal(updated.version, 4)
   assert.equal((await f.backups()).length, 1)
-  assert.equal(await readFile(join(first.path, 'session.v4.jsonl'), 'utf8'), 'original\nlatest\n')
+  assert.equal(await readFile(join(first.path, 'session.v4.jsonl'), 'utf8'), f.initialLog + eventLine('latest'))
 }))
 
 test('cached client create requests refresh instead of creating an extra backup', () => fixture(async f => {
   await f.post('create', { sessionId: f.id })
-  await appendFile(f.log, 'after manual backup\n')
+  await appendFile(f.log, eventLine('after manual backup'))
   await f.post('create', { sessionId: f.id })
   assert.equal((await f.backups()).length, 1)
 }))
 
 test('full delete route captures stop-time events in one backup, which restores completely', () => fixture(async f => {
   await f.post('create', { sessionId: f.id })
-  await appendFile(f.log, 'new message\n')
-  f.ctx.parallel = async () => { await appendFile(f.log, 'stop completed\n') }
+  await appendFile(f.log, eventLine('new message'))
+  f.ctx.parallel = async () => { await appendFile(f.log, eventLine('stop completed')) }
   await f.post('delete', { sessionId: f.id, stopActivity: true })
   const copies = await f.backups()
   assert.equal(copies.length, 1)
-  const expected = 'original\nnew message\nstop completed\n'
+  const expected = f.initialLog + eventLine('new message') + eventLine('stop completed')
   assert.equal(await readFile(join(copies[0].path, 'session.v4.jsonl'), 'utf8'), expected)
   await restoreBackup(copies[0].path, f.options)
   assert.equal(await readFile(f.log, 'utf8'), expected)
@@ -122,17 +126,17 @@ test('full delete route captures stop-time events in one backup, which restores 
 
 test('cached-client preflight followed by deletion still produces one latest backup', () => fixture(async f => {
   await f.post('create', { sessionId: f.id })
-  await appendFile(f.log, 'changed\n')
+  await appendFile(f.log, eventLine('changed'))
   await f.post('create', { sessionId: f.id })
   await f.post('delete', { sessionId: f.id })
   const copies = await f.backups()
   assert.equal(copies.length, 1)
-  assert.equal(await readFile(join(copies[0].path, 'session.v4.jsonl'), 'utf8'), 'original\nchanged\n')
+  assert.equal(await readFile(join(copies[0].path, 'session.v4.jsonl'), 'utf8'), f.initialLog + eventLine('changed'))
 }))
 
 test('a failed replacement keeps the old backup and live session intact', () => fixture(async f => {
   const first = await createBackup(f.ctx, f.id, f.options)
-  await appendFile(f.log, 'new event\n')
+  await appendFile(f.log, eventLine('new event'))
   // A filesystem failure allocating the new copy must not erase the old one.
   const { rmdir } = await import('node:fs/promises')
   const pending = join(backupRoot(f.home), '.pending')
@@ -140,22 +144,22 @@ test('a failed replacement keeps the old backup and live session intact', () => 
   await rmdir(pending)
   await writeFile(pending, 'cannot allocate staging here')
   await assert.rejects(createBackup(f.ctx, f.id, { ...f.options, beforeDelete: true }))
-  assert.equal(await readFile(join(first.path, 'session.v4.jsonl'), 'utf8'), 'original\n')
-  assert.equal(await readFile(f.log, 'utf8'), 'original\nnew event\n')
+  assert.equal(await readFile(join(first.path, 'session.v4.jsonl'), 'utf8'), f.initialLog)
+  assert.equal(await readFile(f.log, 'utf8'), f.initialLog + eventLine('new event'))
   assert.equal((await f.backups()).length, 1)
 }))
 
 test('a backup failure in the delete route leaves the session and last good backup', () => fixture(async f => {
   const first = await createBackup(f.ctx, f.id, f.options)
-  await appendFile(f.log, 'not yet backed up\n')
+  await appendFile(f.log, eventLine('not yet backed up'))
   const { rmdir } = await import('node:fs/promises')
   const pending = join(backupRoot(f.home), '.pending')
   assert.equal(pending, join(f.home, 'backups', 'sessions', '.pending'))
   await rmdir(pending)
   await writeFile(pending, 'cannot stage')
   await assert.rejects(f.post('delete', { sessionId: f.id }), /final backup could not be saved/)
-  assert.equal(await readFile(f.log, 'utf8'), 'original\nnot yet backed up\n')
-  assert.equal(await readFile(join(first.path, 'session.v4.jsonl'), 'utf8'), 'original\n')
+  assert.equal(await readFile(f.log, 'utf8'), f.initialLog + eventLine('not yet backed up'))
+  assert.equal(await readFile(join(first.path, 'session.v4.jsonl'), 'utf8'), f.initialLog)
 }))
 
 test('filesystem deletion holds the write lease until the log is gone', () => fixture(async f => {
@@ -190,7 +194,7 @@ test('filesystem deletion holds the write lease until the log is gone', () => fi
 
 test('remove and restore cannot consume a final backup while deletion is saving it', () => fixture(async f => {
   const first = await createBackup(f.ctx, f.id, f.options)
-  await appendFile(f.log, 'final content\n')
+  await appendFile(f.log, eventLine('final content'))
   let resume
   let entered
   const barrier = new Promise(resolve => { resume = resolve })
@@ -206,7 +210,7 @@ test('remove and restore cannot consume a final backup while deletion is saving 
     await assert.rejects(restoreBackup(first.path, f.options), /being deleted/)
   } finally { resume(); await deletion }
   assert.equal((await f.backups()).length, 1)
-  assert.equal(await readFile(join(first.path, 'session.v4.jsonl'), 'utf8'), 'original\nfinal content\n')
+  assert.equal(await readFile(join(first.path, 'session.v4.jsonl'), 'utf8'), f.initialLog + eventLine('final content'))
 }))
 
 // Half-deleted residues: the log directory vanished (an earlier delete died
@@ -221,7 +225,9 @@ test('half-deleted residue (log gone, projection cache left) is cleaned, not 404
   const events = []
   f.ctx.emit = (name, id) => events.push({ name, id })
   const body = await f.post('delete', { sessionId: f.id })
-  assert.deepEqual(body.deleted, { deleted: true, alreadyGone: true }, 'residue delete reports done-not-found')
+  const { operationId, ...deleted } = body.deleted
+  assert.match(operationId, /^op-/)
+  assert.deepEqual(deleted, { deleted: true, alreadyGone: true, deletionScope: 'session' }, 'residue delete reports done-not-found')
   assert.equal(await exists(cache), false, 'projection residue removed')
   assert.deepEqual(events, [{ name: 'api-session/removed', id: f.id }], 'sidebar removal event emitted')
   assert.equal((await f.backups()).length, 0, 'nothing to copy: no backup written for a vanished log')
@@ -243,7 +249,9 @@ test('half-deleted residue with a live in-memory Session is detached and cleaned
   const events = []
   f.ctx.emit = (name, id) => events.push({ name, id })
   const body = await f.post('delete', { sessionId: f.id })
-  assert.deepEqual(body.deleted, { deleted: true, alreadyGone: true })
+  const { operationId, ...deleted } = body.deleted
+  assert.match(operationId, /^op-/)
+  assert.deepEqual(deleted, { deleted: true, alreadyGone: true, deletionScope: 'session' })
   assert.equal(detached, 1, 'live store entry detached so the id stops being visible')
   assert.deepEqual(events, [{ name: 'api-session/removed', id: f.id }], 'sidebar removal event emitted')
   assert.equal((await f.backups()).length, 0)
@@ -256,9 +264,9 @@ test('an id with no log and no residue is still refused as not found', () => fix
   assert.equal(data.error.code, 'session/not-found')
 }))
 
-// A deleted log stays deleted even if a derived cache is unavailable. The
-// response reports the warning, and idempotent retry revisits failed cleanup.
-test('cache failure reports a completed deletion with a warning and remains retryable', () => fixture(async f => {
+// A final backup protects derived caches. Its removal reports cache failures,
+// and idempotent session deletion can retry them without a log or backup.
+test('final-backup cache failure reports successful removal with a warning and remains retryable', () => fixture(async f => {
   const persistence = f.ctx.get('sessionPersistence')
   let unavailable = true
   let invalidations = 0
@@ -268,13 +276,20 @@ test('cache failure reports a completed deletion with a warning and remains retr
       ? { invalidate: async () => { invalidations += 1; if (unavailable) throw new Error('projection cache unavailable') } }
       : undefined
   const first = await f.post('delete', { sessionId: f.id })
-  assert.deepEqual(first.deleted.warnings, ['projection checkpoint'])
+  assert.equal(first.deleted.warnings, undefined)
   assert.equal(await exists(f.log), false)
+  assert.equal(invalidations, 0, 'the final backup postpones cache invalidation')
+  const [backup] = await f.backups()
+  assert.ok(backup)
+  const { removed } = await f.post('remove', { path: backup.path })
+  assert.ok(removed.warnings.includes('projection checkpoint'), 'failed deferred cache cleanup remains visible')
+  assert.equal(await exists(backup.path), false, 'cache failure does not undo or misreport backup removal')
+  assert.equal(invalidations, 1)
   unavailable = false
   const retried = await f.post('delete', { sessionId: f.id })
   assert.equal(retried.deleted.warnings, undefined)
-  assert.equal(invalidations, 2)
-  assert.equal((await f.backups()).length, 1)
+  assert.equal(invalidations, 2, 'idempotent deletion retries cache cleanup after the backup is gone')
+  assert.equal((await f.backups()).length, 0)
 }))
 
 for (const stopActivity of [false, true]) {
@@ -295,7 +310,7 @@ for (const stopActivity of [false, true]) {
     assert.equal(result.status, 500)
     assert.match(result.data.error.message, /final backup could not be saved/)
     assert.deepEqual(seen, [], 'no stop, schedule purge, workspace mutation or removal event before backup')
-    assert.equal(await readFile(f.log, 'utf8'), 'original\n')
+    assert.equal(await readFile(f.log, 'utf8'), f.initialLog)
   }))
 }
 
@@ -314,7 +329,7 @@ test('an initial persistence read error aborts without falsely deleting or unacc
   assert.equal(result.status, 500)
   assert.match(result.data.error.message, /stored state could not be read/)
   assert.deepEqual(seen, [])
-  assert.equal(await readFile(f.log, 'utf8'), 'original\n')
+  assert.equal(await readFile(f.log, 'utf8'), f.initialLog)
 }))
 
 test('an absent persistence snapshot with an existing directory is never mistaken for an orphan', () => fixture(async f => {
@@ -378,7 +393,7 @@ test('a linked backup group cannot redirect restore or removal', () => fixture(a
   await symlink(outside, group)
   await assert.rejects(restoreBackup(backup.path, f.options), { code: 'session-backup/unsafe-path' })
   await assert.rejects(removeBackup(backup.path, f.options), { code: 'session-backup/unsafe-path' })
-  assert.equal(await readFile(join(outside, backup.dirName, 'session.v4.jsonl'), 'utf8'), 'original\n')
+  assert.equal(await readFile(join(outside, backup.dirName, 'session.v4.jsonl'), 'utf8'), f.initialLog)
   assert.equal((await lstat(group)).isSymbolicLink(), true)
 }))
 
@@ -401,16 +416,28 @@ test('a changing preflight source can be stopped, but the final backup must cont
   const original = await readFile(new URL('../index.js', import.meta.url), 'utf8')
   const artifactsUrl = new URL('../artifacts.js', import.meta.url).href
   const attachmentsUrl = new URL('../attachments.js', import.meta.url).href
+  const deletionPreviewUrl = new URL('../deletion-preview.js', import.meta.url).href
+  const attachmentPayloadUrl = new URL('../attachment-payload.js', import.meta.url).href
+  const deliveredFilesUrl = new URL('../delivered-files.js', import.meta.url).href
+  const generatedFilesUrl = new URL('../generated-files.js', import.meta.url).href
+  const generatedObserverUrl = new URL('../generated-observer.js', import.meta.url).href
+  const operationsUrl = new URL('../operations.js', import.meta.url).href
   const source = original
     .replace('readdir, readFile, realpath', 'readdir, readFile as nativeReadFile, realpath')
     .replace("from './artifacts.js'", `from ${JSON.stringify(artifactsUrl)}`)
-    .replace("from './attachments.js'", `from ${JSON.stringify(attachmentsUrl)}`) + `
+    .replace("from './attachments.js'", `from ${JSON.stringify(attachmentsUrl)}`)
+    .replace("from './deletion-preview.js'", `from ${JSON.stringify(deletionPreviewUrl)}`)
+    .replace("from './attachment-payload.js'", `from ${JSON.stringify(attachmentPayloadUrl)}`)
+    .replace("from './generated-files.js'", `from ${JSON.stringify(generatedFilesUrl)}`)
+    .replace("from './generated-observer.js'", `from ${JSON.stringify(generatedObserverUrl)}`)
+    .replace("from './delivered-files.js'", `from ${JSON.stringify(deliveredFilesUrl)}`)
+    .replace("from './operations.js'", `from ${JSON.stringify(operationsUrl)}`) + `
 let appendedDuringCopy = false
 async function readFile(path, ...args) {
   const data = await nativeReadFile(path, ...args)
   if (!appendedDuringCopy && typeof path === 'string' && path.includes('/.pending/') && path.endsWith('/new/session.v4.jsonl')) {
     appendedDuringCopy = true
-    await writeFile(${JSON.stringify(f.log)}, 'running append\\n', { flag: 'a' })
+    await writeFile(${JSON.stringify(f.log)}, ${JSON.stringify(eventLine('running append'))}, { flag: 'a' })
   }
   return data
 }
@@ -418,12 +445,12 @@ async function readFile(path, ...args) {
   const isolated = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
   isolated.apply(f.ctx, { home: f.home })
   let stopped = false
-  f.ctx.parallel = async () => { stopped = true; await appendFile(f.log, 'stopped\n') }
+  f.ctx.parallel = async () => { stopped = true; await appendFile(f.log, eventLine('stopped')) }
   await f.post('delete', { sessionId: f.id, stopActivity: true })
   assert.equal(stopped, true, 'a source-changing preflight must not prevent the authorized stop')
   const copies = await f.backups()
   assert.equal(copies.length, 1)
-  assert.equal(await readFile(join(copies[0].path, 'session.v4.jsonl'), 'utf8'), 'original\nrunning append\nstopped\n')
+  assert.equal(await readFile(join(copies[0].path, 'session.v4.jsonl'), 'utf8'), f.initialLog + eventLine('running append') + eventLine('stopped'))
 }))
 
 test('legacy linked backups remain visible but cannot block healthy listing or a fresh backup', () => fixture(async f => {
@@ -456,7 +483,7 @@ for (const linkedRoot of ['backups', 'sessions']) {
     await assert.rejects(restoreBackup(backup.path, options), { code: 'session-backup/unsafe-path' })
     if (linkedRoot === 'backups') {
       await assert.rejects(removeBackup(backup.path, options), { code: 'session-backup/unsafe-path' })
-      assert.equal(await readFile(join(outside, f.id, backup.dirName, 'session.v4.jsonl'), 'utf8'), 'original\n')
+      assert.equal(await readFile(join(outside, f.id, backup.dirName, 'session.v4.jsonl'), 'utf8'), f.initialLog)
     }
   }))
 }

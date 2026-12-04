@@ -11,11 +11,12 @@
  * Runs with plain `node test/reuse-backup.mjs`.
  */
 import assert from 'node:assert/strict'
-import { appendFile, mkdir, readdir, readFile, rm, stat as fsstat, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat as fsstat, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { apply, backupRoot, createBackup, listBackups } from '../index.js'
+import { SessionArtifactStore } from '../artifacts.js'
 
 const SESSION = 'session-reuse-1'
 const PROJ = '--Users-overspread-projects-demo--'
@@ -37,10 +38,10 @@ function fail(message) {
 
 /** A temp home with one session directory holding two stable files. */
 async function makeHome() {
-  const home = join(tmpdir(), `dsh-sb-reuse-${process.pid}`)
+  const home = await realpath(await mkdtemp(join(await realpath(tmpdir()), 'dsh-sb-reuse-')))
   const dir = join(home, 'sessions', PROJ, SESSION)
   await mkdir(join(dir, 'inner'), { recursive: true })
-  await writeFile(join(dir, 'session.v4.jsonl'), '{"t":"one"}\n')
+  await writeFile(join(dir, 'session.v4.jsonl'), `${JSON.stringify({ type: 'session', id: SESSION })}\n{"t":"one"}\n`)
   await writeFile(join(dir, 'inner', 'extra.json'), '{"a":1}\n')
   return { home, dir }
 }
@@ -83,7 +84,10 @@ async function run() {
   const options = { home }
   const backups = backupRoot(home)
   try {
-    // 1. manual backup writes one directory and records the v2 inventory.
+    const store = new SessionArtifactStore(home)
+    const artifactBytes = Buffer.from([0, 255, 17, 82, 0, 128])
+    const artifact = await store.save(SESSION, 'output.bin', artifactBytes)
+    // 1. manual backup writes one directory and records log plus v4 file payload inventories.
     const first = await createBackup({}, SESSION, options)
     assert.equal(first.reused, false, 'first backup is written, not reused')
     const group = join(backups, SESSION)
@@ -95,8 +99,13 @@ async function run() {
     const digest = createHash('sha256').update(await readFile(join(dir, 'session.v4.jsonl'))).digest('hex')
     assert.ok(manifest.inventory.includes(`session.v4.jsonl:${digest}`),
       `fingerprint is a sha256 content hash (got ${JSON.stringify(manifest.inventory)})`)
-    assert.equal(manifest.version, 2, 'manifest version bumped with the inventory field')
-    ok('first backup: one directory, v2 manifest with inventory')
+    assert.equal(manifest.version, 4, 'manifest version includes separately validated generated, artifact, and attachment payloads')
+    const entry = manifest.artifactFiles.entries.find(entry => entry.id === artifact.id)
+    assert.ok(entry, 'the original artifact id is part of the backup')
+    assert.deepEqual(await readFile(join(first.path, entry.payload)), artifactBytes)
+    await store.validateBackup(SESSION, first.path, manifest.artifactFiles)
+    assert.deepEqual(manifest.generatedFiles.entries, [])
+    ok('first backup: one directory, v4 manifest with log inventory and artifact bytes')
 
     // 2. an unchanged session reuses that directory — the delete pre-flight case.
     const second = await createBackup({}, SESSION, options)
@@ -132,6 +141,23 @@ async function run() {
     assert.ok(stale !== undefined, 'the original backup is still restorable after reuse')
     assert.equal(stale.restorable, true, 'older manifest stays restorable')
     ok('older backup remains listable and restorable')
+
+    // 6. changing only registered output must not reuse a log-identical snapshot.
+    const beforeOutput = JSON.parse(await readFile(join(third.path, 'backup.json'), 'utf8'))
+    const extra = await store.save(SESSION, 'later.txt', 'output without a new log event')
+    const fourth = await createBackup({}, SESSION, options)
+    assert.equal(fourth.reused, false, 'new output invalidates reuse even when the log is unchanged')
+    assert.notEqual(fourth.path, third.path)
+    assert.equal((await readdir(group)).length, 3)
+    const afterOutput = JSON.parse(await readFile(join(fourth.path, 'backup.json'), 'utf8'))
+    assert.deepEqual(afterOutput.inventory, beforeOutput.inventory, 'only the external registered payload inventory changed')
+    assert.equal(afterOutput.artifactFiles.entries.length, 2)
+    const latest = afterOutput.artifactFiles.entries.find(entry => entry.id === extra.id)
+    assert.equal(await readFile(join(fourth.path, latest.payload), 'utf8'), 'output without a new log event')
+    const sameOutput = await createBackup({}, SESSION, options)
+    assert.equal(sameOutput.reused, true)
+    assert.equal(sameOutput.path, fourth.path)
+    ok('artifact-only changes refresh the backup and then reuse the complete v4 snapshot')
   } finally {
     await rm(home, { recursive: true, force: true })
   }

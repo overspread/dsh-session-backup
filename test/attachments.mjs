@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import * as zlib from 'node:zlib'
 import { AttachmentCleanupStore, attachmentRefs, observeAttachmentUse } from '../attachments.js'
+import { apply as applyAttachmentObserver } from '../attachment-observer.js'
 
 const PREFIX = 'dsh-attachment-tests-'
 const cases = []
@@ -339,6 +340,31 @@ test('no observer guard defers candidates without unlinking them', () => fixture
   const { id, store } = await f.candidate(item)
   assert.deepEqual(await store.cleanup(id), { removed: 0, bytes: 0, retained: 1, deferred: 1, failed: [] })
   assert.equal(await exists(item.path), true)
+}))
+
+test('an early attachment observer waits for WebServer readiness without missing backend use', () => fixture(async f => {
+  const item = await f.upload('observer before WebServer')
+  const { id, store } = await f.candidate(item)
+  const services = new Map([['attachments', backend(f.home)]])
+  const ctx = {
+    get: name => services.get(name),
+    provide: (name, service) => services.set(name, service),
+  }
+  applyAttachmentObserver(ctx)
+  const guard = services.get('attachments')[Symbol.for('dsh-session-backup.attachment-use.v1')]
+  assert.equal(services.get('sessionBackupAttachmentObserverReady'), true)
+  assert.ok(guard)
+  assert.equal(guard.early, true)
+  assert.equal(guard.webAvailable, false)
+  const candidate = { kind: 'image', sha256: item.ref.attachmentId.slice(7) }
+  assert.equal(guard.blocked(candidate), true)
+  services.set('webServer', { port: undefined })
+  assert.equal(observeAttachmentUse(ctx, f.home), guard)
+  assert.equal(guard.webAvailable, true)
+  assert.equal(guard.blocked(candidate), false)
+  const result = await store.cleanup(id, guard)
+  assert.equal(result.removed, 1)
+  assert.equal(await exists(item.path), false)
 }))
 
 test('a hot observer retains three unused candidates without failures until a backend restart', () => fixture(async f => {

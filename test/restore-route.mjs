@@ -9,10 +9,11 @@
  * Runs with plain `node test/restore-route.mjs`.
  */
 import assert from 'node:assert/strict'
-import { mkdir, rm, stat as fsstat, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, stat as fsstat, writeFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
-import { apply } from '../index.js'
+import { apply, createBackup } from '../index.js'
+import { SessionArtifactStore } from '../artifacts.js'
 
 const SESSION = 'session-restore-1'
 const PROJ = '--Users-overspread-projects-demo--'
@@ -57,7 +58,7 @@ function fakeCtx(registry) {
 
 /** One backup directory (manifest + one log file) with no live session yet. */
 async function makeHome(kind) {
-  const home = join(tmpdir(), `dsh-sb-restore-${kind}-${process.pid}`)
+  const home = await realpath(await mkdtemp(join(await realpath(tmpdir()), `dsh-sb-restore-${kind}-`)))
   const dest = join(home, 'sessions', PROJ, SESSION)
   const group = join(home, 'backups', 'sessions', SESSION)
   const backupDir = join(group, '20261021-120000-Greeting')
@@ -197,7 +198,85 @@ async function runPinRefused() {
   await rm(home.home, { recursive: true, force: true })
 }
 
+async function runV3ArtifactRestore() {
+  const parent = await realpath(tmpdir())
+  const home = await realpath(await mkdtemp(join(parent, 'dsh-sb-restore-v4-')))
+  assert.equal(dirname(home), parent)
+  assert.ok(basename(home).startsWith('dsh-sb-restore-v4-'))
+  const identity = await lstat(home)
+  const owned = async path => {
+    assert.equal(await realpath(home), home)
+    const target = resolve(path)
+    const rel = relative(home, target)
+    assert.ok(rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel), 'every mutation belongs to this fixture')
+    assert.equal(await realpath(dirname(target)), dirname(target))
+    return target
+  }
+  try {
+    const dest = join(home, 'sessions', PROJ, SESSION)
+    await mkdir(dest, { recursive: true })
+    const logContent = `${JSON.stringify({ type: 'session', id: SESSION })}\n${JSON.stringify({ type: 'fixture', data: 'restorable log' })}\n`
+    await writeFile(join(dest, 'session.v4.jsonl'), logContent)
+    const store = new SessionArtifactStore(home)
+    const bytes = Buffer.from([0, 255, 32, 126, 10, 128])
+    const artifact = await store.save(SESSION, 'original.bin', bytes)
+    let checkedBeforeAttach = false
+    const registry = {
+      async readSessionHeader(id) {
+        assert.equal(id, SESSION)
+        assert.deepEqual(await readFile(artifact.path), bytes, 'artifact bytes are restored before the session is exposed')
+        const [row] = await store.files(id)
+        assert.equal(row.id, artifact.id)
+        assert.deepEqual(row.paths, [artifact.path])
+        checkedBeforeAttach = true
+        return { cwd: WORKSPACE }
+      },
+      list: () => [{ id: 'ws-v4', path: WORKSPACE, attachSession: async id => {
+        assert.equal(id, SESSION)
+        assert.equal(checkedBeforeAttach, true)
+      } }],
+      pinSession: async id => assert.equal(id, SESSION),
+    }
+    const { ctx, routes } = fakeCtx(registry)
+    const backup = await createBackup(ctx, SESSION, { home })
+    const manifest = JSON.parse(await readFile(join(backup.path, 'backup.json'), 'utf8'))
+    assert.equal(manifest.version, 4)
+    const entry = manifest.artifactFiles.entries.find(entry => entry.id === artifact.id)
+    assert.ok(entry)
+    assert.deepEqual(await readFile(join(backup.path, entry.payload)), bytes)
+    await store.markPending(SESSION)
+    assert.equal((await store.cleanup(SESSION)).removed, 1)
+    assert.equal(await exists(artifact.path), false)
+    assert.equal(await exists(join(home, 'session-artifacts', 'registry', `${SESSION}.json`)), false)
+    await rm(await owned(dest), { recursive: true })
+    apply(ctx, { home })
+    const response = await post(routes, '/api/session.backup.restore', { path: backup.path })
+    assert.equal(response.status, 200)
+    const { restored } = await response.json()
+    assert.equal(restored.backupConsumed, true)
+    assert.equal(restored.attached, true)
+    assert.equal(restored.pinned, true)
+    assert.deepEqual(restored.artifactFiles, { restored: 1, existing: 0 })
+    assert.deepEqual(await readFile(artifact.path), bytes)
+    assert.equal(await readFile(join(dest, 'session.v4.jsonl'), 'utf8'), logContent)
+    assert.equal(await exists(join(dest, '.artifact-files')), false)
+    assert.equal(await exists(join(dest, '.generated-files')), false)
+    assert.equal(await exists(backup.path), false)
+    assert.deepEqual(await store.pending(), [])
+    ok('[v4] artifact bytes and original id/path restored before attachment; payload consumed')
+  } finally {
+    const target = await realpath(home)
+    const current = await lstat(target)
+    assert.equal(target, home)
+    assert.equal(dirname(target), parent)
+    assert.equal(current.dev, identity.dev)
+    assert.equal(current.ino, identity.ino)
+    await rm(target, { recursive: true, force: true })
+  }
+}
+
 await runUngroupedAndConsume()
 await runAttached()
 await runPinRefused()
+await runV3ArtifactRestore()
 console.log(process.exitCode ? '✗ FAIL' : '✓ all restore-route tests passed')

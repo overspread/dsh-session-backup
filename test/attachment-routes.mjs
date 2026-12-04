@@ -51,7 +51,7 @@ async function fixture(run, config = {}, options = {}) {
     const dir = join(home, 'sessions', 'fixture-project', id)
     const log = join(dir, 'session.v4.jsonl')
     await mkdir(dir, { recursive: true })
-    await writeFile(log, line({ type: 'fixture', sessionId: id }))
+    await writeFile(log, line({ type: 'session', id, cwd: workspace }))
     const record = { id, dir, log }
     records.set(id, record)
     live.set(id, { id, seq: 0 })
@@ -215,7 +215,8 @@ test('Config defaults both cleanup settings off and validates them independently
 })
 
 test('apply exposes actual routes with default-off attachment policy and separate pending lists', () => fixture(async f => {
-  assert.equal(f.routes.size, 7)
+  assert.equal(f.routes.size, 19)
+  assert.equal(f.routes.has(`${API}.delete-preview`), true)
   assert.deepEqual(await f.settings(), {
     cleanupOnDelete: false, cleanupAttachmentsOnDelete: false, editable: true, pending: [], attachmentPending: [],
   })
@@ -227,7 +228,9 @@ test('default-off deletion ignores body overrides and leaves uploads, artifacts 
   await f.attach(image)
   const artifact = await f.artifact()
   const { deleted } = await f.success('delete', { sessionId: f.id, cleanupOnDelete: true, cleanupAttachmentsOnDelete: true })
-  assert.deepEqual(deleted, { deleted: true })
+  const { operationId, ...summary } = deleted
+  assert.match(operationId, /^op-/)
+  assert.deepEqual(summary, { deleted: true, deletionScope: 'session' })
   assert.equal(await exists(f.log), false)
   assert.equal(await exists(image.path), true)
   assert.equal(await exists(artifact.path), true)
@@ -270,22 +273,43 @@ test('settings can save both flags atomically and rejects invalid values without
   assert.equal(f.entry.config.cleanupAttachmentsOnDelete, true)
 }))
 
-test('artifact-only cleanup deletes registered output while leaving uploaded attachments unqueued', () => fixture(async f => {
+test('artifact-only cleanup archives registered output and leaves uploads unqueued', () => fixture(async f => {
   const item = await f.upload()
   await f.attach(item)
   const artifact = await f.artifact()
-  const { deleted } = await f.success('delete', { sessionId: f.id, cleanupAttachmentsOnDelete: true })
-  assert.equal(deleted.cleanup.removed, 1)
+  const { deleted } = await f.success('delete', { sessionId: f.id, deletionScope: 'generated', cleanupAttachmentsOnDelete: true })
+  assert.deepEqual(deleted.cleanup, { removed: 1, bytes: artifact.bytes, retained: 0, failed: [] })
   assert.equal(Object.hasOwn(deleted, 'attachments'), false)
+  assert.equal(await exists(f.log), false)
+  assert.equal(await exists(artifact.path), false)
+  assert.equal(await exists(join(f.home, 'session-artifacts', 'registry', `${f.id}.json`)), false)
+  assert.equal(await exists(item.path), true)
+  const settings = await f.settings()
+  assert.equal(settings.cleanupOnDelete, true)
+  assert.equal(settings.cleanupAttachmentsOnDelete, false, 'a request-body override cannot enable attachment cleanup')
+  assert.deepEqual(settings.pending, [])
+  assert.deepEqual(settings.attachmentPending, [])
+  const backups = await f.backups()
+  assert.equal(backups.length, 1)
+  const manifest = JSON.parse(await readFile(join(backups[0].path, 'backup.json'), 'utf8'))
+  assert.equal(manifest.version, 4)
+  const entry = manifest.artifactFiles.entries.find(entry => entry.id === artifact.id)
+  assert.ok(entry)
+  const payload = join(backups[0].path, entry.payload)
+  assert.equal(await readFile(payload, 'utf8'), 'generated screenshot')
+  assert.deepEqual(manifest.generatedFiles.entries, [], 'uploads are not generated-file payloads')
+  const { removed } = await f.success('remove', { path: backups[0].path, deletionScope: 'generated', cleanupAttachmentsOnDelete: true })
+  assert.deepEqual(removed.cleanup, { removed: 0, bytes: 0, retained: 0, failed: [] })
+  assert.equal(Object.hasOwn(removed, 'attachments'), false, 'generated backup scope ignores an attachment boolean override')
+  assert.equal((await f.backups()).length, 0)
+  assert.equal(await exists(payload), false)
   assert.equal(await exists(artifact.path), false)
   assert.equal(await exists(item.path), true)
+  assert.deepEqual((await f.settings()).pending, [])
   assert.deepEqual((await f.settings()).attachmentPending, [])
-  const [backup] = await f.backups()
-  await f.success('remove', { path: backup.path })
-  assert.equal(await exists(item.path), true)
 }, { cleanupOnDelete: true }))
 
-test('attachment-only deletion preserves the final backup reference and reclaims only after its removal', () => fixture(async f => {
+test('all-scope deletion preserves the final upload backup reference and reclaims only after its removal', () => fixture(async f => {
   const image = await f.upload('image referenced by final backup')
   const file = await f.upload('file referenced by final backup', 'file', ['first.txt', 'second.txt'])
   const unregistered = await f.upload('unregistered original')
@@ -302,19 +326,20 @@ test('attachment-only deletion preserves the final backup reference and reclaims
     assert.equal(await exists(image.path), true)
     sawJournalBeforeRemove = true
   }
-  const { deleted } = await f.success('delete', { sessionId: f.id, cleanupAttachmentsOnDelete: false })
+  const { deleted } = await f.success('delete', { sessionId: f.id, deletionScope: 'all', cleanupAttachmentsOnDelete: false })
   assert.equal(sawJournalBeforeRemove, true)
+  assert.equal(deleted.deletionScope, 'all')
   assert.deepEqual(deleted.attachments, { removed: 0, bytes: 0, retained: 2, deferred: 0, failed: [] })
-  assert.equal(Object.hasOwn(deleted, 'cleanup'), false)
-  assert.equal(await exists(artifact.path), true)
+  assert.deepEqual(deleted.cleanup, { removed: 1, bytes: artifact.bytes, retained: 0, failed: [] })
+  assert.equal(await exists(artifact.path), false)
   assert.equal(await exists(image.path), true)
   const [backup] = await f.backups()
-  const { removed } = await f.success('remove', { path: backup.path })
+  const { removed } = await f.success('remove', { path: backup.path, deletionScope: 'attachments' })
   assert.deepEqual(removed.attachments, { removed: 2, bytes: image.bytes + file.bytes, retained: 0, deferred: 0, failed: [] })
   for (const path of [image.path, file.path, ...file.aliases]) assert.equal(await exists(path), false)
   assert.equal(await readFile(unregistered.path, 'utf8'), unregistered.data)
   assert.equal(await readFile(cache, 'utf8'), 'cached preview')
-  assert.equal(await exists(artifact.path), true)
+  assert.equal(await exists(artifact.path), false)
   assert.deepEqual((await f.settings()).attachmentPending, [])
 }, { cleanupAttachmentsOnDelete: true }))
 
@@ -325,13 +350,13 @@ test('removing one of several backup references retains the upload until the las
   await appendFile(f.log, line({ type: 'new event', seq: 1 }))
   const second = (await f.success('create', { sessionId: f.id, beforeDelete: false })).backup
   assert.notEqual(first.path, second.path)
-  await f.success('delete', { sessionId: f.id })
+  await f.success('delete', { sessionId: f.id, deletionScope: 'all' })
   assert.equal((await f.backups()).length, 2)
-  const once = (await f.success('remove', { path: first.path })).removed.attachments
+  const once = (await f.success('remove', { path: first.path, deletionScope: 'attachments' })).removed.attachments
   assert.equal(once.removed, 0)
   assert.equal(once.retained, 1)
   assert.equal(await exists(item.path), true)
-  const last = (await f.success('remove', { path: second.path })).removed.attachments
+  const last = (await f.success('remove', { path: second.path, deletionScope: 'attachments' })).removed.attachments
   assert.equal(last.removed, 1)
   assert.equal(await exists(item.path), false)
 }, { cleanupAttachmentsOnDelete: true }))
@@ -342,10 +367,10 @@ test('a fork historical reference in another workspace survives removal of the f
   const other = await f.createSession()
   const history = join(other.dir, 'forks', 'history')
   await mkdir(history, { recursive: true })
-  await writeFile(join(history, 'session.v1.jsonl'), line({ checkpoint: { request: { content: [item.ref] } } }))
-  await f.success('delete', { sessionId: f.id })
+  await writeFile(join(history, 'session.v1.jsonl'), line({ type: 'session', id: other.id, cwd: f.workspace }) + line({ checkpoint: { request: { content: [item.ref] } } }))
+  await f.success('delete', { sessionId: f.id, deletionScope: 'all' })
   const [backup] = await f.backups()
-  const removed = (await f.success('remove', { path: backup.path })).removed.attachments
+  const removed = (await f.success('remove', { path: backup.path, deletionScope: 'attachments' })).removed.attachments
   assert.equal(removed.removed, 0)
   assert.equal(removed.retained, 1)
   assert.equal(await exists(item.path), true)
@@ -357,7 +382,7 @@ test('a fork historical reference in another workspace survives removal of the f
 test('restoring consumes the backup but restored durable references protect attachments on retry', () => fixture(async f => {
   const item = await f.upload('restore receipt')
   await f.attach(item)
-  await f.success('delete', { sessionId: f.id })
+  await f.success('delete', { sessionId: f.id, deletionScope: 'all' })
   const [backup] = await f.backups()
   const { restored } = await f.success('restore', { path: backup.path })
   assert.equal(restored.sessionId, f.id)
@@ -565,13 +590,14 @@ test('a plugin remount during object verification preserves the same backend and
 test('hot activation reports three restart-protected copies without failures through delete, remove and retry', () => fixture(async f => {
   const items = [await f.upload('hot first'), await f.upload('hot second'), await f.upload('hot third', 'file')]
   for (const item of items) await f.attach(item)
-  const { deleted } = await f.success('delete', { sessionId: f.id })
+  const { deleted } = await f.success('delete', { sessionId: f.id, deletionScope: 'all' })
   assert.deepEqual(deleted.attachments, { removed: 0, bytes: 0, retained: 3, deferred: 0, failed: [] })
-  const { removed } = await f.success('remove', { path: (await f.backups())[0].path })
+  const { removed } = await f.success('remove', { path: (await f.backups())[0].path, deletionScope: 'attachments' })
   const expected = { removed: 0, bytes: 0, retained: 3, deferred: 3, restartRequired: 3, failed: [] }
   assert.deepEqual(removed.attachments, expected)
   const expectedRetry = { kind: 'attachments', sessionId: f.id, ...expected }
   assert.deepEqual(attachmentResult(await f.success('cleanup-retry', {}), f.id), expectedRetry)
+  assert.match(f.warnings.join('\n'), /attachment observer started after the Web listener/)
   f.services.set('webServer', { port: undefined })
   f.remount()
   assert.deepEqual(attachmentResult(await f.success('cleanup-retry', {}), f.id), expectedRetry, 'remount cannot discard backend protection')
@@ -632,6 +658,7 @@ test('a corrupt unrelated compressed log reports retained upload cleanup without
   assert.equal(result.removed, 0)
   assert.equal(result.retained, 1)
   assert.equal(result.failed.length, 1)
+  assert.match(f.warnings.join('\n'), /upload cleanup for .* failed in 1 item/)
   assert.equal(await exists(item.path), true)
   assert.equal(await readFile(cache, 'utf8'), 'cache content')
 }, { cleanupAttachmentsOnDelete: true }))

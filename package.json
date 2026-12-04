@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-backup",
-  "version": "0.4.5-preview.2",
+  "version": "0.4.5-preview.7",
   "description": "Backup every session before it is deleted, permanently delete sessions (spec-exact cascade: activity gate, schedule purge, log + caches, workspace accounting), batch-select sessions in the Web GUI, and restore a backup in one click",
   "keywords": [
     "deepseek-harness",
@@ -23,19 +23,26 @@
   "main": "index.js",
   "exports": {
     ".": "./index.js",
+    "./attachment-observer": "./attachment-observer.js",
     "./client": "./client.js",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
+    "operations.js",
+    "deletion-preview.js",
+    "attachment-observer.js",
     "artifacts.js",
     "attachments.js",
+    "attachment-payload.js",
+    "delivered-files.js",
+    "generated-files.js",
+    "generated-observer.js",
     "client.js",
     "cordis.patch.yml",
     "README.md",
     "README.en.md",
-    "CHANGELOG.md",
-    "scripts/build-client.mjs"
+    "CHANGELOG.md"
   ],
   "dsh": {
     "bundle": {
@@ -51,7 +58,7 @@
   },
   "scripts": {
     "build": "node scripts/build-client.mjs",
-    "test": "node test/delete-routes.mjs && node test/restore-route.mjs && node test/reuse-backup.mjs && node test/backup-delete-regression.mjs && node test/client-delete-flow.mjs && node test/artifacts.mjs && node test/cleanup-routes.mjs && node test/client-cleanup-flow.mjs && node test/attachments.mjs && node test/attachment-routes.mjs && node --test test/cleanup-concurrency.mjs"
+    "test": "node test/delete-routes.mjs && node test/restore-route.mjs && node test/reuse-backup.mjs && node test/backup-delete-regression.mjs && node test/client-delete-flow.mjs && node test/artifacts.mjs && node test/cleanup-routes.mjs && node test/client-cleanup-flow.mjs && node test/attachments.mjs && node test/attachment-routes.mjs && node --test test/operations.mjs test/backup-verification.mjs test/cleanup-concurrency.mjs test/cleanup-inventory-stores.mjs test/file-inventory-routes.mjs test/selected-file-removal.mjs test/backup-retention.mjs test/delivered-files.mjs test/delivered-file-routes.mjs test/generated-files.mjs test/artifact-backup.mjs test/generated-lifecycle.mjs test/deletion-scopes.mjs test/generated-observer.mjs test/backup-deletion-scopes.mjs test/attachment-payload.mjs test/deletion-preview.mjs test/backup-library-health.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.0.5-alpha.2"

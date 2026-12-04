@@ -10,7 +10,6 @@ import { SessionArtifactStore } from '../artifacts.js'
 
 const ROOT_PREFIX = 'dsh-cleanup-concurrency-'
 const API = '/api/session.backup'
-const LOG_CONTENT = 'fixture original log\nclosing event retained\n'
 const ARTIFACT_CONTENT = 'fixture-owned screenshot'
 
 const exists = async path => {
@@ -66,7 +65,13 @@ async function fixture(run) {
     await mkdir(home, { mode: 0o700 })
     await mkdir(workspace, { mode: 0o700 })
     await mkdir(dir, { recursive: true })
-    await writeFile(log, LOG_CONTENT, { mode: 0o600 })
+    const logContent = [
+      JSON.stringify({ type: 'session', id, cwd: workspace }),
+      JSON.stringify({ type: 'fixture', data: 'original log' }),
+      JSON.stringify({ type: 'fixture', data: 'closing event retained' }),
+      '',
+    ].join('\n')
+    await writeFile(log, logContent, { mode: 0o600 })
     const paths = {
       home,
       sessionsRoot: join(home, 'sessions'),
@@ -119,7 +124,7 @@ async function fixture(run) {
       async attachSession(sessionId) {
         assertFixtureId(sessionId)
         order.push('restore:attach')
-        assert.equal(await readFile(log, 'utf8'), LOG_CONTENT)
+        assert.equal(await readFile(log, 'utf8'), logContent)
         await state.beforeAttach?.()
         state.attaches += 1
         if (!this.sessionIds.includes(sessionId)) this.sessionIds.push(sessionId)
@@ -129,7 +134,7 @@ async function fixture(run) {
       list: () => [workspaceRecord],
       async readSessionHeader(sessionId) {
         assertFixtureId(sessionId)
-        assert.equal(await readFile(log, 'utf8'), LOG_CONTENT)
+        assert.equal(await readFile(log, 'utf8'), logContent)
         state.persisted = true
         return { id, cwd: workspace }
       },
@@ -175,7 +180,7 @@ async function fixture(run) {
       return { status: response.status, body: await response.json() }
     }
     await run({
-      root, home, workspace, id, dir, log, paths, ctx, state, persistence, sessions, registry,
+      root, home, workspace, id, dir, log, logContent, paths, ctx, state, persistence, sessions, registry,
       live, routes, services, order, warnings, request, verifyOwned, removeOwned,
       store: new SessionArtifactStore(home),
       saveArtifact: () => services.get('sessionArtifacts').save(id, 'screenshot.png', ARTIFACT_CONTENT),
@@ -189,7 +194,12 @@ async function fixture(run) {
 test('queued restore precedes delete existence checks and native removal under the actual backup group lock', { timeout: 15000 }, () => fixture(async f => {
   const artifact = await f.saveArtifact()
   const backup = await createBackup(f.ctx, f.id, f.paths)
-  assert.equal(await readFile(join(backup.path, 'session.v4.jsonl'), 'utf8'), LOG_CONTENT)
+  assert.equal(await readFile(join(backup.path, 'session.v4.jsonl'), 'utf8'), f.logContent)
+  const manifest = JSON.parse(await readFile(join(backup.path, 'backup.json'), 'utf8'))
+  assert.equal(manifest.version, 4)
+  assert.equal(await readFile(join(backup.path, manifest.artifactFiles.entries[0].payload), 'utf8'), ARTIFACT_CONTENT)
+  assert.equal((await f.store.removeSelected(f.id, [artifact.id])).removed, 1)
+  assert.equal(await exists(artifact.path), false, 'the queued restore must recover this collected artifact from its payload')
   const entered = deferred()
   const release = deferred()
   const operations = []
@@ -208,7 +218,7 @@ test('queued restore precedes delete existence checks and native removal under t
     assert.equal(await exists(artifact.path), true, 'cleanup follows native log removal')
     const copies = await listBackups(f.paths.backupRoot)
     assert.equal(copies.length, 1, 'native removal follows creation of the final backup')
-    assert.equal(await readFile(join(copies[0].path, 'session.v4.jsonl'), 'utf8'), LOG_CONTENT)
+    assert.equal(await readFile(join(copies[0].path, 'session.v4.jsonl'), 'utf8'), f.logContent)
   }
   f.sessions.flush = async session => {
     assert.equal(session.id, f.id)
@@ -226,7 +236,7 @@ test('queued restore precedes delete existence checks and native removal under t
       f.order.push('restore:completed')
       return result
     }))
-    const deleting = observe(deleteSessionCascade(f.ctx, f.id, { paths: f.paths, cleanupOnDelete: true }))
+    const deleting = observe(deleteSessionCascade(f.ctx, f.id, { paths: f.paths, deletionScope: 'generated' }))
     assert.equal(f.state.statCalls, statCallsBeforeQueue, 'delete does not classify orphaned state outside the group lock')
     assert.equal(f.state.attaches, 0)
     assert.equal(f.state.removes, 0)
@@ -238,6 +248,7 @@ test('queued restore precedes delete existence checks and native removal under t
     assert.equal(restored.value.attached, true)
     assert.equal(restored.value.pinned, true)
     assert.equal(restored.value.backupConsumed, true)
+    assert.deepEqual(restored.value.artifactFiles, { restored: 1, existing: 0 })
     assert.equal(deleted.status, 'fulfilled', deleted.reason?.stack)
     assert.equal(deleted.value.deleted, true)
     const finalBackups = await listBackups(f.paths.backupRoot)
@@ -256,19 +267,41 @@ test('queued restore precedes delete existence checks and native removal under t
     assert.ok(nextStat > afterAttach, 'delete rechecks persistence after restoration attaches')
     assert.ok(f.order.indexOf('restore:completed') < f.order.indexOf('native:remove'), 'restore completes before native deletion')
     assert.equal(await exists(f.log), false)
-    assert.equal(await exists(artifact.path), false)
+    assert.equal(await exists(artifact.path), false, 'the final verified payload allows artifact cleanup after queued deletion')
+    assert.equal(await exists(join(f.home, 'session-artifacts', 'registry', `${f.id}.json`)), false)
     assert.equal(finalBackups.length, 1, 'deletion retains its final backup after restore consumes the earlier copy')
     assert.equal(finalBackups[0].sessionId, f.id)
-    assert.equal(await readFile(join(finalBackups[0].path, 'session.v4.jsonl'), 'utf8'), LOG_CONTENT)
+    assert.equal(await readFile(join(finalBackups[0].path, 'session.v4.jsonl'), 'utf8'), f.logContent)
+    const finalManifest = JSON.parse(await readFile(join(finalBackups[0].path, 'backup.json'), 'utf8'))
+    const entry = finalManifest.artifactFiles.entries.find(entry => entry.id === artifact.id)
+    assert.ok(entry, 'queued deletion archives the original restored id again')
+    const finalPayload = join(finalBackups[0].path, entry.payload)
+    assert.equal(await readFile(finalPayload, 'utf8'), ARTIFACT_CONTENT)
+    const removal = await f.request('remove', { path: finalBackups[0].path, deletionScope: 'generated' })
+    assert.equal(removal.status, 200, JSON.stringify(removal.body))
+    assert.deepEqual(removal.body.removed.cleanup, { removed: 0, bytes: 0, retained: 0, failed: [] })
+    assert.equal(await exists(artifact.path), false)
+    assert.equal(await exists(finalPayload), false, 'removing the backup removes its last payload')
+    assert.deepEqual(await listBackups(f.paths.backupRoot), [])
   } finally {
     release.resolve()
     await Promise.all(operations) // Never remove the fixture while a queued real operation is still running.
   }
 }))
 
-test('actual restore POST tolerates a malformed pending ledger and still attaches, pins, and consumes the backup', { timeout: 15000 }, () => fixture(async f => {
+test('actual legacy restore POST tolerates a malformed optional ledger and still attaches, pins, and consumes the backup', { timeout: 15000 }, () => fixture(async f => {
   const artifact = await f.saveArtifact()
   const backup = await createBackup(f.ctx, f.id, f.paths)
+  const manifestPath = join(backup.path, 'backup.json')
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+  manifest.version = 2
+  delete manifest.artifactFiles
+  delete manifest.generatedFiles
+  for (const name of ['.artifact-files', '.generated-files']) {
+    const path = join(backup.path, name)
+    if (await exists(path)) await f.removeOwned(path, { recursive: true })
+  }
+  await writeFile(await f.verifyOwned(manifestPath), `${JSON.stringify(manifest)}\n`, { mode: 0o600 })
   await f.store.markPending(f.id)
   assert.deepEqual(await f.store.pending(), [{ sessionId: f.id, count: 1 }])
   const ledger = join(f.home, 'session-artifacts', 'registry', `${f.id}.json`)
@@ -294,10 +327,40 @@ test('actual restore POST tolerates a malformed pending ledger and still attache
   assert.equal(typeof restored.cleanupWarning, 'string')
   assert.ok(restored.cleanupWarning.trim().length > 0)
   assert.match(restored.cleanupWarning, /ledger/i)
-  assert.equal(await readFile(f.log, 'utf8'), LOG_CONTENT)
+  assert.equal(await readFile(f.log, 'utf8'), f.logContent)
   assert.equal(await readFile(artifact.path, 'utf8'), ARTIFACT_CONTENT)
   assert.equal(await readFile(ledger, 'utf8'), '{}\n', 'unsafe ledger remains untouched for review')
   assert.equal(await exists(backup.path), false)
   assert.deepEqual(await listBackups(f.paths.backupRoot), [])
+  assert.equal(f.state.removes, 0)
+}))
+
+test('v3 restore refuses a malformed artifact ledger before exposing the log or consuming payloads', { timeout: 15000 }, () => fixture(async f => {
+  const artifact = await f.saveArtifact()
+  const backup = await createBackup(f.ctx, f.id, f.paths)
+  const manifestPath = join(backup.path, 'backup.json')
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+  manifest.version = 3
+  delete manifest.attachmentFiles
+  await writeFile(await f.verifyOwned(manifestPath), `${JSON.stringify(manifest)}\n`, { mode: 0o600 })
+  const entry = manifest.artifactFiles.entries.find(entry => entry.id === artifact.id)
+  assert.ok(entry)
+  const payload = join(backup.path, entry.payload)
+  const ledger = join(f.home, 'session-artifacts', 'registry', `${f.id}.json`)
+  await f.store.markPending(f.id)
+  await writeFile(await f.verifyOwned(ledger), '{}\n', { mode: 0o600 })
+  await f.removeOwned(f.dir, { recursive: true })
+  f.state.persisted = false
+  f.live.delete(f.id)
+  const response = await f.request('restore', { path: backup.path })
+  assert.equal(response.status, 500, JSON.stringify(response.body))
+  assert.match(response.body.error.message, /ledger/i)
+  assert.equal(await exists(f.log), false)
+  assert.equal(await exists(backup.path), true)
+  assert.equal(await readFile(payload, 'utf8'), ARTIFACT_CONTENT)
+  assert.equal(await readFile(artifact.path, 'utf8'), ARTIFACT_CONTENT)
+  assert.equal(await readFile(ledger, 'utf8'), '{}\n')
+  assert.equal(f.state.attaches, 0)
+  assert.equal(f.state.pins, 0)
   assert.equal(f.state.removes, 0)
 }))

@@ -6,10 +6,10 @@
  * Every operation is a plain filesystem routine taking explicit roots, so the
  * tests drive them against a temp directory without booting a profile.
  *
- * A backup is a recursive copy of the session's own directory plus a
- * `backup.json` manifest describing what was taken. Content-addressed uploads
- * remain in the local attachment store; retained backup references protect them
- * from optional collection. Backups are not standalone attachment archives.
+ * A backup includes the session directory and verified payload copies of
+ * generated files, registered objects, and content-addressed upload attachments.
+ * `backup.json` records their integrity and original locations; old backups
+ * without upload payloads retain their original reference-only semantics.
  * Identical contents reuse a stored copy. A delete refreshes the latest backup after stopping
  * work, so a manual backup followed by deletion retains one up-to-date copy.
  *
@@ -24,11 +24,17 @@
  * both the local alpha.3 build (richer service APIs) and upstream rc.2.
  */
 import { copyFile, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { SessionArtifactStore } from './artifacts.js'
-import { AttachmentCleanupStore, observeAttachmentUse, withAttachmentReferences } from './attachments.js'
+import { SessionArtifactStore, ARTIFACT_BACKUP_DIRECTORY } from './artifacts.js'
+import { AttachmentCleanupStore, observeAttachmentUse, withAttachmentReferences, previewAttachmentFiles } from './attachments.js'
+import { createDeletionPreviewService, previewStale } from './deletion-preview.js'
+import { ATTACHMENT_BACKUP_DIRECTORY, captureAttachmentPayload, validateAttachmentPayload, restoreAttachmentPayload } from './attachment-payload.js'
+import { DeliveredFileStore } from './delivered-files.js'
+import { observeGeneratedWrites } from './generated-observer.js'
+import { GENERATED_DIRECTORY, captureGeneratedFiles, validateGeneratedFiles, restoreGeneratedFiles, writeGeneratedRestoreReceipt, cleanupGeneratedFiles, describeGeneratedFiles, inputFileReferences, readGeneratedReferences } from './generated-files.js'
+import { OperationStore } from './operations.js'
 
 export const name = 'session-backup'
 
@@ -65,9 +71,25 @@ export const inject = ['connection']
 
 /** Absolute registration path; the browser addresses the same route document-relative. */
 const API_PATH = '/api/session.backup'
+const CLEANUP_FILE_SOURCES = Object.freeze(['artifacts', 'attachments', 'delivered'])
+const cleanupRowsFingerprint = (rows, source) => {
+  const snapshot = rows.map(row => ({
+    source, id: row.id, name: row.name, kind: row.kind, bytes: row.bytes, sha256: row.sha256,
+    paths: Array.isArray(row.paths) ? [...row.paths].sort() : [], available: row.available, revision: row.revision,
+    status: row.status, readOnly: row.readOnly, reason: row.reason,
+    sourcePath: row.sourcePath, backupPath: row.backupPath,
+  })).sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)))
+  return createHash('sha256').update(JSON.stringify(snapshot)).digest('hex')
+}
+const cleanupGroupFingerprint = revisions => {
+  const empty = source => cleanupRowsFingerprint([], source)
+  if (CLEANUP_FILE_SOURCES.some(source => revisions[source] === null)) return null
+  return createHash('sha256').update(JSON.stringify(CLEANUP_FILE_SOURCES.map(source => [source, revisions[source] ?? empty(source)]))).digest('hex')
+}
 /** Manifest filename carried inside every backup directory. */
 const MANIFEST_FILE = 'backup.json'
-const MANIFEST_VERSION = 2
+const MANIFEST_VERSION = 4
+const PAYLOAD_DIRECTORIES = new Set([GENERATED_DIRECTORY, ARTIFACT_BACKUP_DIRECTORY, ATTACHMENT_BACKUP_DIRECTORY])
 /** Lease and cruft files that carry no session content. */
 const SKIP_NAMES = new Set(['session.lock', '.DS_Store'])
 /** Session ids are uuid-ish segments; anything else never reaches a path join. */
@@ -172,8 +194,8 @@ function notFound(message) {
   return failure('session-backup/not-found', message, 404)
 }
 
-function conflict(message) {
-  return failure('session-backup/conflict', message, 409)
+function conflict(message, details) {
+  return failure('session-backup/conflict', message, 409, details)
 }
 
 /** Validate an inbound session id before it is joined into a path. */
@@ -187,6 +209,25 @@ export function assertSessionId(sessionId) {
 function assertRequestPath(path) {
   if (typeof path !== 'string' || path.trim() === '') throw badRequest('path is required')
   return path
+}
+
+/** Record a boundary before changing files; after commit, keep success visible. */
+async function operationCheckpoint(options, stage, evidence = {}, committed = false) {
+  if (options?.operation === undefined) return
+  try { await options.operation.checkpoint(stage, evidence) }
+  catch (error) {
+    if (!committed) throw error
+    const warning = `Operation completed but its ${stage} checkpoint could not be saved: ${String(error?.message ?? error)}`
+    options.operationWarnings?.push(warning)
+    options.logger?.warn?.(`session-backup: ${warning}`)
+  }
+}
+
+async function fileIdentity(path) {
+  const info = await entryInfo(path)
+  if (info === undefined) return null
+  if (!info.isDirectory() || info.isSymbolicLink()) throw unsafePath(path)
+  return { path, dev: String(info.dev), ino: String(info.ino) }
 }
 
 // ---------------------------------------------------------------------------
@@ -377,6 +418,22 @@ async function readManifest(dir) {
   return parsed
 }
 
+/** Missing payload metadata must never turn a content backup into a legacy no-op. */
+async function assertFilePayloadManifests(directory, manifest) {
+  if ((manifest.version === 3 || manifest.version === MANIFEST_VERSION)
+      && (manifest.generatedFiles === undefined || manifest.artifactFiles === undefined)) {
+    throw badRequest(`A version ${manifest.version} backup must include both file-payload manifests`)
+  }
+  if (manifest.version === MANIFEST_VERSION && manifest.attachmentFiles === undefined) {
+    throw badRequest('A version 4 backup must include its attachment-payload manifest')
+  }
+  for (const [key, name] of [['generatedFiles', GENERATED_DIRECTORY], ['artifactFiles', ARTIFACT_BACKUP_DIRECTORY], ['attachmentFiles', ATTACHMENT_BACKUP_DIRECTORY]]) {
+    if (manifest[key] === undefined && await pathExists(join(directory, name))) {
+      throw badRequest(`Backup payload directory has no corresponding ${key} manifest`)
+    }
+  }
+}
+
 /**
  * Content fingerprint of one directory: sorted `relative/path:sha256` lines.
  *
@@ -393,11 +450,68 @@ async function inventoryOf(root) {
   const files = await walkFiles(root)
   const lines = []
   for (const file of files) {
-    if (file.rel === MANIFEST_FILE) continue
+    if (file.rel === MANIFEST_FILE || PAYLOAD_DIRECTORIES.has(file.rel.split(sep)[0])) continue
     const digest = createHash('sha256').update(await readFile(file.path)).digest('hex')
     lines.push(`${file.rel}:${digest}`)
   }
   return lines.sort()
+}
+
+async function verifyLogInventory(path, manifest) {
+  if (!Array.isArray(manifest.inventory)) {
+    if (manifest.version === MANIFEST_VERSION) throw badRequest('A version 4 backup must include its log inventory')
+    return { status: 'unverified', legacy: true, reason: 'This legacy backup has no saved log fingerprints' }
+  }
+  if (manifest.inventory.some(line => typeof line !== 'string' || !/^.+:[a-f0-9]{64}$/.test(line))
+      || new Set(manifest.inventory).size !== manifest.inventory.length) throw badRequest('The backup log inventory is invalid')
+  const current = await inventoryOf(path)
+  if (JSON.stringify(current) !== JSON.stringify(manifest.inventory)) throw conflict('The backup log contents do not match their saved fingerprints')
+  return { status: 'healthy' }
+}
+
+/** Validate a stored copy without restoring, consuming, or altering any file. */
+export async function verifyBackup(path, options = {}) {
+  const home = options.home ?? dshHome()
+  const backups = options.backupRoot ?? backupRoot(home)
+  const group = backupGroupForPath(backups, path)
+  return withBackupGroup(group, async () => {
+    const target = assertInside(backups, path, 'backup path')
+    await assertStoreDirectory(home, backups)
+    await assertDirectoryPath(backups, target)
+    await walkFiles(target)
+    const manifest = await readManifest(target)
+    if (manifest === undefined) throw badRequest('The backup has no usable manifest')
+    if (manifest.sessionId !== basename(group)) throw badRequest('The backup manifest has a different session id')
+    const checks = {}
+    const errors = []
+    const check = async (part, run) => {
+      try { checks[part] = await run() ?? { status: 'healthy' } }
+      catch (error) {
+        const reason = String(error?.message ?? error)
+        checks[part] = { status: 'invalid', reason }
+        errors.push({ part, reason })
+      }
+    }
+    await check('logs', () => verifyLogInventory(target, manifest))
+    const store = new SessionArtifactStore(home)
+    for (const [part, key, required, validate] of [
+      ['generated', 'generatedFiles', manifest.version === 3 || manifest.version === MANIFEST_VERSION, () => validateGeneratedFiles(target, manifest.generatedFiles, { home })],
+      ['artifacts', 'artifactFiles', manifest.version === 3 || manifest.version === MANIFEST_VERSION, () => store.validateBackup(manifest.sessionId, target, manifest.artifactFiles)],
+      ['attachments', 'attachmentFiles', manifest.version === MANIFEST_VERSION, () => validateAttachmentPayload(target, manifest.attachmentFiles, { home })],
+    ]) {
+      await check(part, async () => {
+        if (manifest[key] === undefined) {
+          const payloadDirectory = { generated: GENERATED_DIRECTORY, artifacts: ARTIFACT_BACKUP_DIRECTORY, attachments: ATTACHMENT_BACKUP_DIRECTORY }[part]
+          if (required || await pathExists(join(target, payloadDirectory))) throw badRequest(`The backup is missing its ${key} manifest`)
+          return { status: 'unverified', legacy: true, reason: 'This legacy backup has no content snapshot for this category' }
+        }
+        await validate()
+        return { status: 'healthy' }
+      })
+    }
+    return { path: target, sessionId: manifest.sessionId, verifiedAt: new Date().toISOString(),
+      status: errors.length > 0 ? 'invalid' : Object.values(checks).some(check => check.status === 'unverified') ? 'limited' : 'healthy', checks, errors }
+  })
 }
 
 /** Read valid backups for this exact session and original location, newest first. */
@@ -415,6 +529,7 @@ async function storedBackups(group, sessionId, source) {
     const path = assertInside(group, join(group, entry.name), 'stored backup')
     const manifest = await readManifest(path)
     if (manifest?.sessionId !== sessionId || manifest.sourcePath !== source || manifest.consistent !== true) continue
+    await assertFilePayloadManifests(path, manifest)
     try { await walkFiles(path) }
     catch (error) {
       // Older versions could copy links. Retain such history, but never reuse
@@ -479,12 +594,17 @@ async function createBackupNow(ctx, sessionId, options) {
   const group = assertInside(backups, join(backups, sessionId), 'backup group')
   await assertStoreDirectory(home, group, true)
   const copies = await storedBackups(group, sessionId, source)
-  const wanted = await inventoryOf(source)
+  const artifactStore = new SessionArtifactStore(home)
+  const attachmentPaths = { home }
+  // Validate every potential replacement before it can hide the last file copy.
   for (const copy of copies) {
-    const stored = await inventoryOf(copy.path)
-    if (stored.length === wanted.length && stored.every((line, index) => line === wanted[index])) {
-      return { ...copy, reused: true, updated: false }
-    }
+    await validateGeneratedFiles(copy.path, copy.generatedFiles, { home })
+    await artifactStore.validateBackup(sessionId, copy.path, copy.artifactFiles)
+    await validateAttachmentPayload(copy.path, copy.attachmentFiles, attachmentPaths)
+  }
+  // Payload directories belong to this format, never to a live session log.
+  for (const reserved of PAYLOAD_DIRECTORIES) {
+    if (await pathExists(join(source, reserved))) throw conflict(`session directory uses reserved backup path: ${reserved}`)
   }
 
   const replacement = options.beforeDelete === true ? copies[0] : undefined
@@ -502,6 +622,7 @@ async function createBackupNow(ctx, sessionId, options) {
   const previous = join(staging, 'previous')
   let keepPrevious = false
   try {
+    await operationCheckpoint(options, 'backup-capturing', { source, staging, prepared, previous, destination })
     const copied = await copySessionDir(source, prepared)
     const inventory = await inventoryOf(prepared)
     const current = await inventoryOf(source)
@@ -509,6 +630,31 @@ async function createBackupNow(ctx, sessionId, options) {
       || !inventory.every((line, index) => line === current[index])) {
       throw failure('session-backup/source-changing', 'session changed while its backup was copied; retry after the session becomes idle', 409)
     }
+    const generatedFiles = await captureGeneratedFiles(source, prepared, { home, previousBackups: copies })
+    const artifactFiles = await artifactStore.captureBackup(sessionId, prepared, { previousBackups: copies })
+    const attachmentFiles = await captureAttachmentPayload(prepared, prepared, attachmentPaths)
+    const finalInventory = await inventoryOf(source)
+    if (finalInventory.length !== inventory.length || !finalInventory.every((line, index) => line === inventory[index])) {
+      throw failure('session-backup/source-changing', 'session changed while its file payloads were copied; retry when idle', 409)
+    }
+    // Reuse only when the log AND recoverable file contents/identities match.
+    // A changed output must refresh its backup even if no log event changed.
+    for (const copy of copies) {
+      if (copy.version !== MANIFEST_VERSION || JSON.stringify(copy.generatedFiles) !== JSON.stringify(generatedFiles)
+          || JSON.stringify(copy.artifactFiles) !== JSON.stringify(artifactFiles)
+          || JSON.stringify(copy.attachmentFiles) !== JSON.stringify(attachmentFiles)) continue
+      try {
+        await validateGeneratedFiles(copy.path, copy.generatedFiles, { home })
+        await artifactStore.validateBackup(sessionId, copy.path, copy.artifactFiles)
+        await validateAttachmentPayload(copy.path, copy.attachmentFiles, attachmentPaths)
+        const stored = await inventoryOf(copy.path)
+        if (stored.length === inventory.length && stored.every((line, index) => line === inventory[index])) {
+          await operationCheckpoint(options, 'backup-reused', { backupPath: copy.path, backupTarget: await fileIdentity(copy.path) })
+          return { ...copy, reused: true, updated: false }
+        }
+      } catch { /* Preserve a damaged history entry, but never reuse it. */ }
+    }
+    const payloads = [...generatedFiles.entries, ...artifactFiles.entries, ...attachmentFiles.entries]
     const manifest = {
       version: MANIFEST_VERSION,
       sessionId,
@@ -516,19 +662,25 @@ async function createBackupNow(ctx, sessionId, options) {
       dirName,
       createdAt: new Date().toISOString(),
       sourcePath: source,
-      files: copied.files,
-      bytes: copied.bytes,
+      files: copied.files + payloads.length,
+      bytes: copied.bytes + payloads.reduce((sum, file) => sum + file.bytes, 0),
+      generatedFiles,
+      artifactFiles,
+      attachmentFiles,
       consistent: true,
       inconsistent: [],
       inventory,
     }
     await writeFile(join(prepared, MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
     await mkdir(group, { recursive: true })
+    await operationCheckpoint(options, 'backup-publishing', { staging, prepared, previous, destination,
+      preparedTarget: await fileIdentity(prepared), previousTarget: await fileIdentity(destination), sessionId })
     if (replacement !== undefined) {
       // Preserve the last good copy until the new one is published; failure rolls it back.
       await rename(destination, previous)
       keepPrevious = true
       try {
+        await operationCheckpoint(options, 'backup-previous-staged', { staging, previous, destination })
         await rename(prepared, destination)
       } catch (error) {
         try {
@@ -543,6 +695,7 @@ async function createBackupNow(ctx, sessionId, options) {
     } else {
       await rename(prepared, destination)
     }
+    await operationCheckpoint(options, 'backup-published', { backupPath: destination, backupTarget: await fileIdentity(destination) }, true)
     return { ...manifest, path: destination, reused: false, updated: replacement !== undefined }
   } finally {
     if (!keepPrevious) await rm(staging, { recursive: true, force: true })
@@ -585,6 +738,13 @@ export async function listBackups(root) {
         createdAt: manifest?.createdAt ?? isoFromStamp(entry.name.slice(0, 15)) ?? '',
         bytes: manifest?.bytes ?? files.reduce((sum, file) => sum + file.bytes, 0),
         files: manifest?.files ?? files.length,
+        version: manifest?.version,
+        // Listing reports declared capability only; restore verifies payloads.
+        payloads: {
+          generated: Array.isArray(manifest?.generatedFiles?.entries),
+          artifacts: Array.isArray(manifest?.artifactFiles?.entries),
+          attachments: Array.isArray(manifest?.attachmentFiles?.entries),
+        },
         consistent: warning === undefined && (manifest?.consistent ?? true),
         restorable: warning === undefined && manifest !== undefined && typeof manifest.sourcePath === 'string',
         ...(warning === undefined ? {} : { warning }),
@@ -592,6 +752,201 @@ export async function listBackups(root) {
     }
   }
   return backups.sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+}
+
+/**
+ * Inspect the complete backup library without hiding unreadable entries. This
+ * intentionally performs full content verification for every discovered
+ * backup; callers should make the potentially expensive scan explicit.
+ */
+export async function scanBackupLibrary(options = {}) {
+  const home = options.home ?? dshHome()
+  const root = resolve(options.backupRoot ?? backupRoot(home))
+  const scannedAt = new Date().toISOString()
+  const result = {
+    scannedAt, root, rootStatus: 'present', status: 'empty',
+    summary: { discovered: 0, healthy: 0, limited: 0, invalid: 0, unreadable: 0, pending: 0, issues: 0 },
+    backups: [], issues: [], truncated: false,
+  }
+  const addIssue = (path, kind, error, severity = 'limited') => {
+    result.summary.issues += 1
+    result.issues.push({ path, kind, severity, code: error?.code ?? 'session-backup/health-scan', reason: String(error?.message ?? error).slice(0, 2000) })
+  }
+  const finish = () => {
+    if (result.rootStatus === 'unavailable') result.status = 'unavailable'
+    else if (result.summary.invalid > 0 || result.issues.some(issue => issue.severity === 'invalid')) result.status = 'invalid'
+    else if (result.summary.limited > 0 || result.summary.unreadable > 0 || result.summary.pending > 0 || result.issues.length > 0) result.status = 'limited'
+    else result.status = result.summary.discovered === 0 ? 'empty' : 'healthy'
+    return result
+  }
+
+  try {
+    if (!(await assertStoreDirectory(home, root, true))) {
+      result.rootStatus = 'absent'
+      return finish()
+    }
+  } catch (error) {
+    result.rootStatus = 'unavailable'
+    addIssue(root, 'backup-root', error, 'invalid')
+    return finish()
+  }
+
+  let groups
+  try { groups = await readdir(root, { withFileTypes: true }) }
+  catch (error) {
+    result.rootStatus = 'unavailable'
+    addIssue(root, 'backup-root', error, 'invalid')
+    return finish()
+  }
+
+  for (const group of groups) {
+    const groupPath = join(root, group.name)
+    if (group.name === '.pending') {
+      try {
+        const info = await lstat(groupPath)
+        if (!info.isDirectory() || info.isSymbolicLink()) {
+          result.summary.unreadable += 1
+          addIssue(groupPath, 'unsafe-entry', unsafePath(groupPath), 'invalid')
+          continue
+        }
+        const staged = await readdir(groupPath)
+        result.summary.pending += staged.length
+      } catch (error) {
+        result.summary.unreadable += 1
+        addIssue(groupPath, 'pending-entry', error)
+      }
+      continue
+    }
+
+    let groupInfo
+    try {
+      groupInfo = await lstat(groupPath)
+      if (!groupInfo.isDirectory() || groupInfo.isSymbolicLink()) throw unsafePath(groupPath)
+      await assertDirectoryPath(root, groupPath)
+    } catch (error) {
+      result.summary.unreadable += 1
+      addIssue(groupPath, 'session-group', error, error?.code === 'session-backup/unsafe-path' ? 'invalid' : 'limited')
+      continue
+    }
+    if (!SESSION_ID_PATTERN.test(group.name)) {
+      result.summary.unreadable += 1
+      addIssue(groupPath, 'session-group-name', badRequest('Backup group name is not a valid session id'))
+      continue
+    }
+
+    let entries
+    try { entries = await readdir(groupPath, { withFileTypes: true }) }
+    catch (error) {
+      result.summary.unreadable += 1
+      addIssue(groupPath, 'session-group', error)
+      continue
+    }
+    for (const entry of entries) {
+      const path = join(groupPath, entry.name)
+      let info
+      try {
+        info = await lstat(path)
+        if (!info.isDirectory() || info.isSymbolicLink()) throw unsafePath(path)
+        await assertDirectoryPath(root, path)
+      } catch (error) {
+        result.summary.unreadable += 1
+        addIssue(path, 'backup-entry', error, error?.code === 'session-backup/unsafe-path' ? 'invalid' : 'limited')
+        continue
+      }
+      result.summary.discovered += 1
+      try {
+        const verification = await verifyBackup(path, { ...options, home, backupRoot: root })
+        result.summary[verification.status] += 1
+        result.summary.issues += verification.errors.length
+        result.backups.push({
+          path, sessionId: verification.sessionId, status: verification.status,
+          checks: verification.checks, errors: verification.errors, verifiedAt: verification.verifiedAt,
+        })
+      } catch (error) {
+        result.summary.invalid += 1
+        result.summary.issues += 1
+        const issue = { part: 'backup', reason: String(error?.message ?? error).slice(0, 2000), code: error?.code ?? 'session-backup/health-scan' }
+        result.backups.push({ path, sessionId: group.name, status: 'invalid', checks: {}, errors: [issue] })
+      }
+    }
+  }
+  return finish()
+}
+
+function displayLeaf(value) {
+  if (typeof value !== 'string' || value.trim() === '' || /[\u0000-\u001f\u007f]/u.test(value)) return undefined
+  const leaf = basename(value.replaceAll('\\', '/'))
+  return leaf && leaf !== '.' && leaf !== '..' ? leaf : undefined
+}
+
+function backupContentsOf(manifest) {
+  const items = []
+  const declared = {
+    generated: Array.isArray(manifest?.generatedFiles?.entries),
+    artifacts: Array.isArray(manifest?.artifactFiles?.entries),
+    attachments: Array.isArray(manifest?.attachmentFiles?.entries),
+  }
+  const counts = { generated: 0, artifacts: 0, attachments: 0 }
+  const maxItems = 500
+  const push = (category, kind, item, included = true) => {
+    const aliases = Array.isArray(item?.aliases)
+      ? item.aliases.map(alias => displayLeaf(alias?.name)).filter(Boolean)
+      : []
+    const names = aliases.slice(0, 5)
+    const name = displayLeaf(item?.name) ?? displayLeaf(item?.path)
+    if (name !== undefined && names.length === 0) names.push(name)
+    counts[category] += 1
+    if (items.length >= maxItems) return
+    items.push({
+      id: `${category}:${counts[category]}`,
+      category,
+      kind,
+      names,
+      moreNames: Math.max(0, aliases.length - names.length),
+      bytes: Number.isSafeInteger(item?.bytes) && item.bytes >= 0 ? item.bytes : 0,
+      included,
+    })
+  }
+  if (declared.generated) {
+    for (const item of manifest.generatedFiles.entries) if (item && typeof item === 'object') push('generated', 'file', item)
+    for (const item of Array.isArray(manifest.generatedFiles.directories) ? manifest.generatedFiles.directories : []) {
+      if (item && typeof item === 'object') push('generated', 'directory', item)
+    }
+    for (const item of Array.isArray(manifest.generatedFiles.skipped) ? manifest.generatedFiles.skipped : []) {
+      if (item && typeof item === 'object') push('generated', 'file', item, false)
+    }
+  }
+  if (declared.artifacts) {
+    for (const item of manifest.artifactFiles.entries) if (item && typeof item === 'object') push('artifacts', 'artifact', item)
+    for (const item of Array.isArray(manifest.artifactFiles.skipped) ? manifest.artifactFiles.skipped : []) {
+      if (item && typeof item === 'object') push('artifacts', 'artifact', item, false)
+    }
+  }
+  if (declared.attachments) {
+    for (const item of manifest.attachmentFiles.entries) {
+      if (item && typeof item === 'object') push('attachments', item.kind === 'image' ? 'image' : 'file', item)
+    }
+  }
+  return { available: true, declared, counts, items, truncated: Object.values(counts).reduce((sum, count) => sum + count, 0) > items.length }
+}
+
+/** Read only the declared file-cleanup items in one exact backup directory. */
+export async function listBackupContents(path, root) {
+  if (typeof path !== 'string' || path.trim() === '') throw badRequest('path is required')
+  const base = resolve(root)
+  const target = resolve(path)
+  if (path !== target) throw badRequest('path must be absolute and normalized')
+  const rel = relative(base, target)
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw notFound('Backup not found')
+  const parts = rel.split(sep)
+  if (parts.length !== 2) throw notFound('Backup not found')
+  const [sessionId] = parts
+  try { assertSessionId(sessionId) } catch { throw notFound('Backup not found') }
+  await assertDirectoryPath(base, target)
+  const manifest = await readManifest(target)
+  if (manifest === undefined) return { available: false, declared: { generated: false, artifacts: false, attachments: false }, counts: { generated: 0, artifacts: 0, attachments: 0 }, items: [], truncated: false }
+  if (manifest.sessionId !== sessionId) throw notFound('Backup manifest unavailable')
+  return backupContentsOf(manifest)
 }
 
 /**
@@ -654,6 +1009,7 @@ export async function reattachRestoredSession(registry, sessionId) {
 }
 
 export async function restoreBackup(path, options = {}) {
+  if (options.keepBackup !== undefined && typeof options.keepBackup !== 'boolean') throw badRequest('keepBackup must be a boolean')
   const backups = options.backupRoot ?? backupRoot(options.home ?? dshHome())
   const group = backupGroupForPath(backups, path)
   return withBackupGroup(group, () => withAttachmentReferences(options.home ?? dshHome(), () => restoreBackupNow(path, options)))
@@ -670,6 +1026,8 @@ async function restoreBackupNow(path, options) {
   await walkFiles(source)
   const manifest = await readManifest(source)
   if (manifest === undefined) throw badRequest(`backup at ${source} has no usable ${MANIFEST_FILE} manifest`)
+  await assertFilePayloadManifests(source, manifest)
+  await verifyLogInventory(source, manifest)
   const sessionId = assertSessionId(manifest.sessionId)
   if (typeof manifest.sourcePath !== 'string' || manifest.sourcePath === '') {
     throw badRequest(`backup manifest at ${source} has no sourcePath`)
@@ -682,12 +1040,69 @@ async function restoreBackupNow(path, options) {
   await mkdir(dirname(destination), { recursive: true })
   await assertStoreDirectory(home, sessions)
   await assertDirectoryPath(sessions, dirname(destination))
-  await cp(source, destination, {
-    recursive: true,
-    errorOnExist: true,
-    force: false,
-    filter: async (entry) => basename(entry) !== MANIFEST_FILE && await safeCopyEntry(entry),
-  })
+  const artifactStore = new SessionArtifactStore(home)
+  const rollbackGuard = options.attachmentGuard
+    ?? (options.ctx === undefined ? undefined : observeAttachmentUse(options.ctx, home))
+  const attachmentPaths = {
+    home,
+    ...(options.ctx === undefined ? {} : {
+      // Native admissions pin synchronously; the payload rollback calls this
+      // directly before unlinking, without yielding to another admission.
+      canRollback: entry => rollbackGuard !== undefined
+        && observeAttachmentUse(options.ctx, home) === rollbackGuard
+        && !rollbackGuard.blocked(entry),
+    }),
+  }
+  await validateGeneratedFiles(source, manifest.generatedFiles, { home })
+  await artifactStore.validateBackup(sessionId, source, manifest.artifactFiles)
+  await validateAttachmentPayload(source, manifest.attachmentFiles, attachmentPaths)
+  await operationCheckpoint(options, 'restore-validated', { source, destination, sessionId })
+  let generatedRestore
+  let artifactRestore
+  let attachmentRestore
+  let createdSession
+  try {
+    await operationCheckpoint(options, 'restore-files-starting', { source, destination, sessionId })
+    generatedRestore = await restoreGeneratedFiles(source, manifest.generatedFiles, { home })
+    artifactRestore = await artifactStore.restoreBackup(sessionId, source, manifest.artifactFiles)
+    attachmentRestore = await restoreAttachmentPayload(source, manifest.attachmentFiles, attachmentPaths)
+    // Reserve exclusively so a concurrent session creation cannot be overwritten.
+    await mkdir(destination)
+    createdSession = await lstat(destination)
+    await operationCheckpoint(options, 'restore-log-created', { restoreTarget: await fileIdentity(destination), sessionId })
+    for (const entry of await readdir(source, { withFileTypes: true })) {
+      if (entry.name === MANIFEST_FILE || PAYLOAD_DIRECTORIES.has(entry.name)) continue
+      await assertDirectoryPath(sessions, destination)
+      const current = await lstat(destination)
+      if (current.dev !== createdSession.dev || current.ino !== createdSession.ino) throw conflict('Restore destination changed while copying')
+      await cp(join(source, entry.name), join(destination, entry.name), {
+        recursive: true,
+        errorOnExist: true,
+        force: false,
+        filter: safeCopyEntry,
+      })
+    }
+    await verifyLogInventory(destination, manifest)
+    if (generatedRestore.receipt !== undefined) {
+      await writeGeneratedRestoreReceipt(destination, generatedRestore.receipt, { home })
+    }
+  } catch (error) {
+    const failures = [error]
+    if (createdSession !== undefined) {
+      try {
+        await assertDirectoryPath(sessions, destination)
+        const current = await lstat(destination)
+        if (current.dev !== createdSession.dev || current.ino !== createdSession.ino) throw conflict('Partial restore directory changed; retained for inspection')
+        await rm(destination, { recursive: true })
+      } catch (rollback) { failures.push(rollback) }
+    }
+    for (const operation of [attachmentRestore, artifactRestore, generatedRestore]) {
+      try { await operation?.rollback() } catch (rollback) { failures.push(rollback) }
+    }
+    if (failures.length > 1) throw new AggregateError(failures, 'Restore failed; some newly restored files were retained after rollback checks')
+    throw error
+  }
+  await operationCheckpoint(options, 'restore-log-complete', { restoreTarget: await fileIdentity(destination), sessionId }, true)
   // Restoration already copied the log; an unsafe/unreadable optional registry
   // cannot turn it into a generic failure before attachment and pinning. Retry
   // checks persisted Session absence, so the retained files stay protected.
@@ -699,6 +1114,7 @@ async function restoreBackupNow(path, options) {
     options.logger?.warn?.(`session-backup: restored '${sessionId}' but its cleanup marker could not be reset: ${cleanupWarning}`)
   }
   const attachment = await reattachRestoredSession(options.registry, sessionId)
+  await operationCheckpoint(options, 'restore-attached', { attachment }, true)
   // Surface the restored Session ahead of every unpinned row: the registry's
   // pin is registry-global (covers the native Ungrouped bucket too) and its
   // `pinned` frame reaches the sidebar live. Best-effort — a restore that
@@ -718,8 +1134,8 @@ async function restoreBackupNow(path, options) {
   // anyway. Removal is best-effort (a failed prune never fails a restore that
   // already succeeded) and reported through `backupConsumed`.
   let backupConsumed = false
-  try {
-    await removeBackupNow(source, { home, backupRoot: backups })
+  if (options.keepBackup !== true) try {
+    await removeBackupNow(source, { home, backupRoot: backups, operation: options.operation, operationWarnings: options.operationWarnings, logger: options.logger })
     backupConsumed = true
   } catch (error) {
     options.logger?.warn?.(`session-backup: restored but could not remove the backup: ${String(error)}`)
@@ -729,25 +1145,105 @@ async function restoreBackupNow(path, options) {
     title: typeof manifest.title === 'string' ? manifest.title : FALLBACK_TITLE,
     target: destination,
     restoredAt: new Date().toISOString(),
+    generatedFiles: { restored: generatedRestore.restored, existing: generatedRestore.existing },
+    artifactFiles: { restored: artifactRestore.restored, existing: artifactRestore.existing },
+    attachmentFiles: { restored: attachmentRestore.restored, existing: attachmentRestore.existing, legacy: manifest.attachmentFiles === undefined },
     backupConsumed,
+    ...(options.keepBackup === true ? { backupRetained: true } : {}),
     pinned,
     ...(cleanupWarning === undefined ? {} : { cleanupWarning }),
     ...attachment,
   }
 }
 
-/** Delete one backup directory, pruning its session group once empty. */
+/** Delete one backup and apply only this request's explicitly selected file scope. */
 export async function removeBackup(path, options = {}) {
+  const deletionScope = options.deletionScope === undefined ? 'session' : options.deletionScope
+  if (!['session', 'generated', 'attachments', 'all'].includes(deletionScope)) {
+    throw badRequest('deletionScope must be session, generated, attachments, or all')
+  }
+  const cleanupOnDelete = ['generated', 'all'].includes(deletionScope)
+  const cleanupAttachmentsOnDelete = ['attachments', 'all'].includes(deletionScope)
   const backups = options.backupRoot ?? backupRoot(options.home ?? dshHome())
   const group = backupGroupForPath(backups, path)
   return withBackupGroup(group, () => withAttachmentReferences(options.home ?? dshHome(), async () => {
-    let sessionId
-    if (options.cleanupAttachmentsOnDelete === true) {
-      sessionId = assertSessionId(basename(group))
-      await new AttachmentCleanupStore(options.home ?? dshHome(), options).capture(sessionId, path)
+    const sessionId = assertSessionId(basename(group))
+    const home = options.home ?? dshHome()
+    const paths = {
+      home, backupRoot: backups,
+      sessionsRoot: options.sessionsRoot ?? sessionsRoot(home),
+      storagesRoot: options.storagesRoot ?? join(home, 'storages'),
     }
-    const result = await removeBackupNow(path, options)
-    if (sessionId !== undefined) result.attachments = await cleanupQueuedAttachments(options.ctx, sessionId, { ...options, home: options.home ?? dshHome() }, options.attachmentGuard)
+    // Resolve an existing, safe backup before changing any cleanup authorization.
+    const target = assertInside(backups, path, 'backup path')
+    await assertStoreDirectory(home, backups)
+    if (!(await assertDirectoryPath(backups, target, true))) throw notFound(`no backup at ${target}`)
+    const artifacts = new SessionArtifactStore(home)
+    const uploads = new AttachmentCleanupStore(home, paths)
+    if (!cleanupOnDelete) await artifacts.cancelPending(sessionId)
+    if (cleanupAttachmentsOnDelete) await uploads.capture(sessionId, target)
+    else await uploads.cancelPending(sessionId)
+    let deliveredCleanup
+    if (cleanupOnDelete && options.ctx !== undefined) {
+      try {
+        await assertDeletedSession(options.ctx, sessionId, paths)
+        // Removing one backup keeps sources protected by another copy. Only
+        // the final-copy removal may collect them while its payload is intact.
+        if (await backupRetentionReason(paths, sessionId, target) === undefined) {
+          await artifacts.markGeneratedPending(sessionId)
+          deliveredCleanup = await cleanupDeliveredSources(options.ctx, sessionId, paths)
+        }
+      } catch { /* A live or unverifiable session keeps all of its source files. */ }
+    }
+    const result = { ...await removeBackupNow(target, options), deletionScope }
+    // A backup removal is also the final-reference seam. A restored/live
+    // session, another backup, or an unverifiable state keeps its derived data.
+    const retain = async (reason, skipped) => {
+      result.retainedReason = reason
+      // A skipped operation does not establish that any file or cache exists.
+      // Expected protection is separate from failed verification or deletion.
+      if (skipped !== undefined) result.cleanupSkipped = skipped
+      else result.warnings = [...(result.warnings ?? []), reason]
+      if (!cleanupOnDelete) return
+      try {
+        const rows = await artifacts.files(sessionId)
+        const present = rows.filter(row => row.available === true)
+        const missing = rows.filter(row => row.available !== true && row.status === 'missing')
+        const unknown = rows.filter(row => row.available !== true && row.status !== 'missing')
+        result.cleanup = {
+          removed: 0, bytes: 0, retained: unknown.length > 0 ? null : present.length,
+          referenced: present.length, ...(missing.length > 0 ? { missing: missing.length } : {}), reason,
+          failed: unknown.map(row => ({ id: row.id, reason: row.reason ?? 'Registered file state could not be verified' })),
+        }
+      } catch (error) {
+        result.cleanup = { removed: 0, bytes: 0, retained: null, reason, failed: [{ id: sessionId, reason: String(error?.message ?? error) }] }
+      }
+    }
+    if (options.ctx !== undefined) {
+      try {
+        await assertDeletedSession(options.ctx, sessionId, paths)
+        const retention = await backupRetentionStatus(paths, sessionId)
+        if (retention !== undefined) {
+          await retain(retention.reason, retention.code === 'retained-backup' ? { code: retention.code } : undefined)
+        } else {
+          const warnings = await cascadeCaches(options.ctx, sessionId, paths)
+          if (warnings.length > 0) result.warnings = [...(result.warnings ?? []), ...warnings]
+          if (cleanupOnDelete) {
+            result.cleanup = await cleanupDeletedArtifacts(options.ctx, sessionId, paths, artifacts)
+          }
+        }
+      } catch (error) {
+        // Removing a backup does not authorize removing a live session's data.
+        const skipped = error?.details?.cleanupSkipped
+        await retain(String(error?.message ?? error), skipped?.code === 'session-exists' ? skipped : undefined)
+      }
+    } else if (cleanupOnDelete) {
+      await retain('The Host context is unavailable; generated files and derived caches were retained.')
+    }
+    if (cleanupAttachmentsOnDelete) {
+      result.attachments = await cleanupQueuedAttachments(options.ctx, sessionId, paths, options.attachmentGuard)
+    }
+    if (deliveredCleanup !== undefined) result.cleanup = combineCleanup(result.cleanup ?? {}, deliveredCleanup)
     return result
   }))
 }
@@ -758,7 +1254,9 @@ async function removeBackupNow(path, options) {
   const target = assertInside(backups, path, 'backup path')
   await assertStoreDirectory(home, backups)
   if (!(await assertDirectoryPath(backups, target, true))) throw notFound(`no backup at ${target}`)
+  await operationCheckpoint(options, 'remove-backup-starting', { backupPath: target, backupTarget: await fileIdentity(target), sessionId: basename(dirname(target)) })
   await rm(target, { recursive: true, force: true })
+  await operationCheckpoint(options, 'remove-backup-complete', { backupRemoved: true }, true)
   const group = dirname(target)
   if (group !== backups) {
     await rmdir(group).catch((error) => {
@@ -828,15 +1326,10 @@ async function askActivity(ctx, sessionId) {
 
 /**
  * Stop one session's running work and purge its scheduled-reminder rows.
- * Two independent layers, because a surviving armed row would cold-resume the
- * log this cascade is about to destroy:
- *   1. `workspace/session-stop` — both kernel lines register the schedule
- *      purge plus agent/jobs/subagent turn cancellation on this event.
- *   2. A direct schedule purge, tried when the event is unavailable and as a
- *      belt after it: `deleteSessionTasks` on alpha.3, `list`+`delete` on rc.2.
- * A direct purge failure aborts the whole deletion (`gateway/internal`, the
- * kernel's code): deleting the log under armed rows leaves a delivery loop
- * hammering a resurrected Session.
+ * `workspace/session-stop` cancels work through the registered providers.
+ * The direct purge below also removes paused tasks and verifies removal when
+ * the schedule API supports queries. Failure aborts deletion, since a surviving
+ * reminder could resume the Session and recreate its log.
  */
 async function stopSessionActivity(ctx, sessionId) {
   if (typeof ctx.parallel === 'function') {
@@ -852,15 +1345,58 @@ async function purgeSchedule(ctx, sessionId) {
   const schedule = ctx.get('schedule')
   if (schedule === undefined || schedule === null) return
   try {
-    if (typeof schedule.deleteSessionTasks === 'function') {
-      await schedule.deleteSessionTasks(sessionId)
+    if (typeof schedule.catalog === 'function' && typeof schedule.edit === 'function') {
+      const sessionTasks = async () => {
+        // Modern list() is Host-wide and paginated; catalog() includes every task.
+        const rows = await schedule.catalog()
+        if (!Array.isArray(rows)) throw new Error('The schedule service returned an invalid task catalog')
+        const ids = new Set()
+        for (const row of rows) {
+          const target = row?.target
+          if (typeof row?.id !== 'string' || row.id === '' || ids.has(row.id)
+            || !['session', 'new_once', 'new'].includes(target?.kind)
+            || (target.kind !== 'new' && (typeof target.sessionId !== 'string' || target.sessionId === ''))
+            || (row.updatedAt != null && typeof row.updatedAt !== 'string')) {
+            throw new Error('The schedule service returned an invalid task entry')
+          }
+          ids.add(row.id)
+        }
+        // Historical involvement and prior deliveries do not determine the target.
+        return rows.filter(row => row.target.kind !== 'new' && row.target.sessionId === sessionId)
+      }
+      for (const row of await sessionTasks()) {
+        const result = await schedule.edit({ id: row.id, action: 'delete', expectedUpdatedAt: row.updatedAt ?? null })
+        if (result?.id !== row.id || (result.deleted !== true && result.code !== 'schedule_not_found')) {
+          throw new Error(result?.code === 'schedule_conflict'
+            ? 'A scheduled reminder changed during removal; retry deletion'
+            : 'The schedule service did not confirm task removal')
+        }
+      }
+      if ((await sessionTasks()).length > 0) throw new Error('Scheduled reminders remain after removal')
       return
     }
-    if (typeof schedule.list === 'function' && typeof schedule.delete === 'function') {
+    const listTasks = async () => {
       const rows = await schedule.list({ sessionId })
-      for (const row of Array.isArray(rows) ? rows : []) {
+      if (!Array.isArray(rows)) throw new Error('The schedule service returned an invalid task list')
+      return rows
+    }
+    if (typeof schedule.deleteSessionTasks === 'function') {
+      await schedule.deleteSessionTasks(sessionId)
+    } else if (typeof schedule.list === 'function' && typeof schedule.delete === 'function') {
+      const rows = await listTasks()
+      if (rows.some(row => row === null || typeof row !== 'object' || typeof row.id !== 'string' || row.id === '')) {
+        throw new Error('The schedule service returned an invalid task entry')
+      }
+      for (const row of rows) {
         await schedule.delete({ sessionId, id: row.id })
       }
+    } else {
+      throw new Error('The schedule service does not support removing session tasks')
+    }
+    // Native-only services guarantee their purge contract. Query-capable
+    // services must also prove the session has no armed reminders left.
+    if (typeof schedule.list === 'function' && (await listTasks()).length > 0) {
+      throw new Error('Scheduled reminders remain after removal')
     }
   } catch (error) {
     throw internalError(sessionId, 'its scheduled reminders could not be removed', error)
@@ -1040,6 +1576,9 @@ async function cascadeCaches(ctx, sessionId, paths) {
     failed.push(step)
     ctx.logger?.warn?.(`session-backup: deleting ${step} for '${sessionId}' failed: ${String(error)}`)
   }
+  // Recoverable caches follow the backup lifecycle; sidebar membership below
+  // still disappears when the live session is deleted.
+  if (await backupRetentionReason(paths, sessionId) === undefined) {
   // spill: the alpha.3 store owns removeSession; rc.2's store exposes only its
   // root, whose per-session directory is `session-<sha256(id) first 12>`.
   try {
@@ -1065,6 +1604,7 @@ async function cascadeCaches(ctx, sessionId, paths) {
     }
   } catch (error) {
     warn('projection checkpoint', error)
+  }
   }
   // workspace accounting: alpha.3 has unaccountSession (clears archived +
   // pinned + every entity's sessionIds in one chain); rc.2 needs the three
@@ -1101,23 +1641,44 @@ async function cascadeCaches(ctx, sessionId, paths) {
  * replayed on the plugin's own routes.
  * @param ctx - host context, source of every cascade service.
  * @param sessionId - the Session to destroy.
- * @param options - `{ stopActivity }`.
+ * @param options - `{ stopActivity, deletionScope }`; scope defaults to `session`.
  * @returns `{ deleted: true }`, including for an id this process already deleted.
  */
 export async function deleteSessionCascade(ctx, sessionId, options = {}) {
   assertSessionId(sessionId)
+  const deletionScope = options.deletionScope === undefined ? 'session' : options.deletionScope
+  if (!['session', 'generated', 'attachments', 'all'].includes(deletionScope)) {
+    throw badRequest('deletionScope must be session, generated, attachments, or all')
+  }
+  const stopActivity = options.stopActivity === true
+  const previewToken = options.previewToken
+  if (previewToken !== undefined && (typeof previewToken !== 'string' || previewToken.length > 128)) throw previewStale()
   const existing = deleting.get(sessionId)
-  if (existing !== undefined) return await existing
+  if (existing !== undefined) {
+    if (existing.deletionScope !== deletionScope || existing.stopActivity !== stopActivity || existing.previewToken !== previewToken) {
+      throw conflict('The session is already being deleted with different options; wait for that request to finish')
+    }
+    return await existing.operation
+  }
   const paths = options.paths ?? deletePaths()
   const group = resolve(paths.backupRoot ?? backupRoot(paths.home ?? dshHome()), sessionId)
-  // Restore, deletion (including orphaned logs), and artifact cleanup share the
-  // same group lock. Re-evaluate session existence only after obtaining it.
-  const operation = withBackupGroup(group, () => withAttachmentReferences(paths.home ?? dshHome(), () => runDelete(ctx, sessionId, options.stopActivity === true, paths, options.cleanupOnDelete === true, options.cleanupAttachmentsOnDelete === true, options.attachmentGuard)))
-  deleting.set(sessionId, operation)
+  // This invocation's scope is authoritative; global retry settings cannot
+  // expand a session-only deletion or prevent explicitly selected cleanup.
+  // Restore, deletion, and artifact cleanup share the same group lock.
+  const operation = withBackupGroup(group, () => withAttachmentReferences(paths.home ?? dshHome(), async () => {
+    if (previewToken !== undefined && typeof options.deletionPreview?.begin !== 'function') throw previewStale()
+    const preview = previewToken === undefined ? undefined : await options.deletionPreview.begin(sessionId, previewToken, deletionScope)
+    return {
+      ...await runDelete(ctx, sessionId, stopActivity, paths, ['generated', 'all'].includes(deletionScope), ['attachments', 'all'].includes(deletionScope), options.attachmentGuard, preview, options),
+      deletionScope,
+    }
+  }))
+  const pending = { operation, deletionScope, stopActivity, previewToken }
+  deleting.set(sessionId, pending)
   try {
     return await operation
   } finally {
-    if (deleting.get(sessionId) === operation) deleting.delete(sessionId)
+    if (deleting.get(sessionId) === pending) deleting.delete(sessionId)
   }
 }
 
@@ -1147,22 +1708,62 @@ async function hasResidual(ctx, sessionId, paths) {
   return false
 }
 
-async function runDelete(ctx, sessionId, stopActivity, explicitPaths, cleanupOnDelete, cleanupAttachmentsOnDelete, attachmentGuard) {
+async function runDelete(ctx, sessionId, stopActivity, explicitPaths, cleanupOnDelete, cleanupAttachmentsOnDelete, attachmentGuard, preview, operationOptions = {}) {
   const paths = explicitPaths ?? deletePaths()
   const home = paths.home ?? dshHome()
   const artifacts = new SessionArtifactStore(home)
+  const uploads = new AttachmentCleanupStore(home, paths)
   const persistence = ctx.get('sessionPersistence')
+  let cleanupSkipped
+  let previewIntentRevoked = false
+  const cleanupWarnings = []
+  const checkPreview = async finalFiles => {
+    if (preview === undefined || cleanupSkipped !== undefined) return
+    try { await (finalFiles ? preview.checkFiles() : preview.check()) }
+    catch (error) {
+      // A preflight backup/authorized stop has already changed durable state.
+      // Preserve every additional source and report the limited outcome rather
+      // than disguising a completed Session deletion as an all-or-nothing 409.
+      cleanupSkipped = { code: 'preview-stale', reason: String(error?.message ?? error) }
+      if (error?.code !== 'session-backup/preview-stale') {
+        cleanupWarnings.push(`Additional file verification failed: ${String(error?.message ?? error)}`)
+      }
+    }
+  }
+  const recordCleanupIntent = async () => {
+    if (preview !== undefined) {
+      // Token approval covers this exact invocation only. Revoke older retry
+      // queues before log removal and never recreate a session-wide authority.
+      if (!previewIntentRevoked) {
+        await artifacts.cancelPending(sessionId)
+        await uploads.cancelPending(sessionId)
+        previewIntentRevoked = true
+      }
+      return
+    }
+    if (cleanupOnDelete && cleanupSkipped === undefined) await artifacts.markGeneratedPending(sessionId)
+    else await artifacts.cancelPending(sessionId)
+    if (!cleanupAttachmentsOnDelete || cleanupSkipped !== undefined) await uploads.cancelPending(sessionId)
+  }
+  const retainedPreview = () => ({ removed: 0, bytes: 0, retained: null, reason: cleanupSkipped.reason, failed: [] })
   const finish = async (result) => {
+    await checkPreview(true)
+    if (cleanupSkipped !== undefined) await recordCleanupIntent()
     removed.add(sessionId)
     // Derived data is cleared only after proven log removal. Its failure is a
     // warning on a completed deletion, and an idempotent retry runs it again.
-    const warnings = await cascadeCaches(ctx, sessionId, paths)
+    const warnings = [...cleanupWarnings, ...await cascadeCaches(ctx, sessionId, paths)]
+    await operationCheckpoint(operationOptions, 'delete-caches-complete', { sessionId, warnings }, true)
     emitRemoved(ctx, sessionId)
     return {
       ...result,
       ...(warnings.length === 0 ? {} : { warnings }),
-      ...(cleanupOnDelete ? { cleanup: await cleanupDeletedArtifacts(ctx, sessionId, paths, artifacts) } : {}),
-      ...(cleanupAttachmentsOnDelete ? { attachments: await cleanupQueuedAttachments(ctx, sessionId, paths, attachmentGuard) } : {}),
+      ...(cleanupSkipped === undefined ? {} : { cleanupSkipped }),
+      ...(cleanupOnDelete ? { cleanup: cleanupSkipped !== undefined ? retainedPreview()
+        : await cleanupDeletedArtifacts(ctx, sessionId, paths, artifacts, preview?.selection) } : {}),
+      ...(cleanupAttachmentsOnDelete ? { attachments: cleanupSkipped !== undefined ? retainedPreview()
+        : preview !== undefined ? preview.attachmentRetention
+          : await cleanupQueuedAttachments(ctx, sessionId, paths, attachmentGuard) } : {}),
     }
   }
   await assertStoreDirectory(home, paths.sessionsRoot, true)
@@ -1172,8 +1773,14 @@ async function runDelete(ctx, sessionId, stopActivity, explicitPaths, cleanupOnD
     catch (error) { throw internalError(sessionId, 'its stored state could not be read; nothing was deleted', error) }
   }
   const directory = await locateSessionDir(sessionId, paths.sessionsRoot)
+  await operationCheckpoint(operationOptions, 'delete-inspected', { sessionId, originalTarget: directory === undefined ? null : await fileIdentity(directory),
+    authorization: { stopActivity, deletionScope: cleanupOnDelete ? cleanupAttachmentsOnDelete ? 'all' : 'generated' : cleanupAttachmentsOnDelete ? 'attachments' : 'session',
+      ...(preview === undefined ? { legacyRequest: true } : { expiresAt: preview.authorization?.expiresAt, frozen: preview.authorization?.frozen ?? [], selection: preview.selection }) } })
   const orphaned = typeof persistence?.stat === 'function' && snapshot == null && directory === undefined
-  if (orphaned && removed.has(sessionId)) return await finish({ deleted: true })
+  if (orphaned && removed.has(sessionId)) {
+    await recordCleanupIntent()
+    return await finish({ deleted: true })
+  }
   if (orphaned && !(await hasResidual(ctx, sessionId, paths)) && !(await artifacts.has(sessionId))
       && !(cleanupAttachmentsOnDelete && (await new AttachmentCleanupStore(home, paths).pending()).some(row => row.sessionId === sessionId))) {
     throw notFoundError(sessionId)
@@ -1186,7 +1793,7 @@ async function runDelete(ctx, sessionId, stopActivity, explicitPaths, cleanupOnD
   const backups = paths.backupRoot ?? backupRoot(home)
   const saveBackup = async (allowChanging = false) => {
     try {
-      await createBackupNow(ctx, sessionId, { ...paths, backupRoot: backups, beforeDelete: true })
+      await createBackupNow(ctx, sessionId, { ...paths, ...operationOptions, backupRoot: backups, beforeDelete: true })
     } catch (error) {
       // A running writer may prevent a consistent preflight snapshot. The user
       // authorized stopping it; only the post-stop backup must be consistent.
@@ -1198,6 +1805,8 @@ async function runDelete(ctx, sessionId, stopActivity, explicitPaths, cleanupOnD
   // reminders. Stopping activity itself cannot be rolled back; the final copy
   // below still captures events appended while that stop completes.
   if (!orphaned) await saveBackup(stopActivity)
+  if (preview !== undefined) { await checkPreview(false); preview.consume() }
+  await operationCheckpoint(operationOptions, 'delete-stopping', { sessionId })
   if (stopActivity) await stopSessionActivity(ctx, sessionId)
   await quiesceAndDetach(ctx, sessionId)
   if (stopActivity) {
@@ -1213,29 +1822,33 @@ async function runDelete(ctx, sessionId, stopActivity, explicitPaths, cleanupOnD
   if (orphaned) {
     // A storage read failure never reaches here: both stat and the filesystem
     // proved absence before any residual membership or cache is changed.
-    if (cleanupOnDelete) await artifacts.markPending(sessionId)
+    await recordCleanupIntent()
     await purgeSchedule(ctx, sessionId)
     return await finish({ deleted: true, alreadyGone: true })
   }
   let lease = await acquireDeletionLease(ctx, sessionId)
   try {
     await saveBackup()
+    await operationCheckpoint(operationOptions, 'delete-final-backup-complete', { sessionId })
+    await checkPreview(false)
     // Keep intent outside the log before its removal. A failed schedule purge
     // or removal leaves the session intact and cancels intent when proven live.
-    if (cleanupOnDelete) await artifacts.markPending(sessionId)
-    if (cleanupAttachmentsOnDelete) {
+    await recordCleanupIntent()
+    if (cleanupAttachmentsOnDelete && cleanupSkipped === undefined && preview === undefined) {
       const source = await locateSessionDir(sessionId, paths.sessionsRoot)
       if (source === undefined) throw conflict('The session disappeared before its upload references could be recorded')
       await new AttachmentCleanupStore(home, paths).capture(sessionId, source)
     }
     try {
       await purgeSchedule(ctx, sessionId)
+      await operationCheckpoint(operationOptions, 'delete-removing-log', { sessionId })
       // Native remove APIs acquire their own lease; release ours at this seam.
       if (typeof persistence?.remove === 'function' && typeof lease?.close === 'function') {
         await lease.close()
         lease = undefined
       }
       await removeStored(ctx, sessionId, paths)
+      await operationCheckpoint(operationOptions, 'delete-log-removed', { sessionId, logRemoved: true }, true)
     } catch (error) {
       if (cleanupOnDelete && await sessionSnapshot(persistence, sessionId).catch(() => undefined) != null) {
         await artifacts.cancelPending(sessionId).catch(cause => ctx.logger?.warn?.(String(cause)))
@@ -1248,21 +1861,261 @@ async function runDelete(ctx, sessionId, stopActivity, explicitPaths, cleanupOnD
   return await finish({ deleted: true })
 }
 
+/** Any entry protects the group; unreadable references are a verification failure. */
+async function backupRetentionStatus(paths, sessionId, excludedBackup) {
+  try {
+    const home = paths.home ?? dshHome()
+    const root = paths.backupRoot ?? backupRoot(home)
+    if (!(await assertStoreDirectory(home, root, true))) return undefined
+    const group = join(root, assertSessionId(sessionId))
+    if (!(await assertDirectoryPath(root, group, true))) return undefined
+    const entries = (await readdir(group)).filter(name => !SKIP_NAMES.has(name) && join(group, name) !== excludedBackup)
+    return entries.length > 0 ? {
+      code: 'retained-backup',
+      reason: 'Another backup still exists; additional file and cache cleanup was skipped',
+    } : undefined
+  } catch (error) {
+    return { code: 'verification-failed', reason: `Backup references cannot be verified: ${String(error?.message ?? error)}` }
+  }
+}
+
+async function backupRetentionReason(paths, sessionId, excludedBackup) {
+  return (await backupRetentionStatus(paths, sessionId, excludedBackup))?.reason
+}
+
 /** Only a proven-absent Session may lose its registered temporary files. */
 async function assertDeletedSession(ctx, sessionId, paths) {
   const persistence = ctx.get('sessionPersistence')
   if (typeof persistence?.stat !== 'function') throw conflict('Session absence cannot be verified in this profile')
-  if (await sessionSnapshot(persistence, sessionId) != null || ctx.get('sessions')?.get?.(sessionId) != null
-      || await locateSessionDir(sessionId, paths.sessionsRoot) !== undefined) {
-    throw conflict('The session still exists; its temporary files were retained')
+  const source = await sessionSnapshot(persistence, sessionId) != null ? 'persistence'
+    : ctx.get('sessions')?.get?.(sessionId) != null ? 'memory'
+      : await locateSessionDir(sessionId, paths.sessionsRoot) !== undefined ? 'directory' : undefined
+  if (source !== undefined) {
+    throw conflict('The session still exists; additional file and cache cleanup was skipped', {
+      cleanupSkipped: { code: 'session-exists', source },
+    })
   }
 }
 
+/** Read exact backup membership without the forgiving UI listing's error fallback. */
+async function fileBackups(paths, sessionId, { allowLegacy = false } = {}) {
+  const home = paths.home ?? dshHome()
+  const root = paths.backupRoot ?? backupRoot(home)
+  if (!(await assertStoreDirectory(home, root, true))) return []
+  const group = join(root, assertSessionId(sessionId))
+  if (!(await assertDirectoryPath(root, group, true))) return []
+  const result = []
+  for (const entry of await readdir(group, { withFileTypes: true })) {
+    if (SKIP_NAMES.has(entry.name)) continue
+    const path = join(group, entry.name)
+    await assertDirectoryPath(root, path)
+    const manifest = await readManifest(path)
+    if (manifest === undefined && allowLegacy) continue
+    if (manifest?.sessionId !== sessionId) throw conflict('A backup manifest is unreadable or belongs to another session; file cleanup was refused')
+    result.push({ ...manifest, path })
+  }
+  return result.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+}
+
+/** Reference scans must not mistake a failed UI listing for an empty backup store. */
+async function referenceBackups(paths) {
+  const home = paths.home ?? dshHome()
+  const root = paths.backupRoot ?? backupRoot(home)
+  if (!(await assertStoreDirectory(home, root, true))) return []
+  const rows = []
+  for (const group of await readdir(root, { withFileTypes: true })) {
+    if (group.name === '.pending' || SKIP_NAMES.has(group.name)) continue
+    const sessionId = assertSessionId(group.name)
+    const directory = join(root, group.name)
+    await assertDirectoryPath(root, directory)
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (SKIP_NAMES.has(entry.name)) continue
+      const path = join(directory, entry.name)
+      await assertDirectoryPath(root, path)
+      const manifest = await readManifest(path)
+      if (manifest !== undefined && manifest.sessionId !== sessionId) throw conflict('Backup reference identity does not match its group')
+      rows.push({ path, sessionId })
+    }
+  }
+  return rows
+}
+
+/** Flush loaded Sessions so a shared reference cannot hide in an undurable tail. */
+async function prepareGeneratedLiveCheck(ctx, persistence) {
+  const sessions = ctx?.get?.('sessions')
+  const persistenceOwner = corpusOwner(persistence)
+  const sessionOwner = corpusOwner(sessions)
+  let live = []
+  if (sessions != null) {
+    if (typeof sessions.list !== 'function' || typeof sessions.flush !== 'function') throw conflict('Loaded Session references cannot be verified')
+    live = sessions.list()
+    if (!Array.isArray(live) || live.some(session => !Number.isSafeInteger(session?.seq))) throw conflict('Loaded Session membership cannot be verified')
+  }
+  const versions = live.map(session => session.seq)
+  for (const session of live) {
+    if (await sessions.flush(session) === false) throw conflict('Loaded Session references could not be flushed')
+  }
+  return () => {
+    const currentSessions = ctx?.get?.('sessions')
+    if (corpusOwner(currentSessions) !== sessionOwner || corpusOwner(ctx?.get?.('sessionPersistence')) !== persistenceOwner) {
+      throw conflict('Session storage changed during generated-file cleanup')
+    }
+    const current = currentSessions == null ? [] : currentSessions.list()
+    if (!Array.isArray(current) || current.length !== live.length
+        || current.some((session, index) => session !== live[index] || session.seq !== versions[index])) {
+      throw conflict('Loaded Session references changed during generated-file cleanup')
+    }
+  }
+}
+
+/** Ancestor references also protect owned folders and the files inside them. */
+function generatedReferenceOverlaps(left, right) {
+  return [relative(left, right), relative(right, left)].some(path => path === ''
+    || (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path)))
+}
+
+/** Other explicit delivery or observed-creation references protect a source. */
+function generatedProtection(ctx, paths, sessionId) {
+  return async path => {
+    const persistence = ctx?.get?.('sessionPersistence')
+    if (typeof persistence?.list !== 'function' || typeof persistence.open !== 'function') {
+      return 'Other session file references cannot be verified; the source was retained'
+    }
+    let checkLive
+    try { checkLive = await prepareGeneratedLiveCheck(ctx, persistence) }
+    catch (error) { return `Session references cannot be verified: ${String(error?.message ?? error)}` }
+    const issues = []
+    const store = new DeliveredFileStore(ctx, paths, { listBackups: () => referenceBackups(paths) })
+    const refs = await store.references(issue => issues.push(issue))
+    if (issues.length > 0) return `File references cannot be verified: ${issues[0].reason}`
+    for (const [other, files] of refs) {
+      if (other !== sessionId && [...files.keys()].some(reference => generatedReferenceOverlaps(reference, path))) return `Another session or backup (${other}) references this file or folder`
+    }
+    try {
+      const snapshots = await persistence.list()
+      if (!Array.isArray(snapshots)) return 'Session membership cannot be verified; the source was retained'
+      for (const snapshot of snapshots) {
+        const id = snapshot?.header?.id
+        if (typeof id !== 'string') return 'A live session has no reliable identity; file references were retained'
+        if (id !== sessionId) {
+          const source = await locateSessionDir(assertSessionId(id), paths.sessionsRoot)
+          if (source === undefined) return 'A live session log cannot be located; file references were retained'
+          const references = await readGeneratedReferences(source)
+          if (references.paths.some(reference => generatedReferenceOverlaps(reference, path))) {
+            return `Another session (${id}) references this generated file or folder`
+          }
+        }
+        const handle = await persistence.open(id, 'read')
+        try {
+          if (handle.header?.id !== id) return 'Session input identity cannot be verified; the source was retained'
+          let offset = 0
+          for (;;) {
+            const batch = await handle.read(offset, 256)
+            if (!Array.isArray(batch?.events)) return 'Session inputs cannot be verified; the source was retained'
+            if (batch.events.length === 0) break
+            for (const event of batch.events) {
+              const inputs = inputFileReferences(event, handle.header?.cwd)
+              if (inputs.paths.some(reference => generatedReferenceOverlaps(reference, path)) || inputs.names.includes(basename(path).normalize('NFC').toLocaleLowerCase('en-US'))) return `A session (${id}) references this file or folder as user input`
+            }
+            offset += batch.events.length
+            if (!Number.isSafeInteger(offset)) return 'Session input inventory is too large to verify'
+          }
+        } finally { await handle.close() }
+      }
+      for (const backup of await referenceBackups(paths)) {
+        const refs = await readGeneratedReferences(backup.path)
+        if (backup.sessionId !== sessionId && refs.paths.some(reference => generatedReferenceOverlaps(reference, path))) {
+          return `A retained backup (${backup.sessionId}) references this generated file or folder`
+        }
+        if (refs.inputs.paths.some(reference => generatedReferenceOverlaps(reference, path)) || refs.inputs.names.includes(basename(path).normalize('NFC').toLocaleLowerCase('en-US'))) {
+          return `A retained backup (${backup.sessionId}) references this file or folder as user input`
+        }
+      }
+      checkLive()
+    } catch (error) { return `Session input references cannot be verified: ${String(error?.message ?? error)}` }
+    return undefined
+  }
+}
+
+const combineCleanup = (left, right) => ({
+  removed: (left.removed ?? 0) + (right.removed ?? 0),
+  bytes: (left.bytes ?? 0) + (right.bytes ?? 0),
+  retained: left.retained === null || right.retained === null ? null : (left.retained ?? 0) + (right.retained ?? 0),
+  failed: [...(left.failed ?? []), ...(right.failed ?? [])],
+  ...(left.reason === undefined && right.reason === undefined ? {} : { reason: [left.reason, right.reason].filter(Boolean).join('; ') }),
+})
+
+async function cleanupDeliveredSources(ctx, sessionId, paths, selected) {
+  const result = { removed: 0, bytes: 0, retained: 0, failed: [] }
+  const seen = new Set()
+  try {
+    const backups = await fileBackups(paths, sessionId)
+    const protect = generatedProtection(ctx, paths, sessionId)
+    for (const backup of backups) {
+      if (backup.generatedFiles === undefined) continue
+      await validateGeneratedFiles(backup.path, backup.generatedFiles, { home: paths.home })
+      const entries = [...backup.generatedFiles.entries, ...(backup.generatedFiles.directories ?? [])]
+        .filter(entry => !seen.has(entry.id) && (selected === undefined || selected.includes(entry.id)))
+      for (const entry of entries) seen.add(entry.id)
+      if (entries.length === 0) continue
+      const cleanup = await cleanupGeneratedFiles(backup.path, backup.generatedFiles, { home: paths.home, protect, ids: entries.map(entry => entry.id) })
+      Object.assign(result, combineCleanup(result, cleanup))
+    }
+    if (selected !== undefined) for (const id of selected) if (!seen.has(id)) {
+      result.retained++
+      result.failed.push({ id, reason: 'No verified backup payload owns this delivered file' })
+    }
+    if (selected === undefined) {
+      const external = await new DeliveredFileStore(ctx, paths, { listBackups }).files(sessionId)
+      for (const row of external) if (!seen.has(row.id) && row.available) {
+        result.retained++
+        result.failed.push({ id: row.id, reason: 'The delivered source has no verified backup copy and was retained' })
+      }
+    }
+  } catch (error) {
+    result.retained = selected?.length ?? null
+    result.failed.push({ id: sessionId, reason: String(error?.message ?? error) })
+  }
+  return result
+}
+
+async function removeBackedArtifacts(sessionId, paths, artifacts, selected) {
+  const backups = await fileBackups(paths, sessionId)
+  if (backups.length === 0) return selected === undefined
+    ? artifacts.cleanup(sessionId) : artifacts.removeSelected(sessionId, selected)
+  const covered = new Map()
+  for (const backup of backups) {
+    if (backup.artifactFiles === undefined) continue
+    await artifacts.validateBackup(sessionId, backup.path, backup.artifactFiles)
+    for (const entry of backup.artifactFiles.entries) {
+      const key = JSON.stringify([entry.id, entry.name, entry.bytes, entry.sha256])
+      covered.set(key, true)
+    }
+  }
+  const rows = (await artifacts.files(sessionId)).filter(row => selected === undefined || selected.includes(row.id))
+  const safe = rows.filter(row => covered.has(JSON.stringify([row.id, row.name, row.bytes, row.sha256])))
+  const result = safe.length === 0 ? { removed: 0, bytes: 0, retained: 0, failed: [] }
+    : await artifacts.removeSelected(sessionId, safe.map(row => row.id))
+  const unbacked = rows.filter(row => !safe.includes(row))
+  result.retained += unbacked.length
+  result.failed.push(...unbacked.map(row => ({ id: row.id, reason: 'A retained backup has no verified payload for this registered file' })))
+  if (unbacked.length > 0) result.reason = 'Files without verified backup contents were retained'
+  return result
+}
+
 /** A cleanup failure never disguises an already completed log deletion. */
-async function cleanupDeletedArtifacts(ctx, sessionId, paths, artifacts) {
+async function cleanupDeletedArtifacts(ctx, sessionId, paths, artifacts, selection) {
   try {
     await assertDeletedSession(ctx, sessionId, paths)
-    return await artifacts.cleanup(sessionId)
+    const registered = await removeBackedArtifacts(sessionId, paths, artifacts, selection?.artifacts)
+    const result = combineCleanup(registered, await cleanupDeliveredSources(ctx, sessionId, paths, selection?.delivered))
+    // Only legacy whole-session requests authorize automatic broad retry.
+    // A token selection expires with this invocation, including retained files.
+    if (selection === undefined) {
+      if (result.retained !== 0 || result.failed.length > 0) await artifacts.markGeneratedPending(sessionId)
+      else await artifacts.cancelPending(sessionId)
+    }
+    return result
   } catch (error) {
     ctx.logger?.warn?.(`session-backup: temporary files for '${sessionId}' were retained: ${String(error)}`)
     return { removed: 0, bytes: 0, retained: null, failed: [{ id: sessionId, reason: String(error?.message ?? error) }] }
@@ -1318,14 +2171,28 @@ async function prepareAttachmentLiveCheck(ctx, paths, guard) {
   return check
 }
 
-async function cleanupQueuedAttachments(ctx, sessionId, paths, guard) {
+async function cleanupQueuedAttachments(ctx, sessionId, paths, guard, selected) {
   try {
     const store = new AttachmentCleanupStore(paths.home ?? dshHome(), paths)
     const observer = guard ?? observeAttachmentUse(ctx, paths.home ?? dshHome())
-    return await store.cleanup(sessionId, observer, () => prepareAttachmentLiveCheck(ctx, paths, observer))
+    const result = selected === undefined
+      ? await store.cleanup(sessionId, observer, () => prepareAttachmentLiveCheck(ctx, paths, observer))
+      : await store.removeSelected(sessionId, selected, { guard: observer, prepareLive: () => prepareAttachmentLiveCheck(ctx, paths, observer) })
+    reportAttachmentCleanup(ctx, sessionId, result)
+    return result
   } catch (error) {
     ctx?.logger?.warn?.(`session-backup: upload cleanup for '${sessionId}' retained files: ${String(error)}`)
     return { removed: 0, bytes: 0, retained: null, deferred: 0, failed: [{ id: sessionId, reason: String(error?.message ?? error) }] }
+  }
+}
+
+function reportAttachmentCleanup(ctx, sessionId, result) {
+  if ((result?.restartRequired ?? 0) > 0) {
+    ctx?.logger?.warn?.(`session-backup: upload cleanup for '${sessionId}' deferred ${result.restartRequired} copy/copies because the attachment observer started after the Web listener; files were retained`)
+  }
+  if (Array.isArray(result?.failed) && result.failed.length > 0) {
+    const reasons = [...new Set(result.failed.map(item => String(item?.reason ?? item?.code ?? 'Unknown cleanup error')))].slice(0, 3)
+    ctx?.logger?.warn?.(`session-backup: upload cleanup for '${sessionId}' failed in ${result.failed.length} item(s): ${reasons.join('; ')}`)
   }
 }
 
@@ -1336,13 +2203,16 @@ export async function retryAttachmentCleanup(ctx, paths, guard) {
   const results = failures.map(({ sessionId, reason }) => ({
     kind: 'attachments', sessionId, removed: 0, bytes: 0, retained: null, deferred: 0, failed: [{ id: sessionId, reason }],
   }))
+  for (const { sessionId, reason } of failures) {
+    ctx?.logger?.warn?.(`session-backup: upload cleanup inventory for '${sessionId}' could not be read: ${reason}`)
+  }
   for (const { sessionId } of pending) results.push({
     kind: 'attachments', sessionId, ...await cleanupQueuedAttachments(ctx, sessionId, paths, guard),
   })
   return results
 }
 
-/** Retry only marked inventories, serializing with backup restoration. */
+/** Retry only explicitly marked cleanup intents, serialized with restoration. */
 export async function retryArtifactCleanup(ctx, paths) {
   const artifacts = new SessionArtifactStore(paths.home ?? dshHome())
   const failures = []
@@ -1350,14 +2220,22 @@ export async function retryArtifactCleanup(ctx, paths) {
   const results = failures.map(({ sessionId, reason }) => ({
     sessionId, removed: 0, bytes: 0, retained: null, failed: [{ id: sessionId, reason }],
   }))
-  for (const { sessionId } of pending) {
+  const marked = new Set(pending.map(row => row.sessionId))
+  for (const sessionId of marked) {
     if (deleting.has(sessionId)) continue
     const group = resolve(paths.backupRoot ?? backupRoot(paths.home ?? dshHome()), sessionId)
-    results.push(await withBackupGroup(group, async () => {
-      // Restoration may have cancelled this marker while we waited for its lock.
-      if (!(await artifacts.pending()).some(entry => entry.sessionId === sessionId)) return { sessionId, skipped: true }
+    const result = await withBackupGroup(group, () => withAttachmentReferences(paths.home ?? dshHome(), async () => {
+      // A narrower deletion may have revoked this snapshot's intent while this
+      // retry waited for an earlier session or the shared group lock.
+      try {
+        if (!(await artifacts.isPending(sessionId))) return undefined
+      } catch (error) {
+        return { sessionId, removed: 0, bytes: 0, retained: null, failed: [{ id: sessionId, reason: String(error?.message ?? error) }] }
+      }
+      // cleanupDeletedArtifacts verifies absence again under the same group lock.
       return { sessionId, ...await cleanupDeletedArtifacts(ctx, sessionId, paths, artifacts) }
     }))
+    if (result !== undefined) results.push(result)
   }
   return results
 }
@@ -1380,6 +2258,511 @@ function emitRemoved(ctx, sessionId) {
 function deletePaths() {
   const home = dshHome()
   return { home, sessionsRoot: sessionsRoot(home), storagesRoot: join(home, 'storages') }
+}
+
+/** Manual deletion is a frozen, expiring two-step intent, independent of automatic settings. */
+function createCleanupRemovalService(stores, inventory, guardOf, { now = Date.now } = {}, prepareLive) {
+  const plans = new Map()
+  const lifetime = 5 * 60_000
+  const maximum = 10_000
+  const keyOf = item => JSON.stringify([item.sessionId, item.source, item.id])
+  const fingerprint = file => JSON.stringify([file.sha256 ?? null, file.bytes, [...(file.paths ?? [])].sort()])
+  const prune = () => {
+    for (const [token, plan] of plans) if (plan.expiresAt <= now()) plans.delete(token)
+    while (plans.size >= 32) plans.delete(plans.keys().next().value)
+  }
+  const refOf = item => {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)
+      || !Object.hasOwn(stores, item.source) || typeof item.id !== 'string' || item.id.length === 0 || item.id.length > 512) {
+      throw badRequest('Each selected file requires a registered source, sessionId and id')
+    }
+    return { sessionId: assertSessionId(item.sessionId), source: item.source, id: item.id }
+  }
+  const previewRemoval = async request => {
+    if (request === null || typeof request !== 'object' || Array.isArray(request)
+      || !['all', 'selected'].includes(request.scope)) throw badRequest('Choose selected files or all registered files')
+    prune()
+    let refs
+    let groups
+    if (request.scope === 'selected') {
+      if (!Array.isArray(request.items) || request.items.length === 0 || request.items.length > maximum) {
+        throw badRequest(`Select between 1 and ${maximum} registered files`)
+      }
+      refs = [...new Map(request.items.map(refOf).map(ref => [keyOf(ref), ref])).values()]
+    } else {
+      if (request.items !== undefined) throw badRequest('An all-files preview cannot include a separate selection')
+      const snapshot = await inventory()
+      const errors = snapshot.errors
+      if (errors.length > 0) throw failure('session-backup/incomplete-inventory', 'Some file ledgers could not be read; all-files deletion cannot be confirmed', 409, errors)
+      groups = snapshot.groups
+    }
+    const files = []
+    const readGroup = async (sessionId, source, selected) => {
+      const store = stores[source]
+      if (typeof store.removeSelected !== 'function') throw conflict('The file-removal implementation is not available; reload the plugin')
+      const rows = await store.files(sessionId, source === 'attachments' ? { guard: guardOf(), assessReferences: true } : {})
+      const wanted = selected === undefined ? undefined : new Set(selected.map(ref => ref.id))
+      const found = new Set()
+      for (const row of rows) {
+        if (wanted !== undefined && !wanted.has(row.id)) continue
+        if (row.readOnly === true) {
+          if (wanted !== undefined) throw conflict(row.reason ?? 'This file has no removable source backed by verified contents')
+          continue
+        }
+        files.push({ ...row, source, sessionId })
+        found.add(row.id)
+        if (files.length > maximum) throw badRequest(`More than ${maximum} files require smaller deletion selections`)
+      }
+      if (wanted !== undefined && found.size !== wanted.size) throw conflict('A selected file is no longer registered; refresh the list before confirming')
+    }
+    if (refs !== undefined) {
+      const grouped = new Map()
+      for (const ref of refs) {
+        const key = JSON.stringify([ref.sessionId, ref.source])
+        if (!grouped.has(key)) grouped.set(key, [])
+        grouped.get(key).push(ref)
+      }
+      for (const selected of grouped.values()) await readGroup(selected[0].sessionId, selected[0].source, selected)
+    } else {
+      for (const group of groups) {
+        for (const source of Object.keys(stores)) if (group[source] > 0) await readGroup(group.sessionId, source)
+      }
+    }
+    if (files.length === 0) throw conflict('No registered files remain; refresh the file list')
+    const plan = {
+      token: randomUUID(), scope: request.scope, count: files.length,
+      bytes: files.reduce((sum, file) => sum + file.bytes, 0),
+      expiresAt: now() + lifetime, files,
+    }
+    // Keep private membership and paths: neither a UI nor an in-process caller
+    // can broaden the approved snapshot by mutating its returned object.
+    plans.set(plan.token, structuredClone(plan))
+    return plan
+  }
+  const remove = async request => {
+    if (request === null || typeof request !== 'object' || Array.isArray(request)
+      || typeof request.token !== 'string' || request.confirmed !== true
+      || Object.keys(request).some(key => !['token', 'confirmed'].includes(key))) {
+      throw badRequest('A preview token and explicit second confirmation are required')
+    }
+    const plan = plans.get(request.token)
+    if (!plan || plan.expiresAt <= now()) {
+      plans.delete(request.token)
+      throw conflict('This deletion confirmation has expired or was already used; check the file list again')
+    }
+    // Consume before awaiting any IO, so double clicks/replays cannot execute
+    // the same intent twice. Later registrations are never appended to it.
+    plans.delete(request.token)
+    const grouped = new Map()
+    for (const file of plan.files) {
+      const key = JSON.stringify([file.sessionId, file.source])
+      if (!grouped.has(key)) grouped.set(key, [])
+      grouped.get(key).push(file)
+    }
+    const result = { removed: 0, bytes: 0, retained: 0, failed: [], results: [] }
+    for (const selected of grouped.values()) {
+      const { sessionId, source } = selected[0]
+      let unprocessed = selected
+      try {
+        const current = await stores[source].files(sessionId)
+        const safe = []
+        for (const planned of selected) {
+          const row = current.find(file => file.id === planned.id)
+          if (!row || fingerprint(row) !== fingerprint(planned)) {
+            result.retained++
+            result.failed.push({ sessionId, source, id: planned.id, reason: 'The registered file changed or was removed after the preview; check it again' })
+          } else safe.push(planned.id)
+        }
+        if (safe.length === 0) continue
+        unprocessed = selected.filter(file => safe.includes(file.id))
+        const guard = source === 'attachments' ? guardOf() : undefined
+        const removed = await stores[source].removeSelected(sessionId, safe, source === 'attachments'
+          ? { guard, prepareLive: () => prepareLive(guard) } : {})
+        result.removed += removed.removed ?? 0
+        result.bytes += removed.bytes ?? 0
+        result.retained += removed.retained ?? 0
+        result.failed.push(...(removed.failed ?? []).map(issue => ({ ...issue, sessionId, source })))
+        result.results.push({ ...removed, sessionId, source })
+      } catch (error) {
+        result.retained += unprocessed.length
+        result.failed.push(...unprocessed.map(file => ({ sessionId, source, id: file.id, reason: String(error?.message ?? error) })))
+      }
+    }
+    return result
+  }
+  return { previewRemoval, remove }
+}
+
+/** Read original candidates using the existing stores; never flush, capture or create a backup. */
+export function createSessionDeletionPreview(ctx, paths, fileService, timing = {}) {
+  const home = paths.home ?? dshHome()
+  const root = paths.backupRoot ?? backupRoot(home)
+  const artifacts = new SessionArtifactStore(home)
+  const uploads = new AttachmentCleanupStore(home, paths)
+  const readGroup = async sessionId => {
+    const errors = []
+    const issue = (source, error) => errors.push({ source, code: error?.code, reason: String(error?.message ?? error) })
+    let backups = null
+    try { backups = (await fileBackups(paths, sessionId)).map(({ path, createdAt, title }) => ({ path, createdAt, title })) }
+    catch (error) { issue('backups', error) }
+    let inventory = { files: [], errors: [] }
+    try { inventory = await fileService.files(sessionId) }
+    catch (error) { issue('delivered', error); issue('artifacts', error); issue('attachments', error) }
+    errors.push(...inventory.errors)
+    const rows = new Map(inventory.files.map(file => [JSON.stringify([file.source, file.id]), file]))
+    try {
+      // Keep the original managed path even when a UI row also exposes its retained payload.
+      for (const file of await artifacts.files(sessionId)) {
+        const key = JSON.stringify(['artifacts', file.id])
+        rows.set(key, { ...rows.get(key), ...file, source: 'artifacts', originalPaths: file.paths })
+      }
+    } catch (error) { issue('artifacts', error) }
+    let source
+    try { source = await locateSessionDir(sessionId, paths.sessionsRoot) }
+    catch (error) { issue('delivered', error); issue('attachments', error) }
+    if (source !== undefined) {
+      try {
+        const refs = await readGeneratedReferences(source, { home })
+        for (const path of refs.paths) {
+          const id = createHash('sha256').update(path).digest('hex')
+          const key = JSON.stringify(['delivered', id])
+          const directory = refs.directories.some(item => item.path === path)
+          const protectedInput = refs.inputs.paths.includes(path) || refs.inputs.names.includes(basename(path).normalize('NFC').toLocaleLowerCase('en-US'))
+          const rel = typeof refs.cwd === 'string' ? relative(refs.cwd, path) : '..'
+          const eligible = rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+            && !generatedReferenceOverlaps(home, path) && !protectedInput
+          const existing = rows.get(key)
+          rows.set(key, {
+            ...existing, id, name: basename(path), source: 'delivered', kind: directory ? 'generated-directory' : 'delivered',
+            sourcePath: path, paths: [...new Set([path, ...(existing?.paths ?? [])])],
+            ...(existing === undefined ? { available: true, status: 'live-reference', readOnly: directory || !eligible } : {}),
+            disposition: eligible ? 'candidate' : 'retained',
+            reasonCode: eligible ? 'verify-at-execution' : protectedInput ? 'user-input' : 'outside-owned-workspace',
+            reason: eligible
+              ? directory ? 'Candidate for non-recursive removal only after authorized descendants; final backup and provenance checks run during deletion'
+                : 'Candidate for archiving before cleanup; execution still verifies ownership, unchanged content and other references'
+              : protectedInput ? 'User input or attachment metadata protects this source' : 'This path is outside the eligible owned workspace',
+          })
+        }
+      } catch (error) { issue('delivered', error) }
+      try {
+        for (const file of await previewAttachmentFiles(home, source)) {
+          rows.set(JSON.stringify(['attachments', file.id]), { ...file, source: 'attachments' })
+        }
+      } catch (error) { issue('attachments', error) }
+    }
+    // Pending objects also remain subject to backup and in-flight reference checks.
+    for (const [key, file] of rows) if (file.source === 'attachments' && file.disposition === undefined) {
+      rows.set(key, { ...file, readOnly: true, disposition: ['unsafe', 'unverified'].includes(file.status) ? 'unknown' : file.status === 'missing' ? 'missing' : 'retained',
+        reasonCode: 'upload-reference-checks', reason: file.reason ?? 'Upload cleanup remains reference protected; immediate space release is not promised' })
+    }
+    return { sessionId, title: await readSessionTitle(ctx, sessionId) ?? backups?.[0]?.title ?? sessionId,
+      files: [...rows.values()], errors, backups }
+  }
+  return createDeletionPreviewService({
+    readGroup, backupRoot: root, assertSessionId,
+    lock: (sessionId, run) => withBackupGroup(resolve(root, sessionId), () => withAttachmentReferences(home, run)),
+    readFinalRows: async (sessionId, scope) => [
+      ...(['generated', 'all'].includes(scope) ? (await artifacts.files(sessionId)).map(file => ({ ...file, source: 'artifacts' })) : []),
+      ...(['attachments', 'all'].includes(scope) ? (await uploads.files(sessionId)).map(file => ({ ...file, source: 'attachments' })) : []),
+    ],
+    ...timing,
+  })
+}
+
+/** Inventory, desktop gestures, and confirmed removal share Host-owned membership checks. */
+export function createCleanupFileService(ctx, paths, artifacts, uploads, guardOf = () => undefined, timing = {}) {
+  const delivered = new DeliveredFileStore(ctx, paths, { listBackups })
+  const backedRows = async (sessionId, kind, options = {}) => {
+    const base = kind === 'delivered' ? await delivered.files(sessionId, options) : await artifacts.files(sessionId, options)
+    const rows = new Map(base.map(row => [row.id, row]))
+    const overlaid = new Set()
+    for (const backup of await fileBackups(paths, sessionId, { allowLegacy: true })) {
+      if (kind === 'delivered') {
+        if (backup.generatedFiles === undefined) continue
+        const described = await describeGeneratedFiles(backup.path, backup.generatedFiles, { home: paths.home })
+        for (const skipped of backup.generatedFiles.skipped ?? []) {
+          const row = [...rows.values()].find(item => item.paths.includes(skipped.path))
+          if (row !== undefined && !overlaid.has(row.id)) rows.set(row.id, { ...row, readOnly: true, reason: skipped.reason })
+        }
+        for (const row of described) if (!overlaid.has(row.id) && (options.id === undefined || options.id === row.id)) {
+          rows.set(row.id, row)
+          overlaid.add(row.id)
+        }
+      } else {
+        if (backup.artifactFiles === undefined) continue
+        await artifacts.validateBackup(sessionId, backup.path, backup.artifactFiles)
+        for (const entry of backup.artifactFiles.entries) {
+          if (overlaid.has(entry.id) || (options.id !== undefined && options.id !== entry.id)) continue
+          const existing = rows.get(entry.id)
+          const payload = join(backup.path, entry.payload)
+          rows.set(entry.id, existing === undefined
+            ? { id: entry.id, name: entry.name, kind: 'artifact', bytes: entry.bytes, sha256: entry.sha256,
+              paths: [payload], available: true, status: 'backup-only', readOnly: true,
+              reason: 'The live copy was cleaned; restore the session to recover it, or delete its backup to remove the held copy' }
+            : { ...existing, paths: existing.available ? [...existing.paths, payload] : [payload],
+              available: true, status: existing.available ? 'backed-up' : existing.status,
+              readOnly: !existing.available, backupPath: payload })
+          overlaid.add(entry.id)
+        }
+      }
+    }
+    return [...rows.values()]
+  }
+  const backedInventory = async (base, kind, options = {}) => {
+    const ids = new Set((await base.inventory(options)).map(row => row.sessionId))
+    for (const row of await listBackups(paths.backupRoot ?? backupRoot(paths.home ?? dshHome()))) ids.add(row.sessionId)
+    const result = []
+    for (const sessionId of ids) {
+      try {
+        const rows = await backedRows(sessionId, kind, options)
+        if (rows.length > 0) result.push({ sessionId, count: rows.length, bytes: rows.reduce((sum, row) => sum + row.bytes, 0),
+          removable: rows.filter(row => row.readOnly !== true).length,
+          fingerprint: cleanupRowsFingerprint(rows, kind) })
+      } catch (error) { options.onError?.({ sessionId, reason: String(error?.message ?? error) }) }
+    }
+    return result
+  }
+  const lock = (sessionId, operation) => withBackupGroup(
+    resolve(paths.backupRoot ?? backupRoot(paths.home ?? dshHome()), sessionId), operation)
+  const stores = {
+    artifacts: {
+      inventory: options => backedInventory(artifacts, 'artifacts', options),
+      files: (sessionId, options) => backedRows(sessionId, 'artifacts', options),
+      removeSelected: (sessionId, ids) => lock(sessionId, () => removeBackedArtifacts(sessionId, paths, artifacts, ids)),
+    },
+    attachments: {
+      inventory: options => uploads.inventory({ ...options, includeFingerprint: true, guard: guardOf() }),
+      files: (sessionId, options) => uploads.files(sessionId, options),
+      removeSelected: (sessionId, ids, options) => uploads.removeSelected(sessionId, ids, options),
+    },
+    delivered: {
+      inventory: options => backedInventory(delivered, 'delivered', options),
+      files: (sessionId, options) => backedRows(sessionId, 'delivered', options),
+      removeSelected: (sessionId, ids) => lock(sessionId, () => withAttachmentReferences(paths.home ?? dshHome(),
+        () => cleanupDeliveredSources(ctx, sessionId, paths, ids))),
+    },
+  }
+  const desktop = () => {
+    const controller = ctx.get('sessionController')
+    try {
+      const value = controller?.workspaceDesktop?.()
+      if (value && typeof value.available === 'boolean') return value
+    } catch { /* Missing native support never prevents reading the inventory. */ }
+    return { name: '', available: false, fileManager: null }
+  }
+  const inventory = async () => {
+    const groups = new Map()
+    const fingerprints = new Map()
+    const errors = []
+    for (const [source, store] of Object.entries(stores)) {
+      let rows = []
+      try { rows = await store.inventory({ onError: issue => errors.push({ source, ...issue }) }) }
+      catch (error) { errors.push({ source, reason: String(error?.message ?? error) }) }
+      for (const row of rows) {
+        if (row.count === 0) continue
+        const group = groups.get(row.sessionId) ?? { sessionId: row.sessionId, count: 0, bytes: 0, artifacts: 0, attachments: 0, delivered: 0, removable: 0 }
+        group.removable += row.removable ?? row.count
+        group.count += row.count
+        group.bytes += row.bytes
+        group[source] += row.count
+        groups.set(row.sessionId, group)
+        const bySource = fingerprints.get(row.sessionId) ?? {}
+        bySource[source] = typeof row.fingerprint === 'string' ? row.fingerprint : null
+        fingerprints.set(row.sessionId, bySource)
+      }
+    }
+    for (const group of groups.values()) {
+      const errorsForSession = errors.filter(issue => issue.sessionId === group.sessionId)
+      group.fingerprint = errorsForSession.length > 0 || errors.some(issue => issue.sessionId === undefined)
+        ? null : cleanupGroupFingerprint(fingerprints.get(group.sessionId) ?? {})
+      group.title = await readSessionTitle(ctx, group.sessionId)
+      if (group.title === undefined) {
+        // Only read metadata under this exact backup group, never scan the workspace.
+        try {
+          const root = resolve(paths.backupRoot)
+          const directory = join(root, group.sessionId)
+          await assertDirectoryPath(root, directory)
+          const entries = (await readdir(directory, { withFileTypes: true })).filter(entry => entry.isDirectory()).sort((a, b) => b.name.localeCompare(a.name))
+          for (const entry of entries) {
+            const path = join(directory, entry.name)
+            await assertDirectoryPath(root, path)
+            const manifest = await readManifest(path)
+            if (typeof manifest?.title === 'string' && manifest.title.trim() !== '') { group.title = manifest.title; break }
+          }
+        } catch { /* A deleted session without a backup remains identifiable by ID. */ }
+      }
+    }
+    return { groups: [...groups.values()], errors, desktop: desktop() }
+  }
+  const files = async sessionId => {
+    assertSessionId(sessionId)
+    const items = []
+    const errors = []
+    const fingerprints = {}
+    const attachmentFingerprint = async () => {
+      try { return await uploads.fingerprint?.(sessionId, { guard: guardOf() }) ?? null }
+      catch { return null }
+    }
+    for (const [source, store] of Object.entries(stores)) {
+      try {
+        const before = source === 'attachments' ? await attachmentFingerprint() : null
+        const rows = await store.files(sessionId, source === 'attachments'
+          ? { guard: guardOf(), assessReferences: true }
+          : source === 'delivered' ? { onError: issue => errors.push({ source, ...issue }) } : {})
+        if (source === 'attachments' && rows.length > 0) {
+          const after = await attachmentFingerprint()
+          fingerprints[source] = typeof before === 'string' && before === after
+            && !rows.some(row => row.status === 'unverified' || row.status === 'unsafe') ? after : null
+        } else fingerprints[source] = cleanupRowsFingerprint(rows, source)
+        items.push(...rows.map(row => ({ ...row, source })))
+      } catch (error) { errors.push({ source, reason: String(error?.message ?? error) }) }
+    }
+    return { sessionId, files: items, errors, fingerprint: errors.length > 0 ? null : cleanupGroupFingerprint(fingerprints) }
+  }
+  const act = async (request, signal) => {
+    if (request === null || typeof request !== 'object' || Array.isArray(request)) throw badRequest('A file action is required')
+    const { sessionId, source, id, path, action } = request
+    assertSessionId(sessionId)
+    if (!Object.hasOwn(stores, source) || typeof id !== 'string' || typeof path !== 'string'
+      || !['reveal', 'open'].includes(action) || Object.hasOwn(request, 'application')) {
+      throw badRequest('Invalid registered file action')
+    }
+    // Re-read the ledger and verify only the selected object on every gesture.
+    // Caller-supplied paths never become targets without exact membership.
+    const rows = await stores[source].files(sessionId, { id })
+    const file = rows.find(row => row.id === id)
+    if (!file?.available || !file.paths.includes(path)) throw conflict('The registered file is missing, changed, or no longer available; refresh the file list')
+    const controller = ctx.get('sessionController')
+    const target = desktop()
+    if (!target.available || typeof controller?.openWorkspacePath !== 'function') throw conflict('Opening files is not available on this Host; copy the path instead')
+    return await controller.openWorkspacePath({ path, ...(action === 'reveal' ? { action } : {}) }, signal)
+  }
+  return { inventory, files, act, ...createCleanupRemovalService(stores, inventory, guardOf, timing,
+    guard => prepareAttachmentLiveCheck(ctx, paths, guard)) }
+}
+
+/** Reconcile receipts against current files. No destructive work runs on startup. */
+function createOperationService(ctx, paths, operations, active) {
+  const present = record => ({ operationId: record.id, kind: record.kind, sessionId: record.sessionId ?? record.evidence?.sessionId,
+    path: record.path, request: record.request, authorization: record.authorization, status: record.status, stage: record.stage, createdAt: record.createdAt, updatedAt: record.updatedAt,
+    ...(record.error === undefined ? {} : { error: record.error }) })
+  const get = async id => {
+    const record = await operations.get(id)
+    if (record === null) throw notFound('Operation record not found')
+    return record
+  }
+  const sameIdentity = (a, b) => a !== null && b != null && a.dev === b.dev && a.ino === b.ino
+  const assessmentOf = async record => {
+    const answer = (status, summary, flags = {}) => ({ status, summary, canRetryCaches: false, canRetryAttachment: false, canRecoverBackup: false, ...flags })
+    if (active.has(record.id)) return answer('running', 'This operation is still running; wait before checking again.')
+    const evidence = record.evidence ?? {}
+    const sessionId = record.sessionId ?? evidence.sessionId
+    if (record.kind === 'delete' || record.kind === 'remove') {
+      const reachedRemoval = record.kind === 'delete'
+        ? evidence.logRemoved === true || record.history.some(item => item.stage === 'delete-removing-log')
+        : evidence.backupRemoved === true || record.history.some(item => item.stage === 'remove-backup-starting')
+      if (!reachedRemoval) return answer('confirmation-required', 'The operation did not establish removal. Inspect the current item and confirm a new request.')
+      if (record.kind === 'remove') {
+        const target = assertInside(paths.backupRoot, record.path, 'backup path')
+        if (relative(paths.backupRoot, target).split(sep).length !== 2) throw badRequest('Invalid recorded backup path')
+        if (await pathExists(target)) return answer('confirmation-required', 'A backup currently exists at this path; confirm a new request.')
+        try { await assertDeletedSession(ctx, assertSessionId(sessionId), paths) }
+        catch (error) {
+          if (error?.details?.cleanupSkipped?.code === 'session-exists') return answer('completed', 'The backup was removed; the live session remains unchanged.')
+          return answer('unverified', String(error?.message ?? error))
+        }
+      } else {
+        try { await assertDeletedSession(ctx, assertSessionId(sessionId), paths) }
+        catch (error) {
+          return answer(error?.details?.cleanupSkipped?.code === 'session-exists' ? 'session-present' : 'unverified', String(error?.message ?? error))
+        }
+      }
+      const warnings = record.result?.warnings ?? []
+      const retryNeeded = record.status !== 'completed' || warnings.length > 0
+      const lastRetry = record.annotations?.findLast(item => item.evidence?.kind === 'cache-retry')
+      const retryComplete = lastRetry?.evidence?.warnings?.length === 0
+      return answer(retryNeeded && !retryComplete ? 'cleanup-pending' : 'completed',
+        retryNeeded && !retryComplete ? 'The original session is absent. Only derived cache and workspace cleanup may be retried; file deletion requires a new preview.'
+          : 'The session is absent and the operation receipt is complete. Backups may intentionally protect cached data.',
+        { canRetryCaches: retryNeeded && !retryComplete })
+    }
+    if (record.kind === 'restore') {
+      const expected = evidence.restoreTarget
+      if (!expected) return answer('confirmation-required', 'Restoration did not establish a complete session. Review the retained backup before confirming a new restore.')
+      const target = assertInside(paths.sessionsRoot, expected.path, 'restored session path')
+      if (basename(target) !== sessionId) throw badRequest('Invalid recorded restored session path')
+      await assertStoreDirectory(paths.home, paths.sessionsRoot)
+      await assertDirectoryPath(paths.sessionsRoot, target, true)
+      if (!sameIdentity(await fileIdentity(target), expected)) return answer('target-changed', 'The restored session directory is missing or has changed; the old operation cannot modify it.')
+      const completeLog = record.history.some(item => item.stage === 'restore-log-complete')
+      if (!completeLog) return answer('partial-restore', 'A partial restored session exists. The retained backup must be reviewed; files will not be overwritten or rolled back automatically.')
+      const attachment = evidence.attachment
+      const retried = record.annotations?.findLast(item => item.evidence?.kind === 'attachment-retry')?.evidence?.attachment
+      const needsAttachment = (retried ?? attachment)?.placement === 'unknown'
+      return answer(needsAttachment ? 'attachment-pending' : 'completed', needsAttachment
+        ? 'The session files were restored. Workspace registration may be retried without copying or deleting files.'
+        : 'The restored session directory still matches the receipt.', { canRetryAttachment: needsAttachment })
+    }
+    if (record.kind === 'create') {
+      const destination = evidence.destination ?? evidence.backupPath
+      if (!destination) return answer('confirmation-required', 'Backup creation did not publish a verified copy. Confirm a new backup request.')
+      const target = assertInside(paths.backupRoot, destination, 'backup destination')
+      if (relative(paths.backupRoot, target).split(sep).length !== 2) throw badRequest('Invalid recorded backup destination')
+      await assertStoreDirectory(paths.home, paths.backupRoot, true)
+      await assertDirectoryPath(paths.backupRoot, target, true)
+      const current = await fileIdentity(target)
+      if (record.annotations?.some(item => item.evidence?.kind === 'backup-recovery')
+          && sameIdentity(current, evidence.previousTarget)) return answer('completed', 'The previous backup was returned to its original location.')
+      if (sameIdentity(current, evidence.previousTarget)) return answer('backup-restored', 'Backup replacement failed safely; the previous copy is still present and no new copy was published.')
+      if (sameIdentity(current, evidence.backupTarget ?? evidence.preparedTarget)) return answer('completed', 'The published backup directory matches its receipt. Use Verify backup to inspect its contents.')
+      if (current !== null) return answer('target-changed', 'A different backup exists at the destination. No recorded path will be overwritten.')
+      if (evidence.previous && evidence.previousTarget) {
+        const pending = join(paths.backupRoot, '.pending')
+        const previous = assertInside(pending, evidence.previous, 'previous backup')
+        if (basename(previous) !== 'previous') throw badRequest('Invalid recorded previous backup path')
+        await assertDirectoryPath(pending, previous, true)
+        if (sameIdentity(await fileIdentity(previous), evidence.previousTarget)) return answer('backup-recovery-pending',
+          'Backup replacement was interrupted. The previous copy can be returned to its empty original location.', { canRecoverBackup: true })
+      }
+      return answer('confirmation-required', 'No published backup matches this operation. Retained staging files require review before a new request.')
+    }
+    return answer('unverified', 'This operation kind has no automatic reconciliation.')
+  }
+  const check = async id => {
+    const record = await get(id)
+    let assessment
+    try { assessment = await assessmentOf(record) }
+    catch (error) { assessment = { status: 'unverified', summary: String(error?.message ?? error), canRetryCaches: false, canRetryAttachment: false, canRecoverBackup: false } }
+    return { operation: present(record), assessment }
+  }
+  const retry = async id => {
+    const initial = await get(id)
+    const sessionId = assertSessionId(initial.sessionId ?? initial.evidence?.sessionId)
+    return withBackupGroup(resolve(paths.backupRoot, sessionId), async () => {
+      const record = await get(id)
+      const assessment = await assessmentOf(record)
+      if (assessment.canRetryCaches) {
+        await assertDeletedSession(ctx, sessionId, paths)
+        const warnings = await cascadeCaches(ctx, sessionId, paths)
+        emitRemoved(ctx, sessionId)
+        await operations.annotate(id, { kind: 'cache-retry', warnings })
+      } else if (assessment.canRetryAttachment) {
+        const attachment = await reattachRestoredSession(ctx.get('workspaceRegistry'), sessionId)
+        await operations.annotate(id, { kind: 'attachment-retry', attachment })
+      } else if (assessment.canRecoverBackup) {
+        const { previous, destination, previousTarget } = record.evidence
+        // assessmentOf checked the controlled paths and both identities under
+        // this same per-session lock; the destination must remain empty.
+        if (await pathExists(destination) || !sameIdentity(await fileIdentity(previous), previousTarget)) throw conflict('The backup recovery target changed; check its state again')
+        await rename(previous, destination)
+        try { await operations.annotate(id, { kind: 'backup-recovery', destination }) }
+        catch (error) { ctx.logger?.warn?.(`session-backup: previous backup recovered but its receipt could not be saved: ${String(error)}`) }
+      } else throw conflict('No safe remaining step is available; check the operation and confirm a new request if needed')
+      return await check(id)
+    })
+  }
+  return { present, check, retry, assessmentOf, list: async () => { const result = await operations.list(); return { ...result, operations: result.operations.map(present) } } }
 }
 
 // ---------------------------------------------------------------------------
@@ -1422,7 +2805,7 @@ function route(ctx, handler) {
 }
 
 /**
- * Register the seven API routes on the Host connection.
+ * Register backup, cleanup, and read-only file-inventory routes on the Host connection.
  * @param ctx - Host context carrying the connection service.
  * @param config - `{ home }` override; defaults to `$DSH_HOME`.
  */
@@ -1439,12 +2822,46 @@ export function apply(ctx, rawConfig = {}) {
   }
   const artifacts = new SessionArtifactStore(home)
   const uploads = new AttachmentCleanupStore(home, paths)
+  const operations = new OperationStore(home)
+  const activeOperations = new Set()
+  const operationService = createOperationService(ctx, paths, operations, activeOperations)
+  const tracked = async (kind, body, request, work) => {
+    const operationId = body?.operationId ?? `op-${randomUUID()}`
+    const spec = { operationId, kind, request }
+    if (typeof request.sessionId === 'string') spec.sessionId = request.sessionId
+    if (typeof request.path === 'string') {
+      const target = assertInside(paths.backupRoot, request.path, 'backup path')
+      if (relative(paths.backupRoot, target).split(sep).length !== 2) throw badRequest('path must name one backup entry')
+      spec.path = target
+      spec.sessionId = assertSessionId(basename(dirname(target)))
+    }
+    const prior = await operations.get(operationId)
+    if (prior?.status === 'completed' && prior.kind === 'delete') {
+      try { await assertDeletedSession(ctx, prior.sessionId, paths) }
+      catch { throw conflict('The session exists again or cannot be verified; a completed operation cannot delete another instance', { operationId }) }
+    }
+    if (prior?.status === 'completed' && prior.kind === 'remove' && await pathExists(prior.path)) {
+      throw conflict('A backup exists again at this path; confirm a new request', { operationId })
+    }
+    activeOperations.add(operationId)
+    try {
+      const result = await operations.run(spec, async operation => {
+        const operationWarnings = []
+        const value = await work({ operation, operationWarnings, logger: ctx.logger })
+        return operationWarnings.length === 0 ? value : { ...value, recordingWarning: operationWarnings.join('; ') }
+      })
+      return { ...result.value, operationId: result.operationId, ...(result.recordingWarning === undefined ? {} : { recordingWarning: result.recordingWarning }) }
+    } finally { activeOperations.delete(operationId) }
+  }
   let attachmentGuard
   const observeUploads = () => { attachmentGuard = observeAttachmentUse(ctx, home) }
   // Observe even while cleanup is off, so enabling the setting cannot lose
   // staged receipts. Optional injection also handles a backend mounted later.
   if (typeof ctx.inject === 'function') ctx.inject(['attachments', 'webServer'], observeUploads)
   observeUploads()
+  // Record successful native creates while the tool result can still carry
+  // provenance; pre-existing workspace folders never acquire ownership here.
+  observeGeneratedWrites(ctx, { home })
   // Producers opt into ownership by allocating files through this service. It
   // accepts bytes, never a path to an existing file; cleanup stays Host-owned.
   if (typeof ctx.provide === 'function') ctx.provide('sessionArtifacts', {
@@ -1476,9 +2893,42 @@ export function apply(ctx, rawConfig = {}) {
       ...(attachmentPendingErrors.length === 0 ? {} : { attachmentPendingErrors }),
     }
   }
+  const fileService = createCleanupFileService(ctx, paths, artifacts, uploads, () => attachmentGuard)
+  const deletionPreview = createSessionDeletionPreview(ctx, paths, fileService)
+  if (typeof ctx.provide === 'function') ctx.provide('sessionBackupFiles', fileService)
   const fetch = connectionOf(ctx).fetch
   ctx.effect(() => {
     const registered = [
+      fetch.register({
+        path: `${API_PATH}.cleanup-inventory`,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        fetch: route(ctx, async () => fileService.inventory()),
+      }),
+      fetch.register({
+        path: `${API_PATH}.cleanup-files`,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: route(ctx, async (_request, body) => fileService.files(body?.sessionId)),
+      }),
+      fetch.register({
+        path: `${API_PATH}.cleanup-file-action`,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: route(ctx, async (request, body) => fileService.act(body, request.signal)),
+      }),
+      fetch.register({
+        path: `${API_PATH}.cleanup-remove-preview`,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: route(ctx, async (_request, body) => ({ plan: await fileService.previewRemoval(body) })),
+      }),
+      fetch.register({
+        path: `${API_PATH}.cleanup-remove`,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: route(ctx, async (_request, body) => ({ result: await fileService.remove(body) })),
+      }),
       fetch.register({
         path: `${API_PATH}.cleanup-settings`,
         methods: ['GET', 'POST'],
@@ -1522,50 +2972,91 @@ export function apply(ctx, rawConfig = {}) {
         fetch: route(ctx, async () => ({ backups: await listBackups(paths.backupRoot) })),
       }),
       fetch.register({
+        path: `${API_PATH}.operations`,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        fetch: route(ctx, async () => operationService.list()),
+      }),
+      fetch.register({
+        path: `${API_PATH}.operation-check`,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: route(ctx, async (_request, body) => operationService.check(body?.operationId)),
+      }),
+      fetch.register({
+        path: `${API_PATH}.operation-retry`,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: route(ctx, async (_request, body) => operationService.retry(body?.operationId)),
+      }),
+      fetch.register({
+        path: `${API_PATH}.contents`,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: route(ctx, async (_request, body) => ({ contents: await listBackupContents(assertRequestPath(body?.path), paths.backupRoot) })),
+      }),
+      fetch.register({
+        path: `${API_PATH}.verify`,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: route(ctx, async (_request, body) => ({ verification: await verifyBackup(assertRequestPath(body?.path), paths) })),
+      }),
+      fetch.register({
+        path: `${API_PATH}.health`,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: route(ctx, async () => ({ health: await scanBackupLibrary(paths) })),
+      }),
+      fetch.register({
         path: `${API_PATH}.create`,
         methods: ['POST'],
         requestBody: 'buffered',
-        fetch: route(ctx, async (request, body) => ({
-          backup: await createBackup(ctx, assertSessionId(body?.sessionId), {
-            ...paths, beforeDelete: body?.beforeDelete !== false,
-          }),
-        })),
+        fetch: route(ctx, async (_request, body) => ({ backup: await tracked('create', body, {
+          sessionId: assertSessionId(body?.sessionId), beforeDelete: body?.beforeDelete !== false,
+        }, ({ operation, operationWarnings, logger }) => createBackup(ctx, body.sessionId, {
+          ...paths, beforeDelete: body?.beforeDelete !== false, operation, operationWarnings, logger,
+        })) })),
       }),
       fetch.register({
         path: `${API_PATH}.restore`,
         methods: ['POST'],
         requestBody: 'buffered',
-        fetch: route(ctx, async (request, body) => ({
-          restored: await restoreBackup(assertRequestPath(body?.path), {
-            ...paths,
+        fetch: route(ctx, async (_request, body) => {
+          if (body?.keepBackup !== undefined && typeof body.keepBackup !== 'boolean') throw badRequest('keepBackup must be a boolean')
+          const path = assertRequestPath(body?.path)
+          return { restored: await tracked('restore', body, { path, keepBackup: body?.keepBackup === true }, ({ operation, operationWarnings, logger }) => restoreBackup(path, {
+            ...paths, ctx, attachmentGuard, operation, operationWarnings, logger, keepBackup: body?.keepBackup === true,
             registry: ctx?.get?.('workspaceRegistry'),
-            logger: ctx.logger,
-          }),
-        })),
+          })) }
+        }),
       }),
       fetch.register({
         path: `${API_PATH}.remove`,
         methods: ['POST'],
         requestBody: 'buffered',
-        fetch: route(ctx, async (request, body) => ({
-          removed: await removeBackup(assertRequestPath(body?.path), {
-            ...paths, ctx, attachmentGuard, cleanupAttachmentsOnDelete: config.cleanupAttachmentsOnDelete,
-          }),
-        })),
+        fetch: route(ctx, async (_request, body) => ({ removed: await tracked('remove', body, {
+          path: assertRequestPath(body?.path), deletionScope: body?.deletionScope ?? 'session',
+        }, ({ operation, operationWarnings, logger }) => removeBackup(body.path, {
+          ...paths, ctx, attachmentGuard, operation, operationWarnings, logger, deletionScope: body?.deletionScope,
+        })) })),
+      }),
+      fetch.register({
+        path: `${API_PATH}.delete-preview`,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: route(ctx, async (_request, body) => ({ preview: await deletionPreview.preview(body) })),
       }),
       fetch.register({
         path: `${API_PATH}.delete`,
         methods: ['POST'],
         requestBody: 'buffered',
-        fetch: route(ctx, async (request, body) => ({
-          deleted: await deleteSessionCascade(ctx, assertSessionId(body?.sessionId), {
-            stopActivity: body?.stopActivity === true,
-            cleanupOnDelete: config.cleanupOnDelete,
-            cleanupAttachmentsOnDelete: config.cleanupAttachmentsOnDelete,
-            attachmentGuard,
-            paths,
-          }),
-        })),
+        fetch: route(ctx, async (_request, body) => ({ deleted: await tracked('delete', body, {
+          sessionId: assertSessionId(body?.sessionId), stopActivity: body?.stopActivity === true,
+          deletionScope: body?.deletionScope ?? 'session',
+        }, ({ operation, operationWarnings, logger }) => deleteSessionCascade(ctx, body.sessionId, {
+          stopActivity: body?.stopActivity === true, deletionScope: body?.deletionScope, previewToken: body?.previewToken,
+          deletionPreview, attachmentGuard, paths, operation, operationWarnings, logger,
+        })) })),
       }),
     ]
     return () => {

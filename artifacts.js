@@ -8,6 +8,7 @@ const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const RESERVED_SEGMENT = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i
 const ID = /^[a-f0-9]{32}$/
 const HASH = /^[a-f0-9]{64}$/
+export const ARTIFACT_BACKUP_DIRECTORY = '.artifact-files'
 const INTEGER = /^\d+$/
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0
 const queues = new Map()
@@ -18,6 +19,7 @@ const emptyResult = () => ({ removed: 0, bytes: 0, retained: 0, failed: [] })
 function fail(message, code = 'ARTIFACTS_UNSAFE') {
   const error = new Error(message)
   error.code = code
+  if (code === 'ARTIFACTS_CONFLICT') error.status = 409
   return error
 }
 
@@ -111,11 +113,13 @@ async function serialized(home, run) {
   finally { if (queues.get(home) === settled) queues.delete(home) }
 }
 
-async function layout(home, create) {
+async function layout(home, create, checkObjects = true) {
   await directory(home, false)
   const root = await childDirectory(home, 'session-artifacts', create)
   const registry = await childDirectory(root, 'registry', create)
-  const objects = await childDirectory(root, 'objects', create)
+  // A read-only inventory can still describe registered objects when their
+  // separate subtree has gone missing or become unsafe. Verify it per item.
+  const objects = checkObjects ? await childDirectory(root, 'objects', create) : inside(root, join(root, 'objects'))
   return { home, root, registry, objects }
 }
 
@@ -245,8 +249,8 @@ async function objectPath(paths, sessionId, entry) {
   return inside(session, join(session, `${entry.id}-${entry.name}`))
 }
 
-/** Check identity and bytes through a non-following descriptor, then check again before unlink. */
-async function removeEntry(paths, sessionId, entry) {
+/** Share the full no-follow identity/content proof between listing and removal. */
+async function verifiedEntry(paths, sessionId, entry, use = path => path) {
   let handle
   try {
     const path = await objectPath(paths, sessionId, entry)
@@ -263,13 +267,177 @@ async function removeEntry(paths, sessionId, entry) {
     const last = await lstat(path, { bigint: true })
     regular(last)
     if (!same(entry.stat, last)) throw fail('Registered file changed before removal')
-    await unlink(path)
-    await syncDirectory(dirname(path))
-    return true
+    return await use(path)
+  } finally { await handle?.close() }
+}
+
+/** Check identity and bytes through a non-following descriptor, then check again before unlink. */
+async function removeEntry(paths, sessionId, entry) {
+  try {
+    return await verifiedEntry(paths, sessionId, entry, async path => {
+      await unlink(path)
+      await syncDirectory(dirname(path))
+      return true
+    })
   } catch (error) {
     if (missing(error)) return false // A previous interrupted cleanup may already have unlinked it.
     throw error
+  }
+}
+
+const payloadOf = id => `${ARTIFACT_BACKUP_DIRECTORY}/${id}`
+const backupMetadata = entry => ({ id: entry.id, name: entry.name, bytes: entry.bytes, sha256: entry.sha256, payload: payloadOf(entry.id) })
+const matchingArtifact = (left, right) => ['id', 'name', 'bytes', 'sha256'].every(key => left[key] === right[key])
+
+/** Manifest paths are assertions, never input to path construction. */
+function backupManifest(payload) {
+  if (payload === undefined) return null
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload) || payload.version !== 1
+    || !Array.isArray(payload.entries) || Object.keys(payload).some(key => !['version', 'entries', 'skipped'].includes(key))) {
+    throw fail('Invalid artifact backup manifest', 'ARTIFACTS_INVALID')
+  }
+  const ids = new Set()
+  const entries = Array.from(payload.entries, entry => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)
+      || Object.keys(entry).length !== 5 || Object.keys(entry).some(key => !['id', 'name', 'bytes', 'sha256', 'payload'].includes(key))
+      || typeof entry.id !== 'string' || !ID.test(entry.id) || ids.has(entry.id)
+      || !Number.isSafeInteger(entry.bytes) || entry.bytes < 0 || typeof entry.sha256 !== 'string' || !HASH.test(entry.sha256)
+      || entry.payload !== payloadOf(entry.id)) throw fail('Invalid artifact backup entry', 'ARTIFACTS_INVALID')
+    nameOf(entry.name)
+    ids.add(entry.id)
+    return backupMetadata(entry)
+  })
+  if (payload.skipped !== undefined) {
+    if (!Array.isArray(payload.skipped)) throw fail('Invalid skipped artifact list', 'ARTIFACTS_INVALID')
+    for (const entry of payload.skipped) {
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)
+        || Object.keys(entry).length !== 3 || Object.keys(entry).some(key => !['id', 'name', 'reason'].includes(key))
+        || typeof entry.id !== 'string' || !ID.test(entry.id) || ids.has(entry.id)
+        || typeof entry.reason !== 'string' || entry.reason === '') throw fail('Invalid skipped artifact entry', 'ARTIFACTS_INVALID')
+      nameOf(entry.name)
+      ids.add(entry.id)
+    }
+  }
+  return { version: 1, entries }
+}
+
+async function backupRoot(path) {
+  if (typeof path !== 'string' || path.trim() === '') throw fail('An artifact backup directory is required', 'ARTIFACTS_INVALID')
+  const root = resolve(path)
+  await directory(root, false)
+  return root
+}
+
+async function backupPath(root, entry) {
+  await directory(root, false)
+  const files = await childDirectory(root, ARTIFACT_BACKUP_DIRECTORY, false)
+  return inside(files, join(files, entry.id))
+}
+
+/** A descriptor proves both content and stable identity across a complete copy. */
+async function verifiedFile(path, entry, checkPath, use) {
+  let handle
+  try {
+    await checkPath()
+    const before = await lstat(path, { bigint: true })
+    regular(before)
+    const expected = entry.stat ?? snapshot(before)
+    if (!same(expected, before) || before.size !== BigInt(entry.bytes)) throw fail('Artifact copy identity or size changed')
+    handle = await open(path, constants.O_RDONLY | NOFOLLOW)
+    const opened = await handle.stat({ bigint: true })
+    regular(opened)
+    if (!same(expected, opened) || await digest(handle) !== entry.sha256) throw fail('Artifact copy identity or content changed')
+    const result = use === undefined ? undefined : await use(handle)
+    if (use !== undefined && await digest(handle) !== entry.sha256) throw fail('Artifact source changed during copying')
+    const after = await handle.stat({ bigint: true })
+    regular(after)
+    if (!same(expected, after)) throw fail('Artifact copy changed during verification')
+    await checkPath()
+    const last = await lstat(path, { bigint: true })
+    regular(last)
+    if (!same(expected, last)) throw fail('Artifact copy was replaced during verification')
+    return result
   } finally { await handle?.close() }
+}
+
+async function removeCopiedFile(path, entry, checkPath) {
+  await verifiedFile(path, entry, checkPath)
+  await checkPath()
+  if (!same(entry.stat, await lstat(path, { bigint: true }))) throw fail('Changed artifact copy retained')
+  await unlink(path)
+  await syncDirectory(dirname(path))
+}
+
+async function copyVerifiedFile(source, entry, checkSource, target, checkTarget) {
+  let handle
+  let created
+  try {
+    await verifiedFile(source, entry, checkSource, async input => {
+      await checkTarget()
+      handle = await open(target, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | NOFOLLOW, 0o600)
+      created = { ...backupMetadata(entry), stat: snapshot(await handle.stat({ bigint: true })) }
+      const buffer = Buffer.alloc(64 * 1024)
+      let position = 0
+      const hash = createHash('sha256')
+      for (;;) {
+        const { bytesRead } = await input.read(buffer, 0, buffer.length, position)
+        if (bytesRead === 0) break
+        if (position + bytesRead > entry.bytes) throw fail('Artifact source grew during copying')
+        hash.update(buffer.subarray(0, bytesRead))
+        let written = 0
+        while (written < bytesRead) {
+          const result = await handle.write(buffer, written, bytesRead - written, position + written)
+          if (result.bytesWritten === 0) throw fail('Artifact copy write made no progress')
+          written += result.bytesWritten
+        }
+        position += bytesRead
+      }
+      if (position !== entry.bytes || hash.digest('hex') !== entry.sha256) throw fail('Artifact source changed during copying')
+      await handle.sync()
+      const info = await handle.stat({ bigint: true })
+      regular(info)
+      created.stat = snapshot(info)
+      if (await digest(handle) !== entry.sha256 || !same(created.stat, await handle.stat({ bigint: true }))) throw fail('New artifact copy changed')
+      await handle.close()
+      handle = undefined
+      await checkTarget()
+      if (!same(created.stat, await lstat(target, { bigint: true }))) throw fail('New artifact copy was replaced')
+      await syncDirectory(dirname(target))
+    })
+    return created
+  } catch (error) {
+    if (handle !== undefined) {
+      try {
+        const info = await handle.stat({ bigint: true })
+        regular(info)
+        created = { ...backupMetadata(entry), bytes: Number(info.size), sha256: await digest(handle), stat: snapshot(info) }
+      } catch { created = undefined }
+      await handle.close()
+      handle = undefined
+    }
+    if (created !== undefined) {
+      try { await removeCopiedFile(target, created, checkTarget) }
+      catch (rollback) { throw new AggregateError([error, rollback], 'Artifact copy failed and its changed destination was retained') }
+    }
+    throw error
+  } finally { await handle?.close() }
+}
+
+async function validateArtifactBackup(root, manifest) {
+  await directory(root, false)
+  let files
+  try { files = await childDirectory(root, ARTIFACT_BACKUP_DIRECTORY, false) }
+  catch (error) { if (missing(error) && manifest.entries.length === 0) return; throw error }
+  const members = (await readdir(files)).sort()
+  const expected = manifest.entries.map(entry => entry.id).sort()
+  if (members.length !== expected.length || !members.every((name, index) => name === expected[index])) throw fail('Artifact backup contains unexpected or missing payload members')
+  for (const entry of manifest.entries) {
+    await verifiedFile(await backupPath(root, entry), entry, () => backupPath(root, entry))
+  }
+  await directory(root, false)
+  await directory(files)
+  const after = (await readdir(files)).sort()
+  if (after.length !== expected.length || !after.every((name, index) => name === expected[index])) throw fail('Artifact backup members changed during validation')
 }
 
 /**
@@ -285,7 +453,7 @@ export class SessionArtifactStore {
     this.home = resolve(home)
   }
 
-  async run(create, absent, run) {
+  async run(create, absent, run, checkObjects = true) {
     // Reserve canonical queues in call order: asynchronous home checks must not
     // let cleanup overtake a save. Release admission once queued, so independent
     // homes can still perform their file operations concurrently.
@@ -293,7 +461,7 @@ export class SessionArtifactStore {
       const home = await homeOf(this.home, create)
       return { operation: home === null ? Promise.resolve().then(absent) : serialized(home, async () => {
         let paths
-        try { paths = await layout(home, create) }
+        try { paths = await layout(home, create, checkObjects) }
         catch (error) { if (!create && missing(error)) return absent(); throw error }
         return await run(paths)
       }) }
@@ -349,6 +517,192 @@ export class SessionArtifactStore {
     })
   }
 
+  /** Preserve registered ids and carry forward older verified copies after cleanup. */
+  async captureBackup(sessionId, backupDir, { previousBackups = [] } = {}) {
+    sessionIdOf(sessionId)
+    if (!Array.isArray(previousBackups)) throw fail('Previous artifact backups must be an array', 'ARTIFACTS_INVALID')
+    const previous = previousBackups.map(backup => {
+      if (backup === null || typeof backup !== 'object' || typeof backup.path !== 'string') throw fail('Invalid previous artifact backup', 'ARTIFACTS_INVALID')
+      return { path: backup.path, manifest: backupManifest(backup.artifactFiles) }
+    })
+    const capture = async paths => {
+      const root = await backupRoot(backupDir)
+      const ledger = paths === null ? null : await readLedger(paths, sessionId)
+      const candidates = new Map((ledger?.value.entries ?? []).map(entry => [entry.id, { entry, registered: true, backups: [] }]))
+      for (const backup of previous) {
+        for (const entry of backup.manifest?.entries ?? []) {
+          let candidate = candidates.get(entry.id)
+          if (candidate === undefined) {
+            candidate = { entry, registered: false, backups: [] }
+            candidates.set(entry.id, candidate)
+          }
+          if (!matchingArtifact(candidate.entry, entry)) throw fail('Previous artifact backup conflicts with the registered id', 'ARTIFACTS_CONFLICT')
+          candidate.backups.push(backup)
+        }
+      }
+      const result = { version: 1, entries: [], skipped: [] }
+      const copies = []
+      const sources = []
+      const validated = new Map()
+      try {
+        for (const { entry, registered, backups } of candidates.values()) {
+          let source
+          let checkSource
+          let fromRegistered = false
+          if (registered) {
+            try {
+              source = await objectPath(paths, sessionId, entry)
+              await lstat(source, { bigint: true })
+              checkSource = () => objectPath(paths, sessionId, entry)
+              fromRegistered = true
+            } catch (error) {
+              if (!missing(error)) throw error
+              source = undefined
+            }
+          }
+          if (source === undefined && backups.length > 0) {
+            const previous = backups[0]
+            let previousRoot = validated.get(previous)
+            if (previousRoot === undefined) {
+              previousRoot = await backupRoot(previous.path)
+              await validateArtifactBackup(previousRoot, previous.manifest)
+              validated.set(previous, previousRoot)
+            }
+            source = await backupPath(previousRoot, entry)
+            checkSource = () => backupPath(previousRoot, entry)
+          }
+          if (source === undefined) {
+            result.skipped.push({ id: entry.id, name: entry.name, reason: 'Registered artifact is missing and has no previous backup copy' })
+            continue
+          }
+          await directory(root, false)
+          await childDirectory(root, ARTIFACT_BACKUP_DIRECTORY, true)
+          const target = await backupPath(root, entry)
+          const expected = fromRegistered ? entry : { ...backupMetadata(entry), stat: snapshot(await lstat(source, { bigint: true })) }
+          const copied = await copyVerifiedFile(source, expected, checkSource, target, () => backupPath(root, entry))
+          sources.push({ path: source, entry: expected, check: checkSource })
+          copies.push({ path: target, entry: copied })
+          result.entries.push(backupMetadata(entry))
+        }
+        for (const source of sources) await verifiedFile(source.path, source.entry, source.check)
+        if (paths !== null) await expectLedger(paths, sessionId, ledger?.stat ?? null)
+        await validateArtifactBackup(root, result)
+        return result
+      } catch (error) {
+        const errors = [error]
+        for (const copy of copies.reverse()) {
+          try { await removeCopiedFile(copy.path, copy.entry, () => backupPath(root, copy.entry)) }
+          catch (rollback) { errors.push(rollback) }
+        }
+        if (errors.length > 1) throw new AggregateError(errors, 'Artifact backup failed and changed copies were retained')
+        throw error
+      }
+    }
+    return await this.run(false, () => capture(null), capture, false)
+  }
+
+  async validateBackup(sessionId, backupDir, payload) {
+    sessionIdOf(sessionId)
+    const manifest = backupManifest(payload)
+    if (manifest === null) return
+    await validateArtifactBackup(await backupRoot(backupDir), manifest)
+  }
+
+  /** Restore only after every source, ledger entry, and destination passed preflight. */
+  async restoreBackup(sessionId, backupDir, payload) {
+    sessionIdOf(sessionId)
+    const manifest = backupManifest(payload)
+    if (manifest === null) return { restored: 0, existing: 0, rollback: async () => {} }
+    const root = await backupRoot(backupDir)
+    await validateArtifactBackup(root, manifest)
+    if (manifest.entries.length === 0) return { restored: 0, existing: 0, rollback: async () => {} }
+    return await this.run(true, () => undefined, async paths => {
+      const previous = await readLedger(paths, sessionId)
+      const originals = new Map((previous?.value.entries ?? []).map(entry => [entry.id, entry]))
+      for (const entry of originals.values()) await verifiedEntry(paths, sessionId, entry)
+      const session = inside(paths.objects, join(paths.objects, sessionId))
+      try { await directory(session) } catch (error) { if (!missing(error)) throw error }
+      const additions = []
+      let existing = 0
+      for (const entry of manifest.entries) {
+        const current = originals.get(entry.id)
+        if (current !== undefined) {
+          if (!matchingArtifact(current, entry)) throw fail('An existing artifact id conflicts with the backup', 'ARTIFACTS_CONFLICT')
+          existing += 1
+        } else {
+          const target = inside(session, join(session, `${entry.id}-${entry.name}`))
+          try {
+            await lstat(target, { bigint: true })
+            throw fail('An unregistered artifact already occupies the restore path', 'ARTIFACTS_CONFLICT')
+          } catch (error) { if (!missing(error)) throw error }
+          additions.push(entry)
+        }
+      }
+      await expectLedger(paths, sessionId, previous?.stat ?? null)
+      const state = { created: [], next: undefined, published: false, ledger: undefined, baseline: previous?.stat ?? null, active: true }
+      const rollbackNow = async currentPaths => {
+        if (!state.active) return
+        let current
+        if (state.published) {
+          current = await readLedger(currentPaths, sessionId)
+          if (current === null || JSON.stringify(current.value) !== JSON.stringify(state.next)
+            || (state.ledger !== undefined && !same(state.ledger.stat, current.stat))) throw fail('Restored artifact ledger changed; rollback refused', 'ARTIFACTS_CONFLICT')
+        } else await expectLedger(currentPaths, sessionId, state.baseline)
+        for (const entry of state.created) await verifiedEntry(currentPaths, sessionId, entry)
+        const errors = []
+        if (state.published) {
+          try {
+            if (previous === null) {
+              await unlink(await expectLedger(currentPaths, sessionId, current.stat))
+              state.baseline = null
+              await syncDirectory(currentPaths.registry)
+            } else state.baseline = (await writeLedger(currentPaths, previous.value, current.stat)).stat
+          } catch (error) {
+            // A failed directory fsync can follow a successful unlink/rename.
+            // Prove publication was undone before removing now-unregistered copies.
+            const reverted = await readLedger(currentPaths, sessionId)
+            if (previous === null ? reverted !== null : reverted === null || JSON.stringify(reverted.value) !== JSON.stringify(previous.value)) throw error
+            state.baseline = reverted?.stat ?? null
+            errors.push(error)
+          }
+          state.published = false
+        }
+        let retained = false
+        for (const entry of [...state.created].reverse()) {
+          try { await removeEntry(currentPaths, sessionId, entry) }
+          catch (error) { retained = true; errors.push(error) }
+        }
+        state.active = retained
+        if (errors.length > 0) throw new AggregateError(errors, 'Artifact restore rollback reported an error')
+      }
+      try {
+        if (additions.length > 0) await childDirectory(paths.objects, sessionId, true)
+        for (const entry of additions) {
+          const source = await backupPath(root, entry)
+          const target = await objectPath(paths, sessionId, entry)
+          const copied = await copyVerifiedFile(source, entry, () => backupPath(root, entry), target, () => objectPath(paths, sessionId, entry))
+          state.created.push({ id: entry.id, name: entry.name, bytes: entry.bytes, sha256: entry.sha256, stat: copied.stat })
+        }
+        for (const entry of originals.values()) await verifiedEntry(paths, sessionId, entry)
+        if (state.created.length > 0 || previous?.value.pending) {
+          state.next = { version: 1, sessionId, pending: false, entries: [...originals.values(), ...state.created] }
+          state.ledger = await writeLedger(paths, state.next, previous?.stat ?? null, () => { state.published = true })
+        }
+        return {
+          restored: state.created.length, existing,
+          rollback: async () => {
+            if (!state.active) return
+            await this.run(false, () => { throw fail('Artifact store disappeared before rollback') }, rollbackNow)
+          },
+        }
+      } catch (error) {
+        try { await rollbackNow(paths) }
+        catch (rollback) { throw new AggregateError([error, rollback], 'Artifact restore failed and rollback could not complete') }
+        throw error
+      }
+    })
+  }
+
   async has(sessionId) {
     sessionIdOf(sessionId)
     return await this.run(false, () => false, async paths => (await readLedger(paths, sessionId))?.value.entries.length > 0)
@@ -358,8 +712,27 @@ export class SessionArtifactStore {
     return await this.setPending(sessionId, true)
   }
 
+  /** Persist explicit generated-source cleanup intent even without registered objects. */
+  async markGeneratedPending(sessionId) {
+    sessionIdOf(sessionId)
+    return await this.run(true, () => undefined, async paths => {
+      const ledger = await readLedger(paths, sessionId)
+      if (ledger === null) {
+        await writeLedger(paths, { version: 1, sessionId, pending: true, entries: [] }, null)
+      } else if (!ledger.value.pending) {
+        await writeLedger(paths, { ...ledger.value, pending: true }, ledger.stat)
+      }
+    })
+  }
+
   async cancelPending(sessionId) {
     return await this.setPending(sessionId, false)
+  }
+
+  /** Recheck authorization after acquiring the session's shared cleanup lock. */
+  async isPending(sessionId) {
+    sessionIdOf(sessionId)
+    return await this.run(false, () => false, async paths => (await readLedger(paths, sessionId))?.value.pending === true)
   }
 
   async setPending(sessionId, pending) {
@@ -394,6 +767,117 @@ export class SessionArtifactStore {
       }
       return result
     })
+  }
+
+  /** Ledger-only logical totals; neither object validation nor discovery expands ownership. */
+  async inventory({ onError } = {}) {
+    if (onError !== undefined && typeof onError !== 'function') {
+      throw fail('onError must be a function', 'ARTIFACTS_INVALID')
+    }
+    return await this.run(false, () => [], async paths => {
+      const result = []
+      for (const file of (await readdir(paths.registry)).sort()) {
+        if (!file.endsWith('.json')) continue
+        const sessionId = file.slice(0, -5)
+        try { sessionIdOf(sessionId) } catch { continue }
+        try {
+          const ledger = await readLedger(paths, sessionId)
+          if (ledger === null) continue
+          const bytes = ledger.value.entries.reduce((total, entry) => total + entry.bytes, 0)
+          if (!Number.isSafeInteger(bytes)) throw fail('Artifact inventory byte total is too large')
+          result.push({ sessionId, pending: ledger.value.pending, count: ledger.value.entries.length, bytes })
+        } catch (error) {
+          if (onError === undefined) throw error
+          onError({ sessionId, code: error?.code ?? 'ARTIFACTS_INVALID', reason: String(error?.message ?? error) })
+        }
+      }
+      return result
+    }, false)
+  }
+
+  /** Only recorded objects are inspected; an optional id avoids hashing unrelated entries. */
+  async files(sessionId, { id } = {}) {
+    sessionIdOf(sessionId)
+    if (id !== undefined && typeof id !== 'string') throw fail('Artifact id must be a string', 'ARTIFACTS_INVALID')
+    return await this.run(false, () => [], async paths => {
+      const ledger = await readLedger(paths, sessionId)
+      if (ledger === null) return []
+      const result = []
+      for (const entry of ledger.value.entries) {
+        if (id !== undefined && entry.id !== id) continue
+        const canonical = inside(paths.objects, join(paths.objects, sessionId, `${entry.id}-${entry.name}`))
+        const item = {
+          id: entry.id, name: entry.name, kind: 'artifact', bytes: entry.bytes,
+          sha256: entry.sha256, paths: [canonical], available: false,
+          status: ledger.value.pending ? 'pending' : 'registered',
+        }
+        try {
+          item.paths = [await verifiedEntry(paths, sessionId, entry)]
+          item.available = true
+        } catch (error) {
+          item.status = missing(error) ? 'missing' : 'unsafe'
+          item.reason = String(error?.message ?? error)
+        }
+        result.push(item)
+      }
+      return result
+    }, false)
+  }
+
+  /**
+   * Remove only explicitly selected registered objects without changing the
+   * ledger's cleanup-pending intent. Unselected entries and unsafe selections
+   * remain untouched; a missing file only clears its stale selected entry.
+   */
+  async removeSelected(sessionId, ids, options = {}) {
+    sessionIdOf(sessionId)
+    if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !ID.test(id)) || new Set(ids).size !== ids.length) {
+      throw fail('Artifact ids must be unique registered ids', 'ARTIFACTS_INVALID')
+    }
+    if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+      throw fail('Artifact removal options must be an object', 'ARTIFACTS_INVALID')
+    }
+    const requested = new Set(ids)
+    return await this.run(false, emptyResult, async paths => {
+      const ledger = await readLedger(paths, sessionId)
+      if (ledger === null) {
+        return { ...emptyResult(), failed: ids.map(id => ({ id, reason: 'Selected artifact is no longer registered' })) }
+      }
+      const entries = new Map(ledger.value.entries.map(entry => [entry.id, entry]))
+      const result = { ...emptyResult(), missing: 0 }
+      const retained = new Set()
+      let changed = false
+      for (const id of ids) {
+        const entry = entries.get(id)
+        if (!entry) {
+          result.failed.push({ id, reason: 'Selected artifact is no longer registered' })
+          continue
+        }
+        try {
+          if (await removeEntry(paths, sessionId, entry)) {
+            result.removed += 1
+            result.bytes += entry.bytes
+          } else result.missing += 1
+          changed = true
+        } catch (error) {
+          retained.add(id)
+          result.failed.push({ id, reason: String(error?.message ?? error) })
+        }
+      }
+      result.retained = retained.size
+      if (changed) {
+        const remaining = ledger.value.entries.filter(entry => !requested.has(entry.id) || retained.has(entry.id))
+        try {
+          if (remaining.length === 0) {
+            await unlink(await expectLedger(paths, sessionId, ledger.stat))
+            await syncDirectory(paths.registry)
+          } else await writeLedger(paths, { ...ledger.value, entries: remaining }, ledger.stat)
+        } catch (error) {
+          result.failed.push({ id: sessionId, code: error?.code ?? 'ARTIFACTS_LEDGER_UPDATE_FAILED', reason: String(error?.message ?? error) })
+        }
+      }
+      return result
+    }, false)
   }
 
   async cleanup(sessionId) {
