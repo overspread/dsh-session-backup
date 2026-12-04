@@ -14,6 +14,8 @@ Starting with this preview release, each release preserves its entries under the
 
 ### 新增功能 / Added
 
+- 备份记录支持逐项勾选、全选、取消选择与批量删除；按备份路径独立选择，逐份执行并保留失败项、逐项结果及操作编号。
+- Add individual selection, Select all, Clear selection, and batch deletion to backup history. Selection uses backup paths; deletion runs sequentially and retains failed items, individual results, and operation IDs.
 - 新增本地持久化操作回执与操作记录视图，记录备份、恢复、会话删除及备份删除的阶段和原始授权；中断后只读核对，不自动重放，并仅对仍安全的剩余步骤开放受限重试。
 - Add locally persisted operation receipts and an Operation history view for backup, restore, session deletion, and backup removal, including stages and original authorization. After interruption, status checks are read-only; work is never replayed automatically, and limited retries are offered only for remaining safe steps.
 - 新增备份内容验证，可核对日志指纹及生成文件、登记对象和上传 payload 的清单、大小与 SHA-256；恢复时可选择保留备份，默认仍消费备份。
@@ -25,6 +27,8 @@ Starting with this preview release, each release preserves its entries under the
 
 ### 功能调整 / Changed
 
+- 精简备份删除确认，只在清单确认有实际归档文件时显示对应清理选项；空类别与旧备份未知类别不显示复选框，关联文件明细默认折叠。保留可选的单份验证，删除前无需手动验证。
+- Simplify backup-deletion confirmation: show cleanup options only for categories with confirmed archived contents, hide empty or unknown legacy categories, and collapse associated-file details by default. Keep optional single-backup verification; manual verification is not required before deletion.
 - 同步中英文文件打开说明与 API：保留文件管理器定位、默认应用打开和复制路径，不再描述应用列表或指定应用参数。
 - Align Chinese and English file-action documentation and API descriptions with file-manager reveal, default-application opening, and path copying; application lists and explicit application parameters are no longer documented as supported.
 
@@ -35,6 +39,8 @@ Starting with this preview release, each release preserves its entries under the
 
 ### Bug 修复 / Fixed
 
+- 备份内容接口新增不受展示截断影响的实际归档分类计数，排除跳过项，避免空备份显示附件或生成文件清理选项。刷新移除确认目标时取消整组确认，过期列表响应不再恢复已删除项，删空列表后仍保留操作结果。
+- Add complete archived-content category counts to backup contents, excluding skipped entries even when displayed items are truncated. Empty backups no longer show file-cleanup options. Cancel the whole confirmation if a refreshed list loses a target, ignore stale list responses after deletion, and retain results when the list becomes empty.
 - 修复删除前提醒清理遗漏当前 `catalog` / `edit` 接口导致无提醒会话也无法删除的回归；按任务当前目标筛选会话，校验 `expectedUpdatedAt`、删除回执及清理后状态，并保留旧接口兼容。
 - Fix a reminder-cleanup regression that blocked deletion even for sessions without reminders when the service used the current `catalog` / `edit` API. Match tasks by their current target, verify `expectedUpdatedAt`, deletion receipts, and post-purge state, and retain legacy API support.
 - 收紧删除前的定时任务清理：schedule 服务存在但接口不兼容、查询返回异常或清理失败时中止日志删除；具备查询接口时，清理后复检仍有任务或复检失败也中止。未配置 schedule 服务仍可跳过；仅提供原生 `deleteSessionTasks` 时依其成功返回契约继续。

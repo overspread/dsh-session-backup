@@ -887,6 +887,7 @@ function backupContentsOf(manifest) {
     attachments: Array.isArray(manifest?.attachmentFiles?.entries),
   }
   const counts = { generated: 0, artifacts: 0, attachments: 0 }
+  const includedCounts = { generated: 0, artifacts: 0, attachments: 0 }
   const maxItems = 500
   const push = (category, kind, item, included = true) => {
     const aliases = Array.isArray(item?.aliases)
@@ -896,6 +897,7 @@ function backupContentsOf(manifest) {
     const name = displayLeaf(item?.name) ?? displayLeaf(item?.path)
     if (name !== undefined && names.length === 0) names.push(name)
     counts[category] += 1
+    if (included) includedCounts[category] += 1
     if (items.length >= maxItems) return
     items.push({
       id: `${category}:${counts[category]}`,
@@ -927,7 +929,7 @@ function backupContentsOf(manifest) {
       if (item && typeof item === 'object') push('attachments', item.kind === 'image' ? 'image' : 'file', item)
     }
   }
-  return { available: true, declared, counts, items, truncated: Object.values(counts).reduce((sum, count) => sum + count, 0) > items.length }
+  return { available: true, declared, counts, includedCounts, items, truncated: Object.values(counts).reduce((sum, count) => sum + count, 0) > items.length }
 }
 
 /** Read only the declared file-cleanup items in one exact backup directory. */
@@ -944,7 +946,7 @@ export async function listBackupContents(path, root) {
   try { assertSessionId(sessionId) } catch { throw notFound('Backup not found') }
   await assertDirectoryPath(base, target)
   const manifest = await readManifest(target)
-  if (manifest === undefined) return { available: false, declared: { generated: false, artifacts: false, attachments: false }, counts: { generated: 0, artifacts: 0, attachments: 0 }, items: [], truncated: false }
+  if (manifest === undefined) return { available: false, declared: { generated: false, artifacts: false, attachments: false }, counts: { generated: 0, artifacts: 0, attachments: 0 }, includedCounts: { generated: 0, artifacts: 0, attachments: 0 }, items: [], truncated: false }
   if (manifest.sessionId !== sessionId) throw notFound('Backup manifest unavailable')
   return backupContentsOf(manifest)
 }

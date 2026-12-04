@@ -524,6 +524,7 @@ test('read-only contents route lists sanitized snapshot categories and reports l
   const { contents } = await f.success('contents', { path: backup.path })
   assert.equal(contents.available, true)
   assert.deepEqual(contents.declared, { generated: true, artifacts: true, attachments: true })
+  assert.deepEqual(contents.includedCounts, { generated: 1, artifacts: 1, attachments: 1 })
   assert.ok(contents.items.some(item => item.category === 'generated' && item.names.includes('report.txt')))
   assert.ok(contents.items.some(item => item.category === 'artifacts' && item.names.includes('registered.txt')))
   assert.ok(contents.items.some(item => item.category === 'attachments' && item.names.includes('upload.txt')))
@@ -542,9 +543,59 @@ test('read-only contents route lists sanitized snapshot categories and reports l
   await f.remove(manifestPath)
   const unavailable = (await f.success('contents', { path: backup.path })).contents
   assert.equal(unavailable.available, false)
+  assert.deepEqual(unavailable.includedCounts, { generated: 0, artifacts: 0, attachments: 0 })
   assert.deepEqual(unavailable.items, [])
   const outside = await f.request('contents', { path: join(f.root, 'outside') })
   assertError(outside, 404, 'session-backup/not-found')
+}, both))
+
+test('contents route distinguishes empty and skipped snapshots from included files and owned directories', () => fixture(async f => {
+  const backup = await f.backup()
+  const manifestPath = join(backup.path, 'backup.json')
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+  const save = async () => {
+    await writeFile(await f.owned(manifestPath), line(manifest), { mode: 0o600 })
+    return (await f.success('contents', { path: backup.path })).contents
+  }
+  manifest.generatedFiles = { entries: [], directories: [], skipped: [] }
+  manifest.artifactFiles = { entries: [], skipped: [] }
+  manifest.attachmentFiles = { entries: [] }
+  const empty = await save()
+  assert.deepEqual(empty.declared, { generated: true, artifacts: true, attachments: true })
+  assert.deepEqual(empty.counts, { generated: 0, artifacts: 0, attachments: 0 })
+  assert.deepEqual(empty.includedCounts, empty.counts)
+  assert.deepEqual(empty.items, [])
+  manifest.generatedFiles.skipped = [{ name: 'not-backed-up.txt' }]
+  manifest.artifactFiles.skipped = [{ name: 'unreadable-artifact.txt' }]
+  const skipped = await save()
+  assert.deepEqual(skipped.counts, { generated: 1, artifacts: 1, attachments: 0 })
+  assert.deepEqual(skipped.includedCounts, { generated: 0, artifacts: 0, attachments: 0 })
+  assert.ok(skipped.items.every(item => item.included === false))
+  manifest.generatedFiles.directories = [{ name: 'owned-output-directory' }]
+  const directory = await save()
+  assert.deepEqual(directory.counts, { generated: 2, artifacts: 1, attachments: 0 })
+  assert.deepEqual(directory.includedCounts, { generated: 1, artifacts: 0, attachments: 0 })
+  assert.ok(directory.items.some(item => item.category === 'generated' && item.kind === 'directory' && item.included === true))
+}, both))
+
+test('contents included counts cover every category beyond the display limit without counting skipped items', () => fixture(async f => {
+  const backup = await f.backup()
+  const manifestPath = join(backup.path, 'backup.json')
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+  manifest.generatedFiles = {
+    entries: Array.from({ length: 501 }, (_, index) => ({ name: `output-${index}.txt` })),
+    directories: [{ name: 'output-directory' }],
+    skipped: [{ name: 'skipped-output.txt' }],
+  }
+  manifest.artifactFiles = { entries: [{ name: 'artifact.txt' }], skipped: [{ name: 'skipped-artifact.txt' }] }
+  manifest.attachmentFiles = { entries: [{ name: 'upload.txt' }] }
+  await writeFile(await f.owned(manifestPath), line(manifest), { mode: 0o600 })
+  const { contents } = await f.success('contents', { path: backup.path })
+  assert.equal(contents.items.length, 500)
+  assert.equal(contents.truncated, true)
+  assert.ok(contents.items.every(item => item.category === 'generated'))
+  assert.deepEqual(contents.counts, { generated: 503, artifacts: 2, attachments: 1 })
+  assert.deepEqual(contents.includedCounts, { generated: 502, artifacts: 1, attachments: 1 })
 }, both))
 
 test('v4 backup restores missing DSH image and file copies plus every recorded filename alias before consuming the backup', () => fixture(async f => {

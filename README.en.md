@@ -12,7 +12,7 @@ Backs up every session **before** the DeepSeek Harness Web GUI permanently delet
 | --- | --- |
 | automatic backup on delete | nothing to do — confirming **Delete session…** silently saves the latest backup first; the log is removed only after that save succeeds |
 | multi-select + batch backup/delete | **多选 (Select)** in the sidebar footer, a checkbox on each row, and a **选择/加入选择** row in each session's "…" menu |
-| backup manager with one-click restore | **备份 (Backups)** in the sidebar footer. Verify backup contents and optionally keep a backup after restore; by default a successful restore still consumes it. The session appears pinned at the front of its group; a session whose Workspace no longer exists appears under “Ungrouped” |
+| backup manager with multiselect and one-click restore | **备份 (Backups)** in the sidebar footer. Select individual backups or select all for batch deletion. Optionally verify one backup or keep it after restore; by default a successful restore still consumes it. The session appears pinned at the front of its group; a session whose Workspace no longer exists appears under “Ungrouped” |
 
 Blank placeholder rows (the provisional 新建会话 / New session row) and archived rows carry no checkbox: the harness renders neither a status slot nor its own actions for them, so they cannot be selected. They hold no conversation to preserve, and the next 新建会话 adopts the blank one.
 
@@ -48,7 +48,9 @@ Results distinguish actual reclaimed counts and bytes, normal retention, confirm
 
 ### Choose a cleanup scope when deleting a backup
 
-The backup manager has a fixed **delete this backup** action and the same two independent upload-copy and generated-content checkboxes, both unchecked whenever the dialog opens (`session`). The confirmation label follows the selected scope. **The backup directory and all of its payloads are always removed with that backup; deleting a backup snapshot does not mean reclaiming files at their original locations.** The scope controls additional original-location cleanup and never deletes a live session:
+Backup history supports individual selection, **Select all**, **Clear selection**, and **Delete selected**. Different backups of the same session can be selected independently. Before confirmation, the manager reads the selected manifests and shows an upload-copy or generated-content cleanup checkbox only when that category contains archived contents. Both start unchecked (`session`). Backups without these files show a concise backup-only confirmation. Legacy backups missing the relevant manifests show an unknown-state note without that category's cleanup checkbox.
+
+**The backup directory and all of its payloads are always removed with that backup; deleting a backup snapshot does not mean reclaiming files at their original locations.** The scope controls additional original-location cleanup and never deletes a live session:
 
 | `deletionScope` | This request |
 | --- | --- |
@@ -56,6 +58,8 @@ The backup manager has a fixed **delete this backup** action and the same two in
 | `generated` | Delete the backup and attempt safe cleanup of its generated contents and registered objects; retain upload copies |
 | `attachments` | Delete the backup and attempt collection of DSH upload copies referenced by its logs; retain generated contents and registered objects |
 | `all` | Delete the backup and attempt cleanup of generated contents, registered objects, and DSH upload copies |
+
+Batch deletion processes backups sequentially, applying only the cleanup categories supported by each manifest. An individual failure does not stop the remaining backups; expandable results include each outcome and operation ID. If any confirmed backup disappears from a refreshed list, the whole confirmation is canceled and selection must be reviewed. Newly discovered backups never join that deletion.
 
 Generated-content cleanup verifies the last recoverable copy before it is removed. A live original session, valid shared references from other sessions or backups, changed files, unsafe paths, or unverifiable state retain original-location files and report the reason. Upload collection also rechecks all session and retained-backup references and use protection. Local upload originals remain untouched. Spill / projection caches are still cleared only after the last backup is gone and the original session is confirmed absent.
 
@@ -70,7 +74,7 @@ Each setting is saved separately. Enabling later generated-content cleanup never
 
 Switch the **Backups** window to **Operation history** to review backup, restore, session-delete, and backup-delete operations and their stages. The client creates an operation ID for each mutation; the Host stores the original authorization and stage receipts locally. A network interruption or process exit never replays work automatically. **Check status** performs a read-only comparison against current files and the receipt. A limited retry is offered only for remaining steps that are still safe to complete independently, such as derived-cache cleanup, workspace reattachment, or recovery of a previous backup. Deleting files again requires a fresh confirmation and a new operation.
 
-**Verify backup** in backup history checks the session-log fingerprints and the SHA-256, size, and manifests for generated files, registered objects, and upload contents. Legacy backups without physical-file manifests are marked “limited” and are not treated as fully healthy. Restore still consumes the backup by default; check **Keep this backup after restoring** to retain that recovery point.
+**Verify backup** is an optional check for one backup; manual verification is not required before deletion. It checks the session-log fingerprints and the SHA-256, size, and manifests for generated files, registered objects, and upload contents. Legacy backups without physical-file manifests are marked “limited” and are not treated as fully healthy. Restore still consumes the backup by default; check **Keep this backup after restoring** to retain that recovery point.
 
 ### Files by session and open choices
 
@@ -191,7 +195,7 @@ All nineteen route paths are registered on the Host connection below `/api`, add
 | `GET` | `/api/session.backup.operations` | — | `{ operations, errors }`; lists readable local operation receipts and separately reports damaged or unreadable records |
 | `POST` | `/api/session.backup.operation-check` | `{ operationId }` | `{ operation, assessment }`; checks current state without automatically resuming file deletion |
 | `POST` | `/api/session.backup.operation-retry` | `{ operationId }` | `{ operation, assessment }`; runs only remaining steps the receipt confirms are safe to complete independently |
-| `POST` | `/api/session.backup.contents` | `{ path }` | `{ contents }`; reads physical-file entries from one backup manifest without modifying files |
+| `POST` | `/api/session.backup.contents` | `{ path }` | `{ contents }`; reads physical-file entries from one backup manifest without modifying files. `counts` includes all manifest records; `includedCounts` counts actually archived files, excluding skipped entries and counting before the display cap |
 | `POST` | `/api/session.backup.verify` | `{ path }` | `{ verification }`; checks log fingerprints and all applicable physical payloads, returning `healthy`, `limited`, or `invalid` with per-part results |
 | `POST` | `/api/session.backup.health` | `{}` | `{ health }`; performs a read-only scan of the whole backup library, reporting root status, summary, per-backup verification, and findings. Status is `empty`, `healthy`, `limited`, `invalid`, or `unavailable`; it never repairs, moves, or deletes files. A full scan may take time |
 
@@ -259,7 +263,7 @@ Plain-Node suites running against system temp directories — **no harness, no r
 | `test/cleanup-routes.mjs` | default-off policy, backup before cleanup, failed cleanup retries, restore protection, configuration saves |
 | `test/attachments.mjs` | upload references, compressed logs, object and alias families, fail-closed scans, use observer, durable candidates |
 | `test/attachment-routes.mjs` | independent settings, final-backup reference retention, last-backup collection, restore and retry protection |
-| `test/client-cleanup-flow.mjs` | independent settings saves, failure states, upload statistics, the unified backup-manager entry, view switching and busy guards; single/batch impact previews, unverified categories blocking additional cleanup while allowing session-only deletion, and scope-aware backup confirmation |
+| `test/client-cleanup-flow.mjs` | independent settings saves, failure states, upload statistics, the unified backup-manager entry, view switching and busy guards; single/batch impact previews, unverified categories blocking additional cleanup while allowing session-only deletion, manifest-based cleanup options, backup multiselect and partial-failure handling, frozen deletion targets, stale-response protection, and visible results after deleting the last backup |
 | `test/cleanup-concurrency.mjs` | log state rechecked after a queued restore, successful restoration despite a corrupt cleanup marker |
 | `test/deletion-scopes.mjs` | four per-request scopes, defaults and validation, settings independence, concurrent options, and stale-intent clearing for narrower scopes |
 | `test/deletion-preview.mjs` | real read-only previews, unknown backups, frozen source/id membership, five-minute expiry and initial-change 409, and changes after preflight/authorized stop continuing session deletion while protectively skipping additional cleanup |

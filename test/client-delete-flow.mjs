@@ -62,7 +62,7 @@ function fixture(respond = () => ({ deleted: { deleted: true } })) {
     store[method] = value => { records.push(plain(value)); original(value) }
   }
   context.store = store
-  for (const name of ['formatBytes', 'cleanupSettingsOf', 'cleanupSummary', 'artifactCleanupDetails', 'attachmentCleanupDetails', 'deletionFileDecision', 'deletionFileOptions', 'deletionScopeForFiles', 'deletionPreviewSummary', 'deletionActionLabel']) {
+  for (const name of ['formatBytes', 'cleanupSettingsOf', 'cleanupSummary', 'artifactCleanupDetails', 'attachmentCleanupDetails', 'deletionFileDecision', 'deletionFileOptions', 'deletionScopeForFiles', 'deletionPreviewSummary', 'deletionActionLabel', 'backupFileOptions', 'backupDeletionScopeForFiles']) {
     context[name] = new Script(`${declaration(name)}\n${name}`).runInContext(context)
   }
   const createActions = script.runInContext(context)
@@ -81,6 +81,22 @@ async function test(name, run) {
 }
 
 const sessionId = 'session-client-delete-flow-fixture'
+const scopedBackupContents = {
+  available: true, declared: { generated: true, artifacts: true, attachments: true },
+  counts: { generated: 1, artifacts: 0, attachments: 1 },
+  includedCounts: { generated: 1, artifacts: 0, attachments: 1 },
+  items: [
+    { id: 'generated:1', category: 'generated', kind: 'file', names: ['generated.txt'], bytes: 10, included: true },
+    { id: 'attachments:1', category: 'attachments', kind: 'file', names: ['upload.txt'], bytes: 20, included: true },
+  ],
+  truncated: false,
+}
+const unknownBackupContents = { available: false,
+  declared: { generated: false, artifacts: false, attachments: false },
+  counts: { generated: 0, artifacts: 0, attachments: 0 }, items: [], truncated: false }
+function seedBackupContents(store, backups, contents = unknownBackupContents) {
+  store.set({ backupContents: Object.fromEntries(backups.map(backup => [backup.path, { loading: false, data: contents, error: null }])) })
+}
 
 await test('delete scope choices follow detected files and preserve both independent checkboxes', async () => {
   const f = fixture()
@@ -533,6 +549,7 @@ await test('backup, delete, restore, and backup removal requests each carry a se
     : action === 'remove' ? { removed: { removed: true } }
       : action === 'create' ? { backup: {} }
         : action === 'delete' ? { deleted: { deleted: true } } : { backups: [] })
+  seedBackupContents(f.store, [{ path: 'session-y/backup' }])
   await f.actions.backupOne(sessionId)
   await f.actions.deleteOne(sessionId)
   await f.actions.restoreOne({ path: 'session-x/backup' })
@@ -836,6 +853,7 @@ await test('removeOne sends the default or each supported scope without borrowin
   const backup = { path: 'session-a/backup' }
   for (const requestedScope of [undefined, null, 'invalid', 'session', 'generated', 'attachments', 'all']) {
     const f = fixture(({ action }) => action === 'remove' ? { removed: { removed: true } } : { backups: [] })
+    f.store.set({ backupContents: { [backup.path]: { data: scopedBackupContents } } })
     await f.actions.removeOne(backup, requestedScope)
     const deletionScope = ['session', 'generated', 'attachments', 'all'].includes(requestedScope) ? requestedScope : 'session'
     assert.deepEqual(f.requests, [
@@ -854,7 +872,7 @@ await test('failed backup removal retains its chosen scope and a narrower retry 
     if (action === 'remove' && ++removals === 1) throw new Error('backup in use')
     return action === 'remove' ? { removed: { removed: true } } : { backups: [] }
   })
-  f.store.set({ backups: [backup] })
+  f.store.set({ backups: [backup], backupContents: { [backup.path]: { data: scopedBackupContents } } })
   f.store.setRemovePending(backup.path)
   f.store.setRemoveScope('all')
   await f.actions.removeOne(backup, f.store.getSnapshot().removeScope)
@@ -879,7 +897,7 @@ await test('backup removal locks synchronously and blocks repeated requests and 
   const pending = new Promise(resolve => { resolveRemoval = resolve })
   const f = fixture(({ action }) => action === 'remove' ? pending : { backups: [] })
   f.store.openDialog('backups')
-  f.store.set({ backups: [backup] })
+  f.store.set({ backups: [backup], backupContents: { [backup.path]: { data: scopedBackupContents } } })
   f.store.setRemovePending(backup.path)
   f.store.setRemoveScope('all')
   const removal = f.actions.removeOne(backup, 'all')
@@ -900,16 +918,47 @@ await test('backup removal locks synchronously and blocks repeated requests and 
   assert.deepEqual(f.requests.map(request => request.action), ['remove', 'list'])
 })
 
+await test('batch removal preparation waits for and reuses an in-flight contents read', async () => {
+  const backup = { path: 'session-in-flight/backup', title: 'Fixture' }
+  let resolveContents
+  const response = new Promise(resolve => { resolveContents = resolve })
+  const f = fixture(({ action }) => {
+    assert.equal(action, 'contents')
+    return response
+  })
+  f.store.openDialog('backups')
+  f.store.set({ backups: [backup], backupSelection: [backup.path] })
+  const directRead = f.actions.loadBackupContents(backup, { force: true })
+  assert.equal(f.store.getSnapshot().backupContents[backup.path].loading, true)
+  const prepare = f.actions.prepareBackupRemoval()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(f.requests, [{ action: 'contents', body: { path: backup.path } }],
+    'preparation must share the existing promise rather than issue a duplicate read')
+  assert.deepEqual(f.store.getSnapshot().backupRemovalPending, null, 'confirmation stays closed until all manifests are ready')
+  assert.equal(f.store.getSnapshot().backupBatchBusy?.kind, 'prepare')
+  resolveContents({ contents: scopedBackupContents })
+  await Promise.all([directRead, prepare])
+  assert.equal(f.store.getSnapshot().backupContents[backup.path].loading, false)
+  assert.equal(f.store.getSnapshot().backupContents[backup.path].data.includedCounts.attachments, 1)
+  assert.deepEqual(f.store.getSnapshot().backupRemovalPending, [backup])
+  assert.deepEqual(f.requests.map(request => request.action), ['contents'])
+})
+
 await test('backup removal reports actual upload reclamation, retained copies and failure reasons', async () => {
+  const backup = { path: 'session-x/backup', title: 'Backup' }
   const f = fixture(({ action }) => action === 'remove' ? { removed: { attachments: {
     removed: 4, bytes: 3072, retained: 2, deferred: 1, failed: [{ id: 'upload', reason: 'file changed' }],
   } } } : { backups: [] })
-  await f.actions.removeOne({ path: 'session-x/backup', title: 'Backup' })
+  seedBackupContents(f.store, [backup], scopedBackupContents)
+  await f.actions.removeOne(backup, 'attachments')
   assert.deepEqual(f.requests, [
-    { action: 'remove', body: { path: 'session-x/backup', deletionScope: 'session' } },
+    { action: 'remove', body: { path: 'session-x/backup', deletionScope: 'attachments' } },
     { action: 'list', body: undefined },
   ])
-  assert.deepEqual(f.statuses, [{ key: 'status.backupRemoved', params: {}, details: [
+  const removalStatus = plain(f.statuses[0])
+  assert.match(removalStatus.operationId, /^op-[0-9a-f-]{36}$/i)
+  delete removalStatus.operationId
+  assert.deepEqual([removalStatus], [{ key: 'status.backupRemoved', params: {}, details: [
     { key: 'status.attachmentsCleaned', params: { count: 4, bytes: '3.0 KB' } },
     { key: 'status.attachmentsRetained', params: { count: 2 } },
     { key: 'status.attachmentsDeferred', params: { count: 1 } },
@@ -925,6 +974,7 @@ await test('a backup-list refresh failure preserves successful removal, reclamat
     if (action === 'remove') return { removed: { attachments: { removed: 2, bytes: 128, retained: 0, deferred: 0, failed: [] } } }
     throw new Error('list unavailable')
   })
+  seedBackupContents(f.store, [backup])
   f.store.set({ backups: [backup, remaining], removePending: backup.path })
   await f.actions.removeOne(backup)
   assert.deepEqual(f.failures, [])
@@ -940,6 +990,7 @@ await test('a backup-list refresh failure preserves successful removal, reclamat
 await test('refused backup removal keeps the backup row and does not refresh the list', async () => {
   const backup = { path: 'session-x/backup', title: 'Backup' }
   const f = fixture(() => { throw new Error('backup in use') })
+  seedBackupContents(f.store, [backup])
   f.store.set({ backups: [backup] })
   await f.actions.removeOne(backup)
   assert.deepEqual(f.failures, [{ key: 'error.requestFailed', params: { message: 'backup in use' } }])
@@ -950,14 +1001,19 @@ await test('refused backup removal keeps the backup row and does not refresh the
 
 await test('legacy backup removal responses still report success', async () => {
   const f = fixture(({ action }) => action === 'remove' ? {} : { backups: [] })
+  seedBackupContents(f.store, [{ path: 'session-x/backup' }])
   await f.actions.removeOne({ path: 'session-x/backup' })
-  assert.deepEqual(f.statuses, [{ key: 'status.backupRemoved', params: {} }])
+  const status = plain(f.statuses[0])
+  assert.match(status.operationId, /^op-[0-9a-f-]{36}$/i)
+  delete status.operationId
+  assert.deepEqual([status], [{ key: 'status.backupRemoved', params: {} }])
   assert.deepEqual(f.failures, [])
 })
 
 await test('backup removal feedback stays inside the backups dialog', async () => {
   const backup = { path: 'session-x/backup', title: 'Backup' }
   const succeeded = fixture(({ action }) => action === 'remove' ? { removed: { removed: true } } : { backups: [] })
+  seedBackupContents(succeeded.store, [backup])
   succeeded.store.openDialog('backups')
   succeeded.store.set({ backups: [backup], removePending: backup.path })
   await succeeded.actions.removeOne(backup)
@@ -966,6 +1022,7 @@ await test('backup removal feedback stays inside the backups dialog', async () =
   assert.deepEqual(succeeded.statuses, [])
 
   const failed = fixture(() => { throw new Error('backup in use') })
+  seedBackupContents(failed.store, [backup])
   failed.store.openDialog('backups')
   failed.store.set({ backups: [backup], removePending: backup.path })
   await failed.actions.removeOne(backup)
@@ -1034,6 +1091,7 @@ await test('restore cannot start while backup deletion owns the busy lock', asyn
   const backup = { path: 'session-x/backup' }
   const f = fixture(({ action }) => action === 'remove'
     ? new Promise(resolve => { resolveRemove = resolve }) : { backups: [] })
+  seedBackupContents(f.store, [backup])
   const removal = f.actions.removeOne(backup)
   await f.actions.restoreOne(backup)
   assert.equal(f.store.getSnapshot().restoreBusy, false)
@@ -1150,10 +1208,13 @@ for (const operation of ['remove', 'restore']) for (const outcome of ['success',
       })
       f.store.openDialog('backups')
       f.store.set({ backups: [backup, remaining] })
+      seedBackupContents(f.store, [backup])
       const oldRefresh = f.actions.refreshBackups()
       assert.equal(f.store.getSnapshot().backupsLoading, true)
       const pendingMutation = operation === 'remove' ? f.actions.removeOne(backup) : f.actions.restoreOne(backup)
       assert.equal(f.store.getSnapshot().backupsLoading, false, 'mutation start invalidates the old loading request')
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(f.requests.at(-1).action, operation, 'the mutation has started before comparing stale-list writes')
       const settleOlder = async () => {
         const before = plain(f.store.getSnapshot())
         const writes = f.sets.length

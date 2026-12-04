@@ -57,7 +57,7 @@ function normalizedDeletionScope(value) {
 }
 
 function backupManagerBusy(state) {
-  return state.removeBusy || state.restoreBusy || state.cleanupSaving || state.cleanupRemovalBusy || Boolean(state.operationBusy) || Boolean(state.verificationBusy) || state.backupHealthLoading === true
+  return state.removeBusy || state.restoreBusy || state.cleanupSaving || state.cleanupRemovalBusy || Boolean(state.operationBusy) || Boolean(state.verificationBusy) || Boolean(state.backupBatchBusy) || state.backupHealthLoading === true
 }
 
 function cleanupFileViewActive(state) {
@@ -250,6 +250,22 @@ const zh = {
   'dialog.backups.keepBackup': '恢复后保留这份备份',
   'dialog.backups.verify': '验证备份',
   'dialog.backups.verifying': '正在验证…',
+  'dialog.backups.select': '选择「{title}」',
+  'dialog.backups.selectAll': '全选',
+  'dialog.backups.selected': '已选择 {count} 份备份',
+  'dialog.backups.clearSelection': '取消选择',
+  'dialog.backups.removeSelected': '删除所选',
+  'dialog.backups.batchRemoveTitle': '删除所选 {count} 份备份？',
+  'dialog.backups.batchRemoveConfirm': '删除 {count} 份备份',
+  'dialog.backups.batchProgress.prepare': '读取清单 {done}/{total}…',
+  'dialog.backups.batchProgress.remove': '删除备份 {done}/{total}…',
+  'dialog.backups.selectionChanged': '备份列表已变化，请重新选择。',
+  'dialog.backups.batchResult.remove': '删除完成：成功 {succeeded} 份，失败 {failed} 份',
+  'dialog.backups.batchResult.prepare': '清单读取完成：可确认 {succeeded} 份，读取失败 {failed} 份',
+  'dialog.backups.batchResult.details': '查看逐项结果（{count}）',
+  'dialog.backups.batchResult.removed': '已删除',
+  'dialog.backups.batchResult.failed': '失败：{message}',
+  'dialog.backups.removalDetails': '查看关联文件',
   'dialog.backups.healthScan': '扫描备份库',
   'dialog.backups.healthScanning': '正在扫描并校验备份…',
   'dialog.backups.healthAnnounced': '扫描完成：{status}，检查 {count} 份备份',
@@ -336,7 +352,7 @@ const zh = {
   'dialog.backups.remove': '删除备份',
   'dialog.backups.removeConfirm': '确认删除',
   'dialog.backups.removeTitle': '删除备份「{title}」？',
-  'dialog.backups.removeDescription': '删除备份及其快照；可选择是否尝试清理关联文件。被引用、已变更或不安全的文件会保留。',
+  'dialog.backups.removeDescription': '备份及其中快照将永久删除。',
   'dialog.backups.removing': '正在删除备份…',
   'dialog.backups.restoring': '正在恢复…',
   'dialog.backups.version': '备份 v{version}',
@@ -637,6 +653,22 @@ const en = {
   'dialog.backups.keepBackup': 'Keep this backup after restoring',
   'dialog.backups.verify': 'Verify backup',
   'dialog.backups.verifying': 'Verifying…',
+  'dialog.backups.select': 'Select “{title}”',
+  'dialog.backups.selectAll': 'Select all',
+  'dialog.backups.selected': '{count} backups selected',
+  'dialog.backups.clearSelection': 'Clear selection',
+  'dialog.backups.removeSelected': 'Delete selected',
+  'dialog.backups.batchRemoveTitle': 'Delete {count} selected backups?',
+  'dialog.backups.batchRemoveConfirm': 'Delete {count} backups',
+  'dialog.backups.batchProgress.prepare': 'Reading lists {done}/{total}…',
+  'dialog.backups.batchProgress.remove': 'Deleting backups {done}/{total}…',
+  'dialog.backups.selectionChanged': 'The backup list changed. Select backups again.',
+  'dialog.backups.batchResult.remove': 'Deletion complete: {succeeded} succeeded, {failed} failed',
+  'dialog.backups.batchResult.prepare': 'List read complete: {succeeded} ready, {failed} unreadable',
+  'dialog.backups.batchResult.details': 'View individual results ({count})',
+  'dialog.backups.batchResult.removed': 'Deleted',
+  'dialog.backups.batchResult.failed': 'Failed: {message}',
+  'dialog.backups.removalDetails': 'View associated files',
   'dialog.backups.healthScan': 'Scan backup library',
   'dialog.backups.healthScanning': 'Scanning and verifying backups…',
   'dialog.backups.healthAnnounced': 'Scan complete: {status}, {count} backups checked',
@@ -723,7 +755,7 @@ const en = {
   'dialog.backups.remove': 'Delete backup',
   'dialog.backups.removeConfirm': 'Confirm delete',
   'dialog.backups.removeTitle': 'Delete backup “{title}”?',
-  'dialog.backups.removeDescription': 'Deletes the backup and its snapshots. Choose whether to attempt cleanup of associated files. Referenced, changed, or unsafe files are retained.',
+  'dialog.backups.removeDescription': 'Permanently deletes the backup and its snapshots.',
   'dialog.backups.removing': 'Deleting backup…',
   'dialog.backups.restoring': 'Restoring…',
   'dialog.backups.version': 'Backup v{version}',
@@ -852,6 +884,20 @@ const CSS = `
 .dshsb-backup-row { align-items: flex-start; flex-wrap: wrap; }
 .dshsb-backup-row > .dshsb-itemMain { flex: 1 1 220px; }
 .dshsb-backup-row > .dshsb-itemActions { flex: 1 1 100%; justify-content: flex-end; }
+.dshsb-backup-check { display: flex; align-items: flex-start; justify-content: center; flex: none; min-width: 44px; min-height: 44px; padding: 8px; box-sizing: border-box; cursor: pointer; }
+.dshsb-backup-check input, .dshsb-backup-select-all input { width: 18px; height: 18px; margin: 0; accent-color: var(--dsw-alias-accent-primary); }
+.dshsb-backup-check input:focus-visible, .dshsb-backup-select-all input:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 3px; }
+.dshsb-backup-row[data-selected="true"] { border-color: var(--dsw-alias-brand-primary); }
+.dshsb-backup-selection { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; padding: 8px 0; border-top: 1px solid var(--dsw-alias-border-l1); border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.dshsb-backup-select-all { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer; font-size: 12px; }
+.dshsb-backup-selected-count { flex: 1 1 160px; margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; }
+.dshsb-backup-batch-results { margin: 8px 0; padding: 8px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; }
+.dshsb-backup-batch-results > p { margin: 4px 0; }
+.dshsb-backup-batch-details > summary, .dshsb-backup-impact-details > summary { min-height: 44px; padding: 10px 0; box-sizing: border-box; cursor: pointer; color: var(--dsw-alias-label-secondary); font-size: 12px; }
+.dshsb-backup-batch-details > ul { margin: 0; padding-inline-start: 18px; }
+.dshsb-backup-batch-details li { margin: 8px 0; font-size: 12px; overflow-wrap: anywhere; }
+.dshsb-backup-batch-details li > p { margin: 4px 0; }
+.dshsb-backup-batch-remove { margin: 12px 0; padding: 12px; border: 1px solid var(--dsw-alias-state-error-primary); border-radius: 8px; }
 .dshsb-item[data-remove-pending="true"] { flex-wrap: wrap; }
 .dshsb-backup-remove { flex: 1 1 100%; min-width: 0; padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l1); }
 .dshsb-backup-remove > .dshsb-itemTitle { margin: 0; }
@@ -968,7 +1014,7 @@ const CSS = `
 .dshsb-file-button:disabled, .dshsb-cleanup-view:disabled { cursor: not-allowed; color: var(--dsw-alias-label-secondary); }
 .dshsb-file-button:focus-visible, .dshsb-path-trigger:focus-visible, .dshsb-session-toggle:focus-visible, .dshsb-cleanup-view:focus-visible, .dshsb-cleanup summary:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
 @media (max-width: 520px) { .dshsb-path-actions .dshsb-file-button { flex: 1 1 100%; } .dshsb-file-button { min-height: 44px; } }
-@media (max-width: 520px) { .dshsb-backup-row > .dshsb-itemMain { flex-basis: 100%; } .dshsb-backup-row > .dshsb-itemActions { justify-content: flex-start; } .dshsb-backup-row .dshsb-itemActions > * { flex: 1 1 0; min-height: 44px; } }
+@media (max-width: 520px) { .dshsb-backup-row > .dshsb-itemMain { flex-basis: calc(100% - 60px); } .dshsb-backup-row > .dshsb-itemActions { justify-content: flex-start; } .dshsb-backup-row .dshsb-itemActions > * { flex: 1 1 0; min-height: 44px; } .dshsb-backup-selection .dshsb-itemActions { flex: 1 1 100%; } .dshsb-backup-selection .dshsb-itemActions > * { flex: 1 1 auto; min-height: 44px; } }
 @media (max-width: 360px) { .dshsb-backup-row .dshsb-itemActions > :first-child { flex-basis: 100%; } }
 `
 
@@ -1032,6 +1078,10 @@ function createStore() {
     backupView: 'backups',
     backupsLoading: false,
     backupContents: {},
+    backupSelection: [],
+    backupRemovalPending: null,
+    backupBatchBusy: null,
+    backupBatchResult: null,
     backupStatus: null,
     backupError: null,
     restoreKeepBackup: {},
@@ -1084,12 +1134,25 @@ function createStore() {
     set,
     enterSelecting: () => set({ selecting: true }),
     exitSelecting: () => {
-      if (state.removeBusy || state.restoreBusy) return
+      if (backupManagerBusy(state)) return
       set({ selecting: false, ids: [], dialog: null })
     },
     toggleId,
     toggleFromMenu: (id) => set({ selecting: true, ids: state.ids.includes(id) ? state.ids.filter((value) => value !== id) : [...state.ids, id] }),
     clearSelection: () => set({ ids: [] }),
+    toggleBackup: (path) => {
+      if (backupManagerBusy(state) || state.backupRemovalPending !== null || !(state.backups ?? []).some(backup => backup.path === path)) return
+      set({ backupSelection: state.backupSelection.includes(path) ? state.backupSelection.filter(value => value !== path) : [...state.backupSelection, path] })
+    },
+    toggleAllBackups: () => {
+      if (backupManagerBusy(state) || state.backupRemovalPending !== null) return
+      const paths = (state.backups ?? []).map(backup => backup.path)
+      set({ backupSelection: paths.every(path => state.backupSelection.includes(path)) ? [] : paths })
+    },
+    clearBackupSelection: () => {
+      if (backupManagerBusy(state) || state.backupRemovalPending !== null) return
+      set({ backupSelection: [] })
+    },
     setCleanupFiles: (sessionId, files) => {
       const loaded = Object.fromEntries(Object.entries(state.cleanupLoadedFiles).filter(([, file]) => file.sessionId !== sessionId))
       for (const file of Array.isArray(files) ? files : []) loaded[cleanupFileKey(file, sessionId)] = { ...file, sessionId }
@@ -1128,8 +1191,9 @@ function createStore() {
       set({
         dialog,
         ...(dialog === 'confirmDelete' ? { batchDeleteScope: 'session', deletionPreviews: {}, deletionPreviewRevision: state.deletionPreviewRevision + 1 } : {}),
-        ...(dialog === 'backups' ? { backupView: 'backups', backupStatus: null, backupError: null, restoreKeepBackup: {}, operationFailureId: null, operationWarning: null } : {}),
+        ...(dialog === 'backups' ? { backupView: 'backups', backupStatus: null, backupError: null, restoreKeepBackup: {}, backupSelection: [], backupBatchResult: null, operationFailureId: null, operationWarning: null } : {}),
         removePending: null,
+        backupRemovalPending: null,
         removeScope: 'session',
         cleanupDialogRevision: state.cleanupDialogRevision + 1,
         cleanupRemovalPlan: null,
@@ -1141,16 +1205,16 @@ function createStore() {
     },
     setBackupView: (view) => {
       if (state.dialog !== 'backups' || backupManagerBusy(state) || !['backups', 'files', 'operations'].includes(view) || state.backupView === view) return
-      set({ backupView: view, removePending: null, removeScope: 'session',
+      set({ backupView: view, removePending: null, backupRemovalPending: null, removeScope: 'session',
         cleanupDialogRevision: state.cleanupDialogRevision + 1, cleanupRemovalPlan: null, cleanupRemovalError: null })
     },
     closeDialog: () => {
       if (backupManagerBusy(state)) return
-      set({ dialog: null, removePending: null, removeScope: 'session', cleanupDialogRevision: state.cleanupDialogRevision + 1, cleanupRemovalPlan: null, cleanupRemovalBusy: false })
+      set({ dialog: null, removePending: null, backupRemovalPending: null, removeScope: 'session', cleanupDialogRevision: state.cleanupDialogRevision + 1, cleanupRemovalPlan: null, cleanupRemovalBusy: false })
     },
     /** Open a single-session confirm with a fresh, narrow default scope. */
     openDeleteOne: (sessionId, displayTitle) => {
-      if (state.removeBusy || state.restoreBusy) return
+      if (backupManagerBusy(state)) return
       set({ dialog: 'deleteOne', deletionPreviews: {}, deletionPreviewRevision: state.deletionPreviewRevision + 1, deleteReq: { sessionId, displayTitle, activity: [], deletionScope: 'session' } })
     },
     setDeleteScope: (deletionScope) => {
@@ -1161,11 +1225,15 @@ function createStore() {
     setDeleteActivity: (activity) => set({ deleteReq: state.deleteReq === null ? null : { ...state.deleteReq, activity } }),
     closeDeleteOne: () => set({ dialog: null, deleteReq: null }),
     setRemovePending: (path) => {
-      if (state.removeBusy || state.restoreBusy) return
-      set({ removePending: path, removeScope: 'session' })
+      if (backupManagerBusy(state)) return
+      set({ removePending: path, backupRemovalPending: null, removeScope: 'session' })
+    },
+    setBackupRemovalPending: (backups) => {
+      if (backupManagerBusy(state)) return
+      set({ backupRemovalPending: Array.isArray(backups) ? [...backups] : null, removePending: null, removeScope: 'session' })
     },
     setRemoveScope: (deletionScope) => {
-      if (state.removeBusy || state.restoreBusy || state.removePending === null || !DELETION_SCOPES.includes(deletionScope)) return
+      if (backupManagerBusy(state) || (state.removePending === null && state.backupRemovalPending === null) || !DELETION_SCOPES.includes(deletionScope)) return
       set({ removeScope: deletionScope })
     },
     setStatus: (status) => set({ status }),
@@ -1357,7 +1425,7 @@ function attachmentCleanupDetails(results) {
 
 /** Build the actions the injected components receive as props. */
 function createActions(ctx) {
-  const mutate = async (action, body) => {
+  const mutate = async (action, body, onOperationId) => {
     const crypto = globalThis.crypto
     let operationId
     if (typeof crypto?.randomUUID === 'function') operationId = `op-${crypto.randomUUID()}`
@@ -1368,6 +1436,7 @@ function createActions(ctx) {
       const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('')
       operationId = `op-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
     } else throw new Error('Secure operation identifiers are unavailable; reload this page from a secure or local Host')
+    if (typeof onOperationId === 'function') onOperationId(operationId)
     store.set({ operationFailureId: null, operationWarning: null,
       ...(['create', 'delete', 'restore', 'remove'].includes(action) ? { backupVerifications: {} } : {}) })
     try {
@@ -1566,6 +1635,7 @@ function createActions(ctx) {
 
   let backupsRevision = 0
   const backupContentsRevision = new Map()
+  const backupContentsRequests = new Map()
   const refreshBackups = async ({ silent = false } = {}) => {
     const revision = ++backupsRevision
     store.set({ backupsLoading: true })
@@ -1575,10 +1645,16 @@ function createActions(ctx) {
       const backups = Array.isArray(payload?.backups) ? payload.backups : []
       const paths = new Set(backups.map(backup => backup?.path).filter(path => typeof path === 'string'))
       for (const [path, current] of backupContentsRevision) if (!paths.has(path)) backupContentsRevision.set(path, current + 1)
+      const snapshot = store.getSnapshot()
+      const confirmationChanged = Array.isArray(snapshot.backupRemovalPending)
+        && snapshot.backupRemovalPending.some(backup => !paths.has(backup?.path))
       store.set({
         backups,
         backupsLoading: false,
-        backupContents: Object.fromEntries(Object.entries(store.getSnapshot().backupContents ?? {}).filter(([path]) => paths.has(path))),
+        backupSelection: snapshot.backupSelection.filter(path => paths.has(path)),
+        ...(confirmationChanged ? { backupRemovalPending: null, removeScope: 'session',
+          backupStatus: { key: 'dialog.backups.selectionChanged' }, backupError: null } : {}),
+        backupContents: Object.fromEntries(Object.entries(snapshot.backupContents ?? {}).filter(([path]) => paths.has(path))),
       })
       return null
     } catch (error) {
@@ -1593,7 +1669,7 @@ function createActions(ctx) {
     const path = backup?.path
     if (typeof path !== 'string' || path === '') return null
     const previous = store.getSnapshot().backupContents?.[path]
-    if (previous?.loading === true) return null
+    if (previous?.loading === true && !force) return backupContentsRequests.get(path) ?? null
     if (!force && previous?.data) return previous.data
     const revision = (backupContentsRevision.get(path) ?? 0) + 1
     backupContentsRevision.set(path, revision)
@@ -1601,7 +1677,8 @@ function createActions(ctx) {
       ...(store.getSnapshot().backupContents ?? {}),
       [path]: { loading: true, data: null, error: null },
     } })
-    try {
+    let request
+    request = (async () => { try {
       const payload = await call('contents', { path })
       const contents = payload?.contents
       if (!contents || typeof contents.available !== 'boolean' || !contents.declared || !Array.isArray(contents.items)) {
@@ -1620,14 +1697,18 @@ function createActions(ctx) {
         [path]: { loading: false, data: null, error: messageOf(error) },
       } })
       return null
-    }
+    } finally {
+      if (backupContentsRequests.get(path) === request) backupContentsRequests.delete(path)
+    } })()
+    backupContentsRequests.set(path, request)
+    return request
   }
 
   const restoreOne = async (backup, { keepBackup = false } = {}) => {
     const state = store.getSnapshot()
     if (backupManagerBusy(state)) return
     backupsRevision += 1
-    store.set({ restoreBusy: true, restoringPath: backup.path, removePending: null, removeScope: 'session', backupsLoading: false, backupStatus: null, backupError: null, status: null, error: null })
+    store.set({ restoreBusy: true, restoringPath: backup.path, removePending: null, backupRemovalPending: null, removeScope: 'session', backupsLoading: false, backupStatus: null, backupError: null, status: null, error: null })
     try {
       const payload = await mutate('restore', { path: backup.path, keepBackup: keepBackup === true })
       const restored = payload?.restored ?? {}
@@ -1653,7 +1734,8 @@ function createActions(ctx) {
       ]
       if (consumed) {
         const backups = store.getSnapshot().backups
-        if (Array.isArray(backups)) store.set({ backups: backups.filter(item => item.path !== backup.path) })
+        if (Array.isArray(backups)) store.set({ backups: backups.filter(item => item.path !== backup.path),
+          backupSelection: store.getSnapshot().backupSelection.filter(path => path !== backup.path) })
       }
       publishBackupStatus({ ...status, ...(details.length > 0 ? { details } : {}) })
       // The Host event feed only announces removals; a restore has no event,
@@ -1687,41 +1769,51 @@ function createActions(ctx) {
     }
   }
 
+  const removeBackupRequest = async (backup, deletionScope) => {
+    let operationId = null
+    const payload = await mutate('remove', { path: backup.path, deletionScope }, id => { operationId = id })
+    const removed = payload?.removed
+    const warnings = [...new Set((Array.isArray(removed?.warnings) ? removed.warnings : [])
+      .map(warning => String(warning ?? '').trim()).filter(Boolean))]
+    const skipped = removed?.cleanupSkipped
+    const skippedKey = skipped?.code === 'session-exists' && ['persistence', 'memory', 'directory'].includes(skipped.source)
+      ? `status.backupCleanupSkipped.${skipped.source}`
+      : skipped?.code === 'retained-backup' ? 'status.backupCleanupSkipped.backup' : undefined
+    const details = [
+      ...artifactCleanupDetails([removed?.cleanup]),
+      ...attachmentCleanupDetails([removed?.attachments]),
+      ...(skippedKey === undefined ? [] : [{ key: skippedKey, params: {} }]),
+      ...(warnings.length > 0 ? [{ key: 'status.backupCleanupWarning', params: { message: warnings.join('; ') } }] : []),
+    ]
+    return { path: backup.path, title: backup.title ?? backup.path, success: true, operationId, warning: payload?.recordingWarning?.message ?? payload?.recordingWarning ?? null, details, removed }
+  }
+  const forgetBackup = path => {
+    const current = store.getSnapshot()
+    store.set({
+      ...(Array.isArray(current.backups) ? { backups: current.backups.filter(item => item.path !== path) } : {}),
+      backupSelection: current.backupSelection.filter(value => value !== path),
+      backupContents: Object.fromEntries(Object.entries(current.backupContents ?? {}).filter(([key]) => key !== path)),
+    })
+  }
   const removeOne = async (backup, deletionScope = 'session') => {
     const state = store.getSnapshot()
-    if (backupManagerBusy(state)) return
+    if (backupManagerBusy(state) || typeof backup?.path !== 'string') return
     backupsRevision += 1
     store.set({ removeBusy: true, backupsLoading: false, backupStatus: null, backupError: null, status: null, error: null })
+    let status = { key: 'status.backupRemoved', params: {} }
+    let details = []
     try {
-      const payload = await mutate('remove', { path: backup.path, deletionScope: normalizedDeletionScope(deletionScope) })
-      const removed = payload?.removed
-      const warnings = [...new Set((Array.isArray(removed?.warnings) ? removed.warnings : [])
-        .map(warning => String(warning ?? '').trim()).filter(Boolean))]
-      const skipped = removed?.cleanupSkipped
-      const skippedKey = skipped?.code === 'session-exists' && ['persistence', 'memory', 'directory'].includes(skipped.source)
-        ? `status.backupCleanupSkipped.${skipped.source}`
-        : skipped?.code === 'retained-backup' ? 'status.backupCleanupSkipped.backup' : undefined
-      const details = [
-        ...artifactCleanupDetails([removed?.cleanup]),
-        ...attachmentCleanupDetails([removed?.attachments]),
-        ...(skippedKey === undefined ? [] : [{ key: skippedKey, params: {} }]),
-        ...(warnings.length > 0 ? [{ key: 'status.backupCleanupWarning', params: { message: warnings.join('; ') } }] : []),
-      ]
-      const status = { key: 'status.backupRemoved', params: {} }
-      const backups = store.getSnapshot().backups
-      store.set({
-        removePending: null,
-        removeScope: 'session',
-        ...(Array.isArray(backups) ? { backups: backups.filter(item => item.path !== backup.path) } : {}),
-      })
-      publishBackupStatus({ ...status, ...(details.length > 0 ? { details } : {}) })
+      await loadBackupContents(backup)
+      const options = backupFileOptions(store.getSnapshot(), [backup.path])
+      const scope = backupDeletionScopeForFiles(normalizedDeletionScope(deletionScope), options)
+      const result = await removeBackupRequest(backup, scope)
+      details = result.details
+      forgetBackup(backup.path)
+      store.set({ removePending: null, removeScope: 'session' })
+      publishBackupStatus({ ...status, ...(details.length > 0 ? { details } : {}),
+        ...(result.warning ? { warning: result.warning } : {}), ...(result.operationId ? { operationId: result.operationId } : {}) })
       const refreshError = await refreshBackups({ silent: true })
-      if (refreshError) {
-        publishBackupStatus({
-          ...status,
-          details: [...details, { key: 'status.backupRemoveRefreshFailed', params: { message: messageOf(refreshError) } }],
-        })
-      }
+      if (refreshError) publishBackupStatus({ ...status, details: [...details, { key: 'status.backupRemoveRefreshFailed', params: { message: messageOf(refreshError) } }] })
     } catch (error) {
       publishBackupError({ key: 'error.requestFailed', params: { message: messageOf(error) } })
     } finally {
@@ -1787,12 +1879,84 @@ function createActions(ctx) {
         [path]: { loading: false, data: verification, error: null } } })
       return verification
     } catch (error) {
+      const message = messageOf(error)
       store.set({ backupVerifications: { ...store.getSnapshot().backupVerifications,
-        [path]: { loading: false, data: null, error: messageOf(error) } } })
+        [path]: { loading: false, data: null, error: message } } })
       return null
     } finally {
       store.set({ verificationBusy: null })
     }
+  }
+  const selectedBackupSnapshot = () => {
+    const snapshot = store.getSnapshot()
+    const byPath = new Map((snapshot.backups ?? []).map(backup => [backup.path, backup]))
+    return snapshot.backupSelection.map(path => byPath.get(path)).filter(backup => backup && typeof backup.path === 'string')
+  }
+  const prepareBackupRemoval = async () => {
+    const initial = store.getSnapshot()
+    if (backupManagerBusy(initial) || initial.dialog !== 'backups' || initial.backupView !== 'backups') return null
+    const targets = selectedBackupSnapshot()
+    if (targets.length === 0) return null
+    const selected = targets.map(backup => backup.path)
+    store.set({ backupBatchBusy: { kind: 'prepare', done: 0, total: targets.length }, backupBatchResult: null, backupError: null, removePending: null })
+    const failures = []
+    for (let index = 0; index < targets.length; index += 1) {
+      const backup = targets[index]
+      const contents = await loadBackupContents(backup)
+      if (!contents) failures.push({ path: backup.path, title: backup.title ?? backup.path, success: false, error: store.getSnapshot().backupContents?.[backup.path]?.error ?? 'Backup contents unavailable' })
+      store.set({ backupBatchBusy: { kind: 'prepare', done: index + 1, total: targets.length } })
+    }
+    const current = store.getSnapshot()
+    const stillSelected = selected.every(path => current.backupSelection.includes(path))
+    const live = new Map((current.backups ?? []).map(backup => [backup.path, backup]))
+    const frozen = targets.map(backup => live.get(backup.path)).filter(Boolean)
+    store.set({ backupBatchBusy: null })
+    if (!stillSelected || frozen.length !== targets.length || current.dialog !== 'backups' || current.backupView !== 'backups') return null
+    if (failures.length > 0) {
+      store.set({ backupBatchResult: { kind: 'prepare', total: targets.length, succeeded: targets.length - failures.length, failed: failures.length, items: failures } })
+      return null
+    }
+    store.set({ backupRemovalPending: frozen, removePending: null, removeScope: 'session', backupBatchResult: null })
+    return frozen
+  }
+  const removeSelectedBackups = async () => {
+    const initial = store.getSnapshot()
+    const pending = Array.isArray(initial.backupRemovalPending) ? [...initial.backupRemovalPending] : []
+    if (backupManagerBusy(initial) || initial.dialog !== 'backups' || initial.backupView !== 'backups' || pending.length === 0) return null
+    const currentByPath = new Map((initial.backups ?? []).map(backup => [backup.path, backup]))
+    const targets = pending.map(backup => currentByPath.get(backup?.path)).filter(Boolean)
+    if (targets.length !== pending.length || targets.some(backup => {
+      const entry = initial.backupContents?.[backup.path]
+      return entry?.loading === true || entry?.error || !entry?.data
+    })) {
+      const items = pending.map(backup => ({ path: backup?.path, title: backup?.title ?? backup?.path, success: false,
+        error: initial.backupContents?.[backup?.path]?.error ?? 'Backup contents are not ready' }))
+      store.set({ backupBatchResult: { kind: 'remove', total: pending.length, succeeded: 0, failed: pending.length, items } })
+      return null
+    }
+    const scopes = targets.map(backup => backupDeletionScopeForFiles(initial.removeScope, backupFileOptions(initial, [backup.path])))
+    backupsRevision += 1
+    store.set({ backupBatchBusy: { kind: 'remove', done: 0, total: targets.length }, backupsLoading: false, backupRemovalPending: null, backupStatus: null, backupError: null, backupBatchResult: null })
+    const items = []
+    for (let index = 0; index < targets.length; index += 1) {
+      const backup = targets[index]
+      try {
+        const result = await removeBackupRequest(backup, scopes[index])
+        items.push(result)
+        forgetBackup(backup.path)
+      } catch (error) {
+        items.push({ path: backup.path, title: backup.title ?? backup.path, success: false,
+          error: messageOf(error), operationId: error?.operationId ?? null })
+      }
+      store.set({ backupBatchBusy: { kind: 'remove', done: index + 1, total: targets.length } })
+    }
+    const succeeded = items.filter(item => item.success).length
+    let result = { kind: 'remove', total: items.length, succeeded, failed: items.length - succeeded, items }
+    store.set({ removeScope: 'session', removePending: null, backupRemovalPending: null, backupBatchResult: result })
+    const refreshError = await refreshBackups({ silent: true })
+    if (refreshError) result = { ...result, refreshError: messageOf(refreshError) }
+    store.set({ backupBatchBusy: null, backupBatchResult: result })
+    return result
   }
   const scanBackupLibrary = async () => {
     if (backupManagerBusy(store.getSnapshot())) return null
@@ -1939,7 +2103,7 @@ function createActions(ctx) {
   const cleanupFileAction = (reference, action) => call('cleanup-file-action', {
     ...reference, action,
   })
-  return { deleteOne, loadDeletionPreview, backupOne, backupMany, deleteMany, refreshBackups, loadBackupContents, restoreOne, removeOne, refreshOperations, checkOperation, retryOperation, verifyBackup, scanBackupLibrary, refreshCleanup, saveCleanup, saveAttachmentCleanup, retryCleanup, previewCleanupRemoval, confirmCleanupRemoval, cancelCleanupRemoval, loadCleanupInventory, loadCleanupFiles, cleanupFileAction }
+  return { deleteOne, loadDeletionPreview, backupOne, backupMany, deleteMany, refreshBackups, loadBackupContents, restoreOne, removeOne, prepareBackupRemoval, removeSelectedBackups, refreshOperations, checkOperation, retryOperation, verifyBackup, scanBackupLibrary, refreshCleanup, saveCleanup, saveAttachmentCleanup, retryCleanup, previewCleanupRemoval, confirmCleanupRemoval, cancelCleanupRemoval, loadCleanupInventory, loadCleanupFiles, cleanupFileAction }
 }
 
 // ---------------------------------------------------------------------------
@@ -2184,6 +2348,34 @@ function deletionScopeForFiles(value, options) {
   return included('generated') ? included('attachments') ? 'all' : 'generated' : included('attachments') ? 'attachments' : 'session'
 }
 
+/** Count only files actually included in a backup, keeping legacy gaps explicit. */
+function backupFileOptions(state, paths) {
+  const options = { attachments: { count: 0, unknown: false }, generated: { count: 0, unknown: false } }
+  for (const path of paths) {
+    const entry = state.backupContents?.[path]
+    const contents = entry?.data
+    for (const category of ['attachments', 'generated', 'artifacts']) {
+      const option = options[category === 'artifacts' ? 'generated' : category]
+      if (entry?.loading || entry?.error || contents?.available !== true || contents.declared?.[category] !== true) {
+        option.unknown = true
+        continue
+      }
+      const count = contents.includedCounts?.[category]
+      if (Number.isSafeInteger(count) && count >= 0) option.count += count
+      else if (contents.truncated !== true && Array.isArray(contents.items)) {
+        option.count += contents.items.filter(item => item?.category === category && item.included === true).length
+      } else option.unknown = true
+    }
+  }
+  return options
+}
+
+/** Additional source cleanup needs a known, nonempty category in each backup. */
+function backupDeletionScopeForFiles(value, options) {
+  const included = kind => (value === kind || value === 'all') && options[kind].count > 0 && !options[kind].unknown
+  return included('generated') ? included('attachments') ? 'all' : 'generated' : included('attachments') ? 'attachments' : 'session'
+}
+
 function DeletionImpact({ sessionIds, scope, t, actions, open = true }) {
   const state = useStore()
   const [limit, setLimit] = useState(50)
@@ -2248,7 +2440,9 @@ function DeletionImpact({ sessionIds, scope, t, actions, open = true }) {
 }
 
 function DeleteScopeOptions({ value, onChange, t, disabled = false, name = 'deletionScope', localePrefix = 'deleteScope', options = null }) {
-  const kinds = ['attachments', 'generated'].filter(kind => !options || options[kind].count > 0 || options[kind].unknown)
+  const kinds = ['attachments', 'generated'].filter(kind => !options || (localePrefix === 'backupDeleteScope'
+    ? options[kind].count > 0 && !options[kind].unknown
+    : options[kind].count > 0 || options[kind].unknown))
   if (kinds.length === 0) return null
   const selected = { attachments: value === 'attachments' || value === 'all', generated: value === 'generated' || value === 'all' }
   const toggle = (kind, event) => {
@@ -2259,7 +2453,6 @@ function DeleteScopeOptions({ value, onChange, t, disabled = false, name = 'dele
   }
   return createElement('fieldset', { className: 'dshsb-delete-scope', disabled },
     createElement('legend', null, t(`${localePrefix}.legend`)),
-    localePrefix !== 'deleteScope' ? createElement('p', { className: 'dshsb-delete-base' }, t(`${localePrefix}.base`)) : null,
     ...kinds.map(kind => createElement('label',
       { key: kind, className: 'dshsb-delete-scope-option' },
       createElement('input', {
@@ -2269,7 +2462,6 @@ function DeleteScopeOptions({ value, onChange, t, disabled = false, name = 'dele
       createElement('span', null, t(`${localePrefix}.${kind}Option`), options ? t(options[kind].unknown ? 'deleteScope.unknown' : 'deleteScope.count', { count: options[kind].count }) : null,
         createElement('small', null, t(`${localePrefix}.${kind}OptionDesc`))),
     )),
-    localePrefix !== 'deleteScope' ? createElement('p', { className: 'dshsb-backup-files-note' }, t(`${localePrefix}.selection.${value === 'generated' || value === 'attachments' || value === 'all' ? value : 'session'}`)) : null,
   )
 }
 
@@ -2346,6 +2538,7 @@ function BackupContents({ contents, backup, scope, t, actions }) {
   const items = Array.isArray(data.items) ? data.items : []
   const categories = ['generated', 'artifacts', 'attachments']
   const partial = categories.some(category => data.declared?.[category] !== true)
+  if (!partial && items.length === 0 && categories.every(category => data.counts?.[category] === 0)) return null
   const groups = categories.map(category => {
     const heading = createElement('h5', { key: `${category}-heading`, className: 'dshsb-backup-files-category' }, t(`backupFiles.group.${category}`))
     if (data.declared?.[category] !== true) return createElement(Fragment, { key: category },
@@ -2353,14 +2546,10 @@ function BackupContents({ contents, backup, scope, t, actions }) {
       createElement('p', { className: 'dshsb-backup-files-note' }, t('backupFiles.unknown')),
     )
     const groupItems = items.filter(item => item?.category === category)
-    if (groupItems.length === 0) return createElement(Fragment, { key: category },
-      heading,
-      createElement('p', { className: 'dshsb-backup-files-note' },
-        data.truncated === true && Number.isSafeInteger(data.counts?.[category]) && data.counts[category] > 0
-          ? t('backupFiles.categoryTruncated', { count: data.counts[category] })
-          : t('backupFiles.empty'),
-      ),
-    )
+    if (groupItems.length === 0) return data.truncated === true && Number.isSafeInteger(data.counts?.[category]) && data.counts[category] > 0
+      ? createElement(Fragment, { key: category }, heading,
+        createElement('p', { className: 'dshsb-backup-files-note' }, t('backupFiles.categoryTruncated', { count: data.counts[category] })))
+      : null
     const shouldAttemptCategory = category === 'attachments'
       ? scope === 'attachments' || scope === 'all'
       : scope === 'generated' || scope === 'all'
@@ -2459,27 +2648,138 @@ function OperationHistory({ t, actions }) {
   )
 }
 
+/** Actions for the independent backup-snapshot selection. */
+function BackupSelectionToolbar({ t, actions }) {
+  const state = useStore()
+  const backups = Array.isArray(state.backups) ? state.backups : []
+  const paths = backups.map(backup => backup.path).filter(path => typeof path === 'string' && path !== '')
+  const selected = (state.backupSelection ?? []).filter(path => paths.includes(path))
+  const locked = backupManagerBusy(state) || Array.isArray(state.backupRemovalPending) || state.removePending !== null
+  const all = paths.length > 0 && selected.length === paths.length
+  const progress = state.backupBatchBusy
+  const result = state.backupBatchResult
+  return createElement('div', { className: 'dshsb-backup-selection', 'aria-busy': progress ? true : undefined },
+    createElement('label', { className: 'dshsb-backup-select-all' },
+      createElement('input', { type: 'checkbox', name: 'backupSelectAll', checked: all,
+        disabled: locked || paths.length === 0, onChange: () => store.toggleAllBackups() }),
+      t('dialog.backups.selectAll'),
+    ),
+    createElement('p', { className: 'dshsb-backup-selected-count', 'aria-live': 'polite' },
+      t('dialog.backups.selected', { count: selected.length })),
+    createElement('div', { className: 'dshsb-itemActions' },
+      createElement(Button, { key: 'removeSelected', size: 'sm', className: 'dshsb-danger', disabled: locked || selected.length === 0,
+        onClick: () => { if (!locked) void actions.prepareBackupRemoval() },
+        children: t('dialog.backups.removeSelected') }),
+      selected.length > 0 ? createElement(Button, { key: 'clearSelection', size: 'sm', disabled: locked,
+        onClick: () => { if (!locked) store.clearBackupSelection() }, children: t('dialog.backups.clearSelection') }) : null,
+    ),
+    progress ? createElement('p', { className: 'dshsb-pending', role: 'status' },
+      t(`dialog.backups.batchProgress.${progress.kind}`, { done: progress.done, total: progress.total })) : null,
+    result ? createElement('section', { className: 'dshsb-backup-batch-results', 'data-kind': result.kind, role: 'status' },
+      createElement('p', null, t(`dialog.backups.batchResult.${result.kind}`, { succeeded: result.succeeded, failed: result.failed })),
+      result.refreshError ? createElement('p', { className: 'dshsb-error' }, result.refreshError) : null,
+      Array.isArray(result.items) && result.items.length > 0 ? createElement('details', { className: 'dshsb-backup-batch-details' },
+        createElement('summary', null, t('dialog.backups.batchResult.details', { count: result.items.length })),
+        createElement('ul', null, ...result.items.map((item, index) => createElement('li', { key: `${item.path ?? index}:${index}` },
+          createElement('strong', null, item.title || item.path || ''), ' · ',
+          item.success === true && result.kind === 'remove' ? t('dialog.backups.batchResult.removed')
+            : item.success !== true ? t('dialog.backups.batchResult.failed', { message: item.error ?? item.warning ?? '' }) : '',
+          item.operationId ? createElement('p', { className: 'dshsb-itemMeta' }, t('operations.failureId', { id: item.operationId })) : null,
+          item.warning ? createElement('p', { className: 'dshsb-itemWarn' }, item.warning) : null,
+          Array.isArray(item.details) ? item.details.map((detail, detailIndex) => createElement('p', { key: detailIndex, className: 'dshsb-itemMeta' },
+            typeof detail === 'string' ? detail : t(detail.key, detail.params ?? {}))) : null,
+        ))),
+      ) : null,
+    ) : null,
+  )
+}
+
+/** A frozen batch snapshot list, with optional cleanup choices for known contents. */
+function BackupRemovalConfirmation({ t, actions }) {
+  const state = useStore()
+  const backups = Array.isArray(state.backupRemovalPending) ? state.backupRemovalPending : null
+  if (!backups) return null
+  const paths = backups.map(backup => backup.path)
+  const contents = paths.map(path => state.backupContents?.[path])
+  const ready = backups.length > 0 && contents.every(entry => entry && entry.loading !== true && entry.error == null && entry.data != null)
+  const optionsByBackup = backups.map(backup => backupFileOptions(state, [backup.path]))
+  const options = { attachments: { count: 0, unknown: false }, generated: { count: 0, unknown: false } }
+  for (const current of optionsByBackup) for (const kind of Object.keys(options)) {
+    if (current[kind].count > 0 && !current[kind].unknown) {
+      options[kind].count += current[kind].count
+      options[kind].unknown = false
+    } else if (current[kind].unknown && options[kind].count === 0) options[kind].unknown = true
+  }
+  const scope = backupDeletionScopeForFiles(state.removeScope, options)
+  const busy = backupManagerBusy(state)
+  const confirm = () => {
+    const current = store.getSnapshot()
+    if (!Array.isArray(current.backupRemovalPending) || current.backupRemovalPending.length !== backups.length
+      || current.backupRemovalPending.some((backup, index) => backup.path !== backups[index].path)
+      || !Array.isArray(current.backups) || backups.some(backup => !current.backups.some(item => item.path === backup.path))) return
+    const currentContents = backups.map(backup => current.backupContents?.[backup.path])
+    if (currentContents.some(entry => !entry || entry.loading === true || entry.error != null || entry.data == null)) return
+    void actions.removeSelectedBackups()
+  }
+  return createElement('section', { className: 'dshsb-backup-batch-remove', role: 'group', 'aria-label': t('dialog.backups.batchRemoveTitle', { count: backups.length }), 'aria-busy': busy || undefined },
+    createElement('p', { className: 'dshsb-itemTitle' }, t('dialog.backups.batchRemoveTitle', { count: backups.length })),
+    createElement(DeleteScopeOptions, { name: 'batch-backup-deletionScope', localePrefix: 'backupDeleteScope',
+      value: scope, options, onChange: store.setRemoveScope, t, disabled: busy }),
+    backups.map((backup, index) => {
+      const entry = contents[index]
+      const error = entry?.error
+      const itemOptions = optionsByBackup[index]
+      const showDetails = Object.values(itemOptions).some(option => option.count > 0 || option.unknown)
+      if (!error && entry?.data?.available === true && !showDetails) return null
+      return createElement('details', { key: backup.path, className: 'dshsb-backup-impact-details', open: error || entry?.data?.available === false || undefined },
+        createElement('summary', null, backup.title || backup.path),
+        error ? createElement('p', { className: 'dshsb-error', role: 'alert' }, t('backupFiles.loadFailed', { message: error }))
+          : entry?.loading === true || entry?.data == null ? createElement('p', { className: 'dshsb-pending', role: 'status' }, t('backupFiles.loading'))
+            : entry.data.available === false ? createElement('p', { className: 'dshsb-backup-files-note' }, t('backupFiles.unavailable'))
+              : null,
+        entry?.data?.available === true ? createElement(BackupContents, { contents: entry, backup, scope: backupDeletionScopeForFiles(state.removeScope, itemOptions), t, actions }) : null,
+        error ? createElement(Button, { key: 'retry', size: 'sm', disabled: busy,
+          onClick: () => { if (!busy) void actions.loadBackupContents(backup, { force: true }) }, children: t('backupFiles.retry') }) : null,
+      )
+    }),
+    createElement('div', { className: 'dshsb-itemActions' },
+      createElement(Button, { key: 'cancelBatchRemove', size: 'sm', disabled: busy,
+        onClick: () => { if (!busy) store.setBackupRemovalPending(null) }, children: t('dialog.delete.cancel') }),
+      createElement(Button, { key: 'confirmBatchRemove', size: 'sm', className: 'dshsb-danger', disabled: busy || !ready,
+        onClick: confirm, children: t('dialog.backups.batchRemoveConfirm', { count: backups.length }) }),
+    ),
+  )
+}
+
 /** One backup row: metadata, verification, restore, and an explicit scoped remove confirmation. */
 function BackupRow({ backup, pending, t, actions }) {
   const state = useStore()
   const busy = backupManagerBusy(state)
+  const batchPending = Array.isArray(state.backupRemovalPending)
+  const blocked = busy || batchPending
+  const rowActionsBlocked = blocked || state.removePending !== null
+  const selected = (state.backupSelection ?? []).includes(backup.path)
   const restoring = state.restoreBusy && state.restoringPath === backup.path
   const verification = state.backupVerifications?.[backup.path]
   const contents = state.backupContents?.[backup.path]
+  const options = backupFileOptions(state, [backup.path])
+  const scope = backupDeletionScopeForFiles(state.removeScope, options)
   const contentsReady = contents !== undefined && contents.loading !== true && contents.error == null && contents.data != null
+  const hasContents = !contentsReady || Object.values(options).some(option => option.count > 0 || option.unknown)
   const confirmationId = `dshsb-backup-remove-${encodeURIComponent(backup.path)}`
   const restore = () => {
     const snapshot = store.getSnapshot()
-    if (backupManagerBusy(snapshot) || backup.restorable === false) return
+    if (backupManagerBusy(snapshot) || Array.isArray(snapshot.backupRemovalPending) || snapshot.removePending !== null || backup.restorable === false) return
     if (Array.isArray(snapshot.backups) && !snapshot.backups.includes(backup)) return
     void actions.restoreOne(backup, { keepBackup: snapshot.restoreKeepBackup?.[backup.path] === true })
   }
   const confirm = () => {
     const snapshot = store.getSnapshot()
     const loaded = snapshot.backupContents?.[backup.path]
-    if (snapshot.removeBusy || snapshot.restoreBusy || snapshot.removePending !== backup.path
+    if (backupManagerBusy(snapshot) || Array.isArray(snapshot.backupRemovalPending) || snapshot.removePending !== backup.path
       || loaded === undefined || loaded.loading === true || loaded.error != null || loaded.data == null) return
-    void actions.removeOne(backup, normalizedDeletionScope(snapshot.removeScope))
+    if (Array.isArray(snapshot.backups) && !snapshot.backups.some(item => item.path === backup.path)) return
+    void actions.removeOne(backup, backupDeletionScopeForFiles(snapshot.removeScope, backupFileOptions(snapshot, [backup.path])))
   }
   const version = Number.isSafeInteger(backup.version) && backup.version > 0 ? backup.version : null
   const payloadsKnown = ['generated', 'artifacts', 'attachments'].every(field => typeof backup.payloads?.[field] === 'boolean')
@@ -2498,7 +2798,14 @@ function BackupRow({ backup, pending, t, actions }) {
   const verificationErrors = Array.isArray(verification?.data?.errors) ? verification.data.errors : []
   return createElement(
     'li',
-    { className: 'dshsb-item dshsb-backup-row', 'data-backup-path': backup.path, 'data-remove-pending': pending ? 'true' : undefined, 'aria-busy': restoring || (pending && state.removeBusy) ? true : undefined },
+    { className: 'dshsb-item dshsb-backup-row', 'data-backup-path': backup.path, 'data-selected': selected ? 'true' : undefined, 'data-remove-pending': pending ? 'true' : undefined, 'aria-busy': restoring || (pending && state.removeBusy) ? true : undefined },
+    createElement('label', { className: 'dshsb-backup-check' },
+      createElement('input', { type: 'checkbox', name: 'backupSelection', value: backup.path, checked: selected,
+        disabled: rowActionsBlocked,
+        onChange: () => store.toggleBackup(backup.path),
+      }),
+      createElement('span', { className: 'dshsb-visually-hidden' }, t('dialog.backups.select', { title: backup.title })),
+    ),
     createElement(
       'div',
       { className: 'dshsb-itemMain' },
@@ -2517,10 +2824,10 @@ function BackupRow({ backup, pending, t, actions }) {
       ),
       ...notices.map((notice, index) => createElement('p', { key: `backup-notice-${index}`, className: 'dshsb-itemWarn' }, notice)),
       createElement('label', { className: 'dshsb-restore-keep' },
-        createElement('input', { type: 'checkbox', name: 'keepBackup', checked: state.restoreKeepBackup?.[backup.path] === true, disabled: busy,
+        createElement('input', { type: 'checkbox', name: 'keepBackup', checked: state.restoreKeepBackup?.[backup.path] === true, disabled: rowActionsBlocked,
           onChange: event => {
             const current = store.getSnapshot()
-            if (!backupManagerBusy(current)) store.set({ restoreKeepBackup: { ...current.restoreKeepBackup, [backup.path]: event.target.checked === true } })
+            if (!backupManagerBusy(current) && !Array.isArray(current.backupRemovalPending)) store.set({ restoreKeepBackup: { ...current.restoreKeepBackup, [backup.path]: event.target.checked === true } })
           } }),
         t('dialog.backups.keepBackup'),
       ),
@@ -2546,14 +2853,14 @@ function BackupRow({ backup, pending, t, actions }) {
         key: 'restore',
         size: 'sm',
         variant: 'primary',
-        disabled: busy || backup.restorable === false,
+        disabled: rowActionsBlocked || backup.restorable === false,
         title: backup.restorable === false ? backup.warning || t('dialog.backups.notRestorable') : undefined,
         onClick: restore,
         children: t(restoring ? 'dialog.backups.restoring' : 'dialog.backups.restore'),
       }),
       createElement(Button, {
-        key: 'verify', size: 'sm', variant: 'outline', disabled: busy,
-        onClick: () => void actions.verifyBackup(backup),
+        key: 'verify', size: 'sm', variant: 'outline', disabled: rowActionsBlocked,
+        onClick: () => { const current = store.getSnapshot(); if (!current.removePending && !Array.isArray(current.backupRemovalPending)) void actions.verifyBackup(backup) },
         children: t(verification?.loading ? 'dialog.backups.verifying' : 'dialog.backups.verify'),
       }),
       createElement(Button, {
@@ -2561,12 +2868,12 @@ function BackupRow({ backup, pending, t, actions }) {
         size: 'sm',
         variant: 'outline',
         className: 'dshsb-danger',
-        disabled: busy || pending,
+        disabled: rowActionsBlocked || pending,
         'aria-expanded': pending,
         'aria-controls': confirmationId,
         onClick: () => {
            const snapshot = store.getSnapshot()
-           if (snapshot.removeBusy || snapshot.restoreBusy) return
+           if (backupManagerBusy(snapshot) || Array.isArray(snapshot.backupRemovalPending) || (snapshot.removePending !== null && snapshot.removePending !== backup.path)) return
            store.setRemovePending(backup.path)
            void actions.loadBackupContents(backup, { force: true })
          },
@@ -2576,22 +2883,25 @@ function BackupRow({ backup, pending, t, actions }) {
     pending ? createElement('div', { id: confirmationId, className: 'dshsb-backup-remove' },
       createElement('p', { className: 'dshsb-itemTitle' }, t('dialog.backups.removeTitle', { title: backup.title })),
       createElement('p', { className: 'dshsb-pending' }, t('dialog.backups.removeDescription')),
-      createElement('p', { className: 'dshsb-backup-files-note' }, t('deleteImpact.backupRemoval')),
       createElement(DeleteScopeOptions, {
         name: `backup-deletionScope-${encodeURIComponent(backup.path)}`,
-        localePrefix: 'backupDeleteScope', value: normalizedDeletionScope(state.removeScope),
-        onChange: store.setRemoveScope, t, disabled: busy,
+        localePrefix: 'backupDeleteScope', value: scope, options,
+        onChange: store.setRemoveScope, t, disabled: blocked,
       }),
-      createElement(BackupContents, { contents, backup, scope: normalizedDeletionScope(state.removeScope), t, actions }),
+      hasContents ? createElement('details', { className: 'dshsb-backup-impact-details', open: !contentsReady ? true : undefined },
+        createElement('summary', null, t('dialog.backups.removalDetails')),
+        createElement('p', { className: 'dshsb-backup-files-note' }, t('deleteImpact.backupRemoval')),
+        createElement(BackupContents, { contents, backup, scope, t, actions }),
+      ) : null,
        busy ? createElement('p', { className: 'dshsb-pending', role: 'status' }, t('dialog.backups.removing')) : null,
       createElement('div', { className: 'dshsb-itemActions' },
         createElement(Button, {
-          key: 'removeCancel', size: 'sm', disabled: busy,
+          key: 'removeCancel', size: 'sm', disabled: blocked,
           onClick: () => store.setRemovePending(null), children: t('dialog.delete.cancel'),
         }),
         createElement(Button, {
-          key: 'removeConfirm', size: 'sm', className: 'dshsb-danger', disabled: busy || !contentsReady,
-          onClick: confirm, children: t(`backupDeleteScope.action.${normalizedDeletionScope(state.removeScope)}`),
+          key: 'removeConfirm', size: 'sm', className: 'dshsb-danger', disabled: blocked || !contentsReady,
+          onClick: confirm, children: t(`backupDeleteScope.action.${scope}`),
         }),
       ),
     ) : null,
@@ -2717,6 +3027,8 @@ function BackupsDialog({ open, t, actions }) {
       ),
       createElement(BackupHealthPanel, { t }),
       createElement('p', { className: 'dshsb-pending' }, t('dialog.backups.payloadUnchecked')),
+      view === 'backups' && (rows.length > 0 || state.backupBatchBusy || state.backupBatchResult) ? createElement(BackupSelectionToolbar, { t, actions }) : null,
+      view === 'backups' ? createElement(BackupRemovalConfirmation, { t, actions }) : null,
       createElement('div', { 'aria-busy': busy || state.backupsLoading }, body),
       ),
       createElement('section', { id: 'dshsb-backups-files', className: 'dshsb-cleanup-panel', hidden: view !== 'files', 'aria-label': t('cleanup.viewFiles') },

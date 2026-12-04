@@ -62,7 +62,7 @@ function fixture(respond) {
   for (const name of ['backupManagerBusy', 'cleanupFileViewActive']) {
     context[name] = new Script(`${declaration(name)}\n${name}`).runInContext(context)
   }
-  for (const name of ['formatBytes', 'deletionFileDecision', 'deletionFileOptions', 'deletionScopeForFiles', 'deletionPreviewSummary', 'deletionActionLabel']) {
+  for (const name of ['formatBytes', 'deletionFileDecision', 'deletionFileOptions', 'deletionScopeForFiles', 'deletionPreviewSummary', 'deletionActionLabel', 'backupFileOptions', 'backupDeletionScopeForFiles']) {
     context[name] = new Script(`${declaration(name)}\n${name}`).runInContext(context)
   }
   context.DeletionImpact = new Script(`${declaration('DeletionImpact')}\nDeletionImpact`).runInContext(context)
@@ -74,6 +74,9 @@ function fixture(respond) {
   context.BackupHealthPanel = new Script(`${declaration('BackupHealthPanel')}\nBackupHealthPanel`).runInContext(context)
   context.OperationHistory = new Script(`${declaration('OperationHistory')}\nOperationHistory`).runInContext(context)
   context.BackupRow = new Script(`${declaration('BackupRow')}\nBackupRow`).runInContext(context)
+  for (const name of ['BackupSelectionToolbar', 'BackupRemovalConfirmation']) {
+    context[name] = new Script(`${declaration(name)}\n${name}`).runInContext(context)
+  }
   for (const name of ['cleanupFileKey', 'cleanupFileSelectable', 'cleanupGroupFingerprint', 'busyActivityOf', 'activityLineOf', 'formatBytes', 'formatWhen', 'cleanupSettingsOf', 'cleanupSummary', 'artifactCleanupDetails', 'attachmentCleanupDetails']) {
     context[name] = new Script(`${declaration(name)}\n${name}`).runInContext(context)
   }
@@ -93,6 +96,7 @@ function fixture(respond) {
   return { actions, store, requests, wireRequests, refreshes, clipboard, render, state: () => plain(store.getSnapshot()), set: store.set, context }
 }
 function nodes(tree) {
+  if (Array.isArray(tree)) return tree.flatMap(nodes)
   return tree == null || typeof tree !== 'object' ? [] : [tree, ...tree.children.flatMap(nodes)]
 }
 function textOf(tree) {
@@ -113,10 +117,396 @@ const sampleBackupContents = {
   ],
   truncated: false,
 }
+function seedBackupContents(f, backups, contents = sampleBackupContents) {
+  f.set({ backupContents: Object.fromEntries(backups.map(backup => [backup.path, { loading: false, data: contents, error: null }])) })
+}
+function withoutOperationId(value) {
+  const copy = plain(value)
+  if (copy && typeof copy === 'object') delete copy.operationId
+  return copy
+}
 const flush = () => new Promise(resolve => setImmediate(resolve))
 function confirmButton(dialog) {
   return nodes(dialog.props.footer).find(node => node.props.key === 'confirm')
 }
+
+function backupContentsWith(items = [], extra = {}) {
+  const counts = { generated: 0, artifacts: 0, attachments: 0 }
+  const includedCounts = { ...counts }
+  for (const item of items) {
+    counts[item.category] += 1
+    if (item.included === true) includedCounts[item.category] += 1
+  }
+  return { available: true, declared: { generated: true, artifacts: true, attachments: true },
+    counts, includedCounts, items, truncated: false, ...extra }
+}
+
+function backupItem(category, included = true, kind = 'file') {
+  return { id: `${category}:1`, category, included, kind, names: [`${category}.txt`], bytes: 10 }
+}
+
+test('backup cleanup choices use included contents and distinguish empty, skipped, and unknown manifests', () => {
+  const f = fixture(async () => ({}))
+  const path = 'session-contents/backup'
+  const options = data => plain(f.context.backupFileOptions({ backupContents: {
+    [path]: { loading: false, error: null, data },
+  } }, [path]))
+  const empty = { attachments: { count: 0, unknown: false }, generated: { count: 0, unknown: false } }
+  assert.deepEqual(options(backupContentsWith()), empty)
+  assert.deepEqual(options(backupContentsWith([backupItem('generated', false), backupItem('artifacts', false)])), empty,
+    'entries skipped during backup do not become optional source-cleanup candidates')
+  assert.deepEqual(options(backupContentsWith([backupItem('attachments')])), {
+    attachments: { count: 1, unknown: false }, generated: { count: 0, unknown: false },
+  })
+  assert.deepEqual(options(backupContentsWith([backupItem('artifacts'), backupItem('generated', true, 'directory')])), {
+    attachments: { count: 0, unknown: false }, generated: { count: 2, unknown: false },
+  }, 'registered objects and owned directories share the generated-content choice')
+  const legacy = options({ available: false, declared: { generated: false, artifacts: false, attachments: false }, items: [] })
+  assert.equal(legacy.attachments.unknown, true)
+  assert.equal(legacy.generated.unknown, true)
+  const partial = options(backupContentsWith([], { declared: { generated: true, artifacts: false, attachments: true } }))
+  assert.equal(partial.generated.unknown, true)
+  assert.equal(partial.attachments.unknown, false)
+  for (const entry of [undefined, { loading: true }, { loading: false, error: 'cannot read manifest', data: null }]) {
+    const detected = f.context.backupFileOptions({ backupContents: { [path]: entry } }, [path])
+    assert.ok(Object.values(detected).every(option => option.unknown), 'unavailable content cannot be treated as an empty manifest')
+  }
+})
+
+test('complete included counts survive truncated display lists, while older truncated lists remain uncertain', () => {
+  const f = fixture(async () => ({}))
+  const path = 'session-truncated/backup'
+  const detected = contents => plain(f.context.backupFileOptions({ backupContents: { [path]: { data: contents } } }, [path]))
+  const data = backupContentsWith([backupItem('generated')], { truncated: true,
+    counts: { generated: 700, artifacts: 2, attachments: 4 },
+    includedCounts: { generated: 699, artifacts: 2, attachments: 4 } })
+  assert.deepEqual(detected(data), { attachments: { count: 4, unknown: false }, generated: { count: 701, unknown: false } })
+  const older = { ...data }
+  delete older.includedCounts
+  const uncertain = detected(older)
+  assert.equal(uncertain.attachments.unknown, true)
+  assert.equal(uncertain.generated.unknown, true)
+  const complete = backupContentsWith([backupItem('attachments'), backupItem('generated', false)])
+  delete complete.includedCounts
+  assert.deepEqual(detected(complete), { attachments: { count: 1, unknown: false }, generated: { count: 0, unknown: false } },
+    'complete older API responses can still be counted from included items')
+})
+
+test('backup cleanup scope cannot retain hidden or uncertain categories from an older selection', () => {
+  const f = fixture(async () => ({}))
+  const normalize = f.context.backupDeletionScopeForFiles
+  assert.equal(normalize('all', { attachments: { count: 0, unknown: false }, generated: { count: 2, unknown: false } }), 'generated')
+  assert.equal(normalize('all', { attachments: { count: 1, unknown: true }, generated: { count: 2, unknown: false } }), 'generated')
+  assert.equal(normalize('all', { attachments: { count: 0, unknown: false }, generated: { count: 0, unknown: false } }), 'session')
+  assert.equal(normalize('all', { attachments: { count: 1, unknown: false }, generated: { count: 2, unknown: false } }), 'all')
+})
+
+test('single-backup confirmation hides irrelevant cleanup choices and normalizes a stale all scope on click', async () => {
+  const backup = { path: 'session-empty/backup', title: 'No files' }
+  const f = fixture(async action => action === 'remove' ? { removed: {} } : { backups: [] })
+  f.store.openDialog('backups')
+  f.set({ backups: [backup], backupContents: { [backup.path]: { data: backupContentsWith() } } })
+  f.store.setRemovePending(backup.path)
+  f.store.setRemoveScope('all')
+  const tree = f.render('BackupRow')({ backup, pending: true, t: translate, actions: f.actions })
+  const scope = nodes(tree).find(node => node.props.localePrefix === 'backupDeleteScope')
+  assert.equal(scope ? scope.type(scope.props) : null, null, 'empty manifests render no optional cleanup fieldset')
+  const confirm = nodes(tree).find(node => node.props.key === 'removeConfirm')
+  assert.equal(confirm.props.disabled, false)
+  confirm.props.onClick()
+  await flush()
+  assert.deepEqual(f.requests.find(request => request.action === 'remove')?.body, { path: backup.path, deletionScope: 'session' })
+})
+
+test('single-backup cleanup checkboxes match known categories and hide legacy choices', () => {
+  const cases = [
+    [backupContentsWith([backupItem('attachments')]), ['attachments']],
+    [backupContentsWith([backupItem('artifacts')]), ['generated']],
+    [backupContentsWith([backupItem('generated', false)]), []],
+    [backupContentsWith([backupItem('generated')], { declared: { generated: true, artifacts: false, attachments: true } }), []],
+    [{ available: false, declared: { generated: false, artifacts: false, attachments: false }, items: [] }, []],
+  ]
+  for (const [data, kinds] of cases) {
+    const f = fixture(async () => ({}))
+    const backup = { path: 'session-kinds/backup', title: 'Kinds' }
+    f.store.openDialog('backups')
+    f.set({ backups: [backup], backupContents: { [backup.path]: { data } } })
+    f.store.setRemovePending(backup.path)
+    const detected = f.context.backupFileOptions(f.state(), [backup.path])
+    if (data.available === false) assert.ok(Object.values(detected).every(option => option.unknown), 'legacy manifests remain unknown in the current row state')
+    const row = f.render('BackupRow')({ backup, pending: true, t: translate, actions: f.actions })
+    const option = nodes(row).find(node => node.props.localePrefix === 'backupDeleteScope')
+    const fieldset = option ? option.type(option.props) : null
+    const checkboxes = nodes(fieldset).filter(node => node.props.type === 'checkbox')
+    assert.deepEqual(checkboxes.map(node => node.props.value), kinds)
+    assert.ok(checkboxes.every(node => node.props.disabled === false))
+    assert.equal(nodes(row).find(node => node.props.key === 'removeConfirm').props.disabled, false,
+      'a legacy manifest may still be deleted with the narrow backup-only scope')
+  }
+})
+
+test('backup selection is independent, supports select-all and rejects missing paths and changes while busy', () => {
+  const backups = [{ path: 'session-a/one', title: 'A' }, { path: 'session-a/two', title: 'A' }, { path: 'session-b/one', title: 'B' }]
+  const f = fixture(async () => ({}))
+  f.store.openDialog('backups')
+  f.set({ backups, ids: ['live-session'] })
+  f.store.toggleBackup(backups[0].path)
+  assert.deepEqual(f.state().backupSelection, [backups[0].path])
+  assert.deepEqual(f.state().ids, ['live-session'])
+  f.store.toggleBackup('missing/backup')
+  assert.deepEqual(f.state().backupSelection, [backups[0].path])
+  f.store.toggleAllBackups()
+  assert.deepEqual(new Set(f.state().backupSelection), new Set(backups.map(backup => backup.path)))
+  f.store.toggleAllBackups()
+  assert.deepEqual(f.state().backupSelection, [])
+  const row = f.render('BackupRow')({ backup: backups[1], pending: false, t: translate, actions: f.actions })
+  const checkbox = nodes(row).find(node => node.props.name === 'backupSelection')
+  assert.ok(checkbox, 'each backup exposes its own accessible selection checkbox')
+  checkbox.props.onChange({ target: { checked: true } })
+  assert.deepEqual(f.state().backupSelection, [backups[1].path], 'different snapshots of the same session remain independently selectable')
+  const toolbar = f.render('BackupSelectionToolbar')({ t: translate, actions: f.actions })
+  assert.deepEqual(nodes(toolbar).filter(node => node.type === 'Button').map(node => node.props.key), ['removeSelected', 'clearSelection'])
+  f.set({ backupBatchBusy: { kind: 'prepare', total: 1, done: 0 } })
+  f.store.toggleBackup(backups[0].path)
+  f.store.toggleAllBackups()
+  f.store.clearBackupSelection()
+  assert.deepEqual(f.state().backupSelection, [backups[1].path])
+  const busyRow = f.render('BackupRow')({ backup: backups[1], pending: false, t: translate, actions: f.actions })
+  assert.equal(nodes(busyRow).find(node => node.props.name === 'backupSelection').props.disabled, true)
+})
+
+test('backup refresh removes stale selections without selecting newly discovered snapshots', async () => {
+  const old = { path: 'session-a/old' }
+  const retained = { path: 'session-b/retained' }
+  const fresh = { path: 'session-a/new' }
+  const f = fixture(async () => ({ backups: [retained, fresh] }))
+  f.set({ backups: [old, retained], backupSelection: [old.path, retained.path],
+    backupContents: { [old.path]: { data: backupContentsWith() }, [retained.path]: { data: backupContentsWith() } } })
+  await f.actions.refreshBackups()
+  assert.deepEqual(f.state().backupSelection, [retained.path])
+  assert.equal(f.state().backupContents[old.path], undefined)
+})
+
+test('refresh cancels the whole frozen deletion when any backup disappears and rejects stale confirmation callbacks', async () => {
+  const [missing, retained, fresh] = ['missing', 'retained', 'fresh'].map(name => ({ path: `session-${name}/backup` }))
+  const f = fixture(async action => {
+    assert.equal(action, 'list', 'a cancelled confirmation must remain read-only')
+    return { backups: [retained, fresh] }
+  })
+  f.store.openDialog('backups')
+  f.set({ backups: [missing, retained], backupSelection: [missing.path, retained.path] })
+  seedBackupContents(f, [missing, retained], backupContentsWith([backupItem('attachments')]))
+  f.store.setBackupRemovalPending([missing, retained])
+  f.store.setRemoveScope('attachments')
+  const render = f.render('BackupRemovalConfirmation')
+  const staleConfirm = nodes(render({ t: translate, actions: f.actions })).find(node => node.props.key === 'confirmBatchRemove')
+  assert.equal(staleConfirm.props.disabled, false)
+  await f.actions.refreshBackups()
+  assert.equal(f.state().backupRemovalPending, null, 'refresh cannot shrink an already-confirmed deletion to its surviving subset')
+  assert.equal(f.state().removeScope, 'session')
+  assert.deepEqual(f.state().backupSelection, [retained.path])
+  assert.ok(f.state().backupStatus || f.state().backupError, 'the user is told that the confirmation was cancelled')
+  assert.equal(render({ t: translate, actions: f.actions }), null)
+  staleConfirm.props.onClick()
+  await f.actions.removeSelectedBackups()
+  await flush()
+  assert.deepEqual(f.requests.map(request => request.action), ['list'])
+})
+
+test('refresh adds newly found backups without expanding a frozen deletion', async () => {
+  const [first, second, fresh] = ['first', 'second', 'fresh'].map(name => ({ path: `session-${name}/backup` }))
+  let lists = 0
+  const f = fixture(async action => {
+    if (action === 'remove') return { removed: {} }
+    assert.equal(action, 'list')
+    return { backups: ++lists === 1 ? [first, second, fresh] : [fresh] }
+  })
+  f.store.openDialog('backups')
+  f.set({ backups: [first, second], backupSelection: [first.path, second.path] })
+  seedBackupContents(f, [first, second], backupContentsWith())
+  f.store.setBackupRemovalPending([first, second])
+  const render = f.render('BackupRemovalConfirmation')
+  const confirm = nodes(render({ t: translate, actions: f.actions })).find(node => node.props.key === 'confirmBatchRemove')
+  await f.actions.refreshBackups()
+  assert.deepEqual(f.state().backupRemovalPending, [first, second])
+  assert.deepEqual(f.state().backupSelection, [first.path, second.path])
+  confirm.props.onClick()
+  await flush()
+  assert.deepEqual(f.requests.filter(request => request.action === 'remove').map(request => request.body), [
+    { path: first.path, deletionScope: 'session' }, { path: second.path, deletionScope: 'session' },
+  ])
+  assert.deepEqual(f.state().backups, [fresh])
+})
+
+test('preparing a batch deletion freezes exact selected backups and cancellation cannot invoke a stale confirmation', async () => {
+  const backups = [{ path: 'session-a/one' }, { path: 'session-b/two' }, { path: 'session-c/unselected' }]
+  const f = fixture(async action => {
+    assert.equal(action, 'contents', 'preparation is read-only')
+    return { contents: backupContentsWith() }
+  })
+  f.store.openDialog('backups')
+  f.set({ backups, backupSelection: [backups[0].path, backups[1].path] })
+  await f.actions.prepareBackupRemoval()
+  assert.deepEqual(f.state().backupRemovalPending, [backups[0], backups[1]])
+  assert.deepEqual(f.requests.map(request => request.body.path), [backups[0].path, backups[1].path])
+  const confirm = f.actions.removeSelectedBackups
+  f.store.setBackupRemovalPending(null)
+  await confirm()
+  assert.deepEqual(f.requests.map(request => request.action), ['contents', 'contents'])
+})
+
+test('batch deletion normalizes each scope, continues failures and excludes backups added after confirmation', async () => {
+  const [failed, attachments, empty, unselected, fresh] = ['failed', 'attachments', 'empty', 'unselected', 'fresh']
+    .map(name => ({ path: `session-${name}/backup`, title: name }))
+  const loaded = {
+    [failed.path]: backupContentsWith([backupItem('generated')]),
+    [attachments.path]: backupContentsWith([backupItem('attachments')]),
+    [empty.path]: backupContentsWith(),
+  }
+  let releaseFirst
+  const first = new Promise(resolve => { releaseFirst = resolve })
+  const f = fixture(async (action, body) => {
+    if (action === 'contents') return { contents: loaded[body.path] }
+    if (action === 'remove') {
+      if (body.path === failed.path) { await first; throw new Error('backup in use') }
+      return { removed: {} }
+    }
+    assert.equal(action, 'list')
+    return { backups: [failed, unselected, fresh] }
+  })
+  f.store.openDialog('backups')
+  f.set({ backups: [failed, attachments, empty, unselected], backupSelection: [failed.path, attachments.path, empty.path] })
+  await f.actions.prepareBackupRemoval()
+  f.store.setRemoveScope('all')
+  const pending = f.actions.removeSelectedBackups()
+  assert.ok(f.state().backupBatchBusy)
+  f.set({ backups: [...f.state().backups, fresh] })
+  f.store.toggleBackup(fresh.path)
+  f.store.setBackupRemovalPending([fresh])
+  await f.actions.removeSelectedBackups()
+  await f.actions.verifyBackup(unselected)
+  assert.deepEqual(f.requests.filter(request => request.action === 'remove').map(request => request.body.path), [failed.path])
+  releaseFirst()
+  await pending
+  assert.deepEqual(f.requests.filter(request => request.action === 'remove').map(request => request.body), [
+    { path: failed.path, deletionScope: 'generated' },
+    { path: attachments.path, deletionScope: 'attachments' },
+    { path: empty.path, deletionScope: 'session' },
+  ])
+  assert.equal(f.requests.filter(request => request.action === 'list').length, 1)
+  const operationIds = f.wireRequests.filter(request => request.action === 'remove').map(request => request.body.operationId)
+  assert.equal(new Set(operationIds).size, 3, 'each removal has its own audit receipt')
+  assert.ok(operationIds.every(id => /^op-[0-9a-f-]{36}$/i.test(id)))
+  assert.deepEqual(f.state().backupSelection, [failed.path])
+  assert.deepEqual(f.state().backups, [failed, unselected, fresh])
+  assert.equal(f.state().backupRemovalPending, null)
+  assert.equal(f.state().backupBatchBusy, null)
+  assert.equal(f.state().backupBatchResult.total, 3)
+  assert.equal(f.state().backupBatchResult.succeeded, 2)
+  assert.equal(f.state().backupBatchResult.failed, 1)
+  assert.match(f.state().backupBatchResult.items.find(item => item.path === failed.path).error, /backup in use/)
+})
+
+test('batch deletion waits for readable contents and never treats a read error as an empty backup', async () => {
+  const backups = [{ path: 'session-ready/backup' }, { path: 'session-unreadable/backup' }]
+  const f = fixture(async action => { assert.fail(`unexpected ${action} mutation`) })
+  f.store.openDialog('backups')
+  f.set({ backups, backupSelection: backups.map(backup => backup.path), backupContents: {
+    [backups[0].path]: { data: backupContentsWith() },
+    [backups[1].path]: { loading: true, data: null, error: null },
+  } })
+  f.store.setBackupRemovalPending(backups)
+  await f.actions.removeSelectedBackups()
+  assert.deepEqual(f.requests, [])
+  f.set({ backupContents: { ...f.state().backupContents, [backups[1].path]: { loading: false, data: null, error: 'read failed' } } })
+  await f.actions.removeSelectedBackups()
+  assert.deepEqual(f.requests, [])
+  assert.deepEqual(f.state().backupSelection, backups.map(backup => backup.path))
+})
+
+test('successful batch removals leave the selection immediately even when the final refresh fails', async () => {
+  const backups = [{ path: 'session-a/backup' }, { path: 'session-b/backup' }]
+  const f = fixture(async action => {
+    if (action === 'remove') return { removed: {} }
+    throw new Error('list unavailable')
+  })
+  f.store.openDialog('backups')
+  f.set({ backups, backupSelection: backups.map(backup => backup.path), backupContents: Object.fromEntries(
+    backups.map(backup => [backup.path, { data: backupContentsWith() }])) })
+  f.store.setBackupRemovalPending(backups)
+  await f.actions.removeSelectedBackups()
+  assert.deepEqual(f.state().backups, [])
+  assert.deepEqual(f.state().backupSelection, [])
+  assert.equal(f.state().backupBatchResult.succeeded, 2)
+  assert.equal(f.state().backupBatchResult.failed, 0)
+  assert.equal(f.state().backupBatchBusy, null)
+})
+
+test('the backup dialog keeps batch progress and detailed results visible after deleting every backup', async () => {
+  const backup = { path: 'session-last/backup', title: 'Last backup' }
+  const f = fixture(async action => action === 'remove'
+    ? { removed: { warnings: ['fixture cleanup warning'] }, recordingWarning: { message: 'fixture receipt warning' } }
+    : { backups: [] })
+  f.store.openDialog('backups')
+  f.set({ backups: [backup], backupSelection: [backup.path] })
+  seedBackupContents(f, [backup], backupContentsWith())
+  f.store.setBackupRemovalPending([backup])
+  await f.actions.removeSelectedBackups()
+  assert.deepEqual(f.state().backups, [])
+  const render = f.render('BackupsDialog')
+  const toolbar = () => {
+    const dialog = render({ open: true, t: translate, actions: f.actions })
+    const element = nodes(dialog.props.children).find(node => node.type === f.context.BackupSelectionToolbar)
+    assert.ok(element, 'an empty backup list must still expose the latest batch feedback')
+    return element.type(element.props)
+  }
+  const result = textOf(toolbar())
+  assert.match(result, /dialog.backups.batchResult.remove/)
+  assert.match(result, /fixture cleanup warning/)
+  assert.match(result, /fixture receipt warning/)
+  assert.match(result, /op-[0-9a-f-]{36}/i, 'the individual operation receipt remains available in its disclosure')
+  f.set({ backupBatchResult: null, backupBatchBusy: { kind: 'remove', done: 1, total: 1 } })
+  assert.match(textOf(toolbar()), /dialog.backups.batchProgress.remove/)
+})
+
+test('starting batch deletion invalidates an older list request even when the final refresh fails', async () => {
+  const [first, second, unselected] = ['first', 'second', 'unselected'].map(name => ({ path: `session-${name}/backup` }))
+  let releaseList
+  const oldList = new Promise(resolve => { releaseList = resolve })
+  let releaseSecond
+  const secondRemoval = new Promise(resolve => { releaseSecond = resolve })
+  let lists = 0
+  const f = fixture(async (action, body) => {
+    if (action === 'list') {
+      if (++lists === 1) return await oldList
+      throw new Error('final list unavailable')
+    }
+    assert.equal(action, 'remove')
+    if (body.path === second.path) await secondRemoval
+    return { removed: {} }
+  })
+  f.store.openDialog('backups')
+  f.set({ backups: [first, second, unselected], backupSelection: [first.path, second.path] })
+  seedBackupContents(f, [first, second], backupContentsWith())
+  f.store.setBackupRemovalPending([first, second])
+  const refreshing = f.actions.refreshBackups()
+  assert.equal(f.state().backupsLoading, true)
+  const removing = f.actions.removeSelectedBackups()
+  await flush()
+  assert.equal(f.state().backupsLoading, false, 'deletion retires the list request before changing visible rows')
+  assert.deepEqual(f.state().backups, [second, unselected])
+  releaseList({ backups: [first, second, unselected] })
+  await refreshing
+  assert.deepEqual(f.state().backups, [second, unselected], 'an old list response cannot resurrect the first successful removal')
+  releaseSecond()
+  await removing
+  assert.deepEqual(f.state().backups, [unselected])
+  assert.deepEqual(f.state().backupSelection, [])
+  assert.equal(f.state().backupBatchResult.succeeded, 2)
+  assert.match(f.state().backupBatchResult.refreshError, /final list unavailable/)
+  assert.equal(f.state().backupBatchBusy, null)
+  assert.equal(f.state().backupsLoading, false)
+})
 
 test('cleanup settings load the Host value and never guess enabled on failed reads', async () => {
   const f = fixture(async () => ({ settings: { cleanupOnDelete: false, editable: true, pending: [] } }))
@@ -435,10 +825,8 @@ test('localized cleanup text explains independent policies and upload retention 
   assert.deepEqual(['session', 'generated', 'attachments', 'all'].map(scope => zh[`backupDeleteScope.${scope}`]), [
     '仅备份', '备份及生成内容', '备份及上传附件', '备份、上传附件及生成内容',
   ])
-  assert.match(zh['dialog.backups.removeDescription'], /删除备份及其快照.*选择是否尝试清理关联文件/)
-  assert.match(zh['dialog.backups.removeDescription'], /被引用、已变更或不安全的文件会保留/)
-  assert.match(en['dialog.backups.removeDescription'], /Deletes the backup and its snapshots.*Choose whether to attempt cleanup/)
-  assert.match(en['dialog.backups.removeDescription'], /Referenced, changed, or unsafe files are retained/)
+  assert.equal(zh['dialog.backups.removeDescription'], '备份及其中快照将永久删除。')
+  assert.equal(en['dialog.backups.removeDescription'], 'Permanently deletes the backup and its snapshots.')
   for (const locale of [zh, en]) for (const scope of ['session', 'generated', 'attachments', 'all']) {
     assert.ok(locale[`backupDeleteScope.${scope}`])
     assert.ok(locale[`backupDeleteScope.${scope}Desc`])
@@ -541,9 +929,10 @@ test('backup delete opens an explained two-checkbox confirmation and cancellatio
   assert.deepEqual(f.requests.map(request => request.action), ['contents'], 'expanding the confirmation reads only the backup manifest')
   assert.equal(f.state().removeScope, 'session')
   assert.equal(button('remove').props['aria-expanded'], true)
+  assert.equal(button('removeConfirm').props.disabled, true, 'wait for contents before allowing deletion')
+  await flush()
   const expanded = row()
   assert.match(textOf(expanded), /dialog.backups.removeTitle.*Selected backup.*dialog.backups.removeDescription/)
-  assert.match(textOf(expanded), /deleteImpact.backupRemoval/, 'explain that deleting snapshots is not proof original files were reclaimed')
   const options = nodes(expanded).find(node => node.props.localePrefix === 'backupDeleteScope')
   const scopeTree = options.type(options.props)
   assert.equal(scopeTree.type, 'fieldset')
@@ -706,6 +1095,7 @@ test('busy backup confirmation disables all related controls and prevents repeat
   const staleConfirm = nodes(row()).find(node => node.props.key === 'removeConfirm')
   staleConfirm.props.onClick()
   staleConfirm.props.onClick()
+  await flush()
   const busy = row()
   assert.equal(busy.props['aria-busy'], true)
   assert.match(textOf(busy), /dialog.backups.removing/)
@@ -1977,6 +2367,7 @@ test('backup removal reports artifact reclamation, normal retention, attachment 
     attachments: { removed: 1, bytes: 20, retained: 2, deferred: 0, failed: [] },
     warnings: ['cache unavailable', 'cache unavailable', ''],
   } } : { backups: [] })
+  seedBackupContents(f, [backup])
   f.set({ backups: [backup, { path: 'session-b/backup' }], removePending: backup.path })
   await f.actions.removeOne(backup)
   assert.deepEqual(f.requests, [
@@ -1984,7 +2375,7 @@ test('backup removal reports artifact reclamation, normal retention, attachment 
   ])
   assert.equal(f.state().removePending, null)
   assert.equal(f.state().error, null)
-  assert.deepEqual(f.state().status, { key: 'status.backupRemoved', params: {}, details: [
+  assert.deepEqual(withoutOperationId(f.state().status), { key: 'status.backupRemoved', params: {}, details: [
     { key: 'status.artifactsCleaned', params: { count: 2, bytes: '1.0 KB' } },
     { key: 'status.artifactsRetained', params: { count: 1 } },
     { key: 'status.artifactsFailed', params: { count: 1, message: 'artifact changed' } },
@@ -2011,8 +2402,9 @@ test('backup cleanup protection shows its exact source as a normal notice withou
       cleanup: { removed: 0, retained: 0, failed: [] },
       attachments: { removed: 0, retained: 0, deferred: 0, failed: [] },
     } } : { backups: [] })
+    seedBackupContents(f, [{ path: 'session-empty/backup' }])
     await f.actions.removeOne({ path: 'session-empty/backup' }, 'all')
-    assert.deepEqual(f.state().status, { key: 'status.backupRemoved', params: {}, details: [{ key, params: {} }] })
+    assert.deepEqual(withoutOperationId(f.state().status), { key: 'status.backupRemoved', params: {}, details: [{ key, params: {} }] })
     const footer = f.render('FooterActions')({ t: translate, actions: f.actions })
     assert.equal(nodes(footer).some(node => node.props.role === 'alert' || node.props.className === 'dshsb-error'), false)
     assert.doesNotMatch(textOf(footer), /artifactsRetained|attachmentsRetained|Failed|backupCleanupWarning/)
@@ -2026,6 +2418,7 @@ test('backup results distinguish confirmed missing objects from unverified objec
       cleanup: { removed: 0, retained: failed.length > 0 ? null : 0, missing: failed.length > 0 ? 0 : 1, failed },
     } } : { backups: [] })
     f.store.openDialog('backups')
+    seedBackupContents(f, [{ path: 'session-a/backup' }])
     await f.actions.removeOne({ path: 'session-a/backup' }, 'generated')
     const dialog = f.render('BackupsDialog')({ open: true, t: translate, actions: f.actions })
     const body = textOf(dialog.props.children)
@@ -2042,6 +2435,7 @@ test('backup refresh failures preserve artifact retention and cleanup warnings, 
     if (action === 'list') throw new Error('list unavailable')
     return { removed: { cleanup: { removed: 0, retained: 3, failed: [] }, warnings: ['cleanup setting is off'] } }
   })
+  seedBackupContents(f, [backup])
   f.set({ backups: [backup] })
   await f.actions.removeOne(backup)
   assert.deepEqual(f.state().backups, [])
@@ -2052,8 +2446,9 @@ test('backup refresh failures preserve artifact retention and cleanup warnings, 
     { key: 'status.backupRemoveRefreshFailed', params: { message: 'list unavailable' } },
   ])
   const legacy = fixture(async action => action === 'remove' ? { removed: { removed: true } } : { backups: [] })
+  seedBackupContents(legacy, [backup])
   await legacy.actions.removeOne(backup)
-  assert.deepEqual(legacy.state().status, { key: 'status.backupRemoved', params: {} })
+  assert.deepEqual(withoutOperationId(legacy.state().status), { key: 'status.backupRemoved', params: {} })
 })
 
 test('restore busy state disables every backup row and closing, labels progress, and ignores a stale completed row click', async () => {
