@@ -43,6 +43,12 @@ function fixture(respond) {
         hooks.values[index] = typeof value === 'function' ? value(hooks.values[index]) : value
       }]
     },
+    useRef: initial => {
+      const hooks = currentHooks
+      const index = hooks.cursor++
+      if (!(index in hooks.values)) hooks.values[index] = { current: initial }
+      return hooks.values[index]
+    },
     useEffect: (effect, dependencies) => {
       const hooks = currentHooks
       const index = hooks.cursor++
@@ -53,23 +59,24 @@ function fixture(respond) {
     refreshList: () => refreshes.push('refreshList'),
     leaveIfCurrent: id => refreshes.push(id),
     createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
-    Fragment: 'Fragment', Modal: 'Modal', Button: 'Button', IconArchiveOutlineRegular: 'Archive', CleanupFileInventory: 'CleanupFileInventory',
+    Fragment: 'Fragment', Modal: 'Modal', Button: 'Button', Checkbox: 'Checkbox', MenuItemButton: 'MenuItemButton',
+    IconArchiveOutlineRegular: 'Archive', IconCheckOutlineRegular: 'Check', IconTrashOutlineRegular: 'Trash', CleanupFileInventory: 'CleanupFileInventory',
     CleanupFilePath: 'CleanupFilePath', CleanupSessionFiles: 'CleanupSessionFiles', OperationHistory: 'OperationHistory',
     navigator: { clipboard: { writeText: async text => clipboard.push(text) } },
     crypto: webcrypto,
+    URLSearchParams,
   })
   context.DeleteScopeOptions = new Script(`${declaration('DeleteScopeOptions')}\nDeleteScopeOptions`).runInContext(context)
-  for (const name of ['backupManagerBusy', 'cleanupFileViewActive']) {
+  for (const name of ['backupManagerBusy', 'sameBackupVersion', 'absoluteBackupPath', 'backupRemovalReceipt', 'recordingWarningOf', 'operationWarningsOf', 'cleanupFileViewActive', 'sessionFileGroup']) {
     context[name] = new Script(`${declaration(name)}\n${name}`).runInContext(context)
   }
-  for (const name of ['formatBytes', 'deletionFileDecision', 'deletionFileOptions', 'deletionScopeForFiles', 'deletionPreviewSummary', 'deletionActionLabel', 'backupFileOptions', 'backupDeletionScopeForFiles']) {
+  for (const name of ['deletionFeedback', 'formatBytes', 'backupFileOptions', 'backupDeletionScopeForFiles']) {
     context[name] = new Script(`${declaration(name)}\n${name}`).runInContext(context)
   }
-  context.DeletionImpact = new Script(`${declaration('DeletionImpact')}\nDeletionImpact`).runInContext(context)
   store = new Script(`${declaration('createStore')}\ncreateStore()`).runInContext(context)
   context.store = store
   context.BackupContents = new Script(`${declaration('BackupContents')}\nBackupContents`).runInContext(context)
-  context.CleanupSettings = new Script(`${declaration('CleanupSettings')}\nCleanupSettings`).runInContext(context)
+  context.BackupFileActions = new Script(`${declaration('BackupFileActions')}\nBackupFileActions`).runInContext(context)
   context.BackupsDialog = new Script(`${declaration('BackupsDialog')}\nBackupsDialog`).runInContext(context)
   context.BackupHealthPanel = new Script(`${declaration('BackupHealthPanel')}\nBackupHealthPanel`).runInContext(context)
   context.OperationHistory = new Script(`${declaration('OperationHistory')}\nOperationHistory`).runInContext(context)
@@ -77,15 +84,15 @@ function fixture(respond) {
   for (const name of ['BackupSelectionToolbar', 'BackupRemovalConfirmation']) {
     context[name] = new Script(`${declaration(name)}\n${name}`).runInContext(context)
   }
-  for (const name of ['cleanupFileKey', 'cleanupFileSelectable', 'cleanupGroupFingerprint', 'busyActivityOf', 'activityLineOf', 'formatBytes', 'formatWhen', 'cleanupSettingsOf', 'cleanupSummary', 'artifactCleanupDetails', 'attachmentCleanupDetails']) {
+  for (const name of ['cleanupFileKey', 'cleanupFileSelectable', 'cleanupGroupFingerprint', 'busyActivityOf', 'activityLineOf', 'formatBytes', 'formatWhen', 'cleanupSummary', 'artifactCleanupDetails', 'attachmentCleanupDetails', 'previewCleanupDetails']) {
     context[name] = new Script(`${declaration(name)}\n${name}`).runInContext(context)
   }
   const actions = new Script(`${declaration('createActions')}\ncreateActions({})`).runInContext(context)
-  const render = (name, runEffects = false) => {
+  const render = (name, runEffects = false, hookKey = name) => {
     const component = new Script(`${declaration(name)}\n${name}`).runInContext(context)
     return props => {
-      if (!hookStates.has(name)) hookStates.set(name, { values: [], cursor: 0, effects: [] })
-      currentHooks = hookStates.get(name)
+      if (!hookStates.has(hookKey)) hookStates.set(hookKey, { values: [], cursor: 0, effects: [] })
+      currentHooks = hookStates.get(hookKey)
       currentHooks.cursor = 0
       currentHooks.effects = []
       const tree = component(props)
@@ -106,6 +113,15 @@ function textOf(tree) {
   return textOf(tree.children.length > 0 ? tree.children : tree.props.children)
 }
 const translate = (key, params = {}) => `${key} ${JSON.stringify(params)}`
+function translationFor(name) {
+  const block = source.match(/^const (?:zh|en) = \{[\s\S]*?^\}/gm)?.find(value => value.startsWith('const ' + name + ' = '))
+  assert.ok(block)
+  const messages = new Script(`${block}\n${name}`).runInNewContext()
+  return (key, params = {}) => {
+    assert.ok(Object.hasOwn(messages, key), `Translation ${name}.${key} must exist`)
+    return messages[key].replace(/\{(\w+)\}/g, (_, parameter) => String(params[parameter] ?? `{${parameter}}`))
+  }
+}
 const sampleBackupContents = {
   available: true,
   declared: { generated: true, artifacts: true, attachments: true },
@@ -143,6 +159,10 @@ function backupContentsWith(items = [], extra = {}) {
 
 function backupItem(category, included = true, kind = 'file') {
   return { id: `${category}:1`, category, included, kind, names: [`${category}.txt`], bytes: 10 }
+}
+
+function batchRemovalResponse(body, result = {}) {
+  return { items: body.items.map(({ path, operationId }) => ({ path, operationId, success: true, result: { path, ...result } })) }
 }
 
 test('backup cleanup choices use included contents and distinguish empty, skipped, and unknown manifests', () => {
@@ -203,7 +223,7 @@ test('backup cleanup scope cannot retain hidden or uncertain categories from an 
 
 test('single-backup confirmation hides irrelevant cleanup choices and normalizes a stale all scope on click', async () => {
   const backup = { path: 'session-empty/backup', title: 'No files' }
-  const f = fixture(async action => action === 'remove' ? { removed: {} } : { backups: [] })
+  const f = fixture(async (action, body) => action === 'remove' ? { removed: { path: body.path,} } : { backups: [] })
   f.store.openDialog('backups')
   f.set({ backups: [backup], backupContents: { [backup.path]: { data: backupContentsWith() } } })
   f.store.setRemovePending(backup.path)
@@ -287,6 +307,128 @@ test('backup refresh removes stale selections without selecting newly discovered
   assert.equal(f.state().backupContents[old.path], undefined)
 })
 
+test('unchanged backup versions reuse contents and verification while in-place replacements reload them', async () => {
+  const original = { path: 'session-version/backup', createdAt: '2026-12-04T00:00:00Z', bytes: 10, files: 1 }
+  let listed = { ...original }
+  const f = fixture(async action => action === 'list' ? { backups: [listed] }
+    : { contents: backupContentsWith([backupItem('attachments')]) })
+  f.store.openDialog('backups')
+  f.set({ backups: [original], backupSelection: [original.path], backupVerifications: { [original.path]: { data: { status: 'healthy' } } } })
+  seedBackupContents(f, [original], backupContentsWith())
+  await f.actions.refreshBackups()
+  await f.actions.prepareBackupRemoval()
+  assert.deepEqual(f.requests.map(request => request.action), ['list'], 'unchanged backups do not reread their manifests')
+  assert.ok(f.state().backupVerifications[original.path])
+  listed = { ...original, createdAt: '2026-12-04T01:00:00Z', bytes: 100, files: 2 }
+  await f.actions.refreshBackups()
+  assert.equal(f.state().backupContents[original.path], undefined)
+  assert.equal(f.state().backupVerifications[original.path], undefined)
+  assert.equal(f.state().backupRemovalPending, null)
+  await f.actions.prepareBackupRemoval()
+  assert.deepEqual(f.requests.map(request => request.action), ['list', 'list', 'contents'])
+  assert.equal(f.context.backupFileOptions(f.state(), [original.path]).attachments.count, 1)
+})
+
+test('an old manifest response cannot overwrite a replacement version or its newer request', async () => {
+  const original = { path: 'session-inflight/backup', createdAt: '2026-12-04T00:00:00Z' }
+  const changed = { ...original, createdAt: '2026-12-04T01:00:00Z' }
+  let releaseOld
+  const oldResponse = new Promise(resolve => { releaseOld = resolve })
+  let reads = 0
+  const f = fixture(async action => action === 'list' ? { backups: [changed] }
+    : ++reads === 1 ? await oldResponse : { contents: backupContentsWith([backupItem('attachments')]) })
+  f.set({ backups: [original] })
+  const oldRead = f.actions.loadBackupContents(original)
+  await f.actions.refreshBackups()
+  await f.actions.loadBackupContents(changed)
+  releaseOld({ contents: backupContentsWith() })
+  assert.equal(await oldRead, null)
+  assert.equal(reads, 2, 'the replacement cannot join the retired manifest request')
+  assert.equal(f.context.backupFileOptions(f.state(), [changed.path]).attachments.count, 1)
+})
+
+test('a replacement during batch preparation aborts the old target and requires fresh contents', async () => {
+  const original = { path: 'session-preparing/backup', createdAt: '2026-12-04T00:00:00Z' }
+  const changed = { ...original, createdAt: '2026-12-04T01:00:00Z' }
+  let releaseOld
+  const oldResponse = new Promise(resolve => { releaseOld = resolve })
+  let reads = 0
+  const f = fixture(async action => action === 'list' ? { backups: [changed] }
+    : ++reads === 1 ? await oldResponse : { contents: backupContentsWith([backupItem('generated')]) })
+  f.store.openDialog('backups')
+  f.set({ backups: [original], backupSelection: [original.path] })
+  const preparing = f.actions.prepareBackupRemoval()
+  await f.actions.refreshBackups()
+  releaseOld({ contents: backupContentsWith() })
+  assert.equal(await preparing, null)
+  assert.equal(f.state().backupRemovalPending, null)
+  assert.equal(f.state().backupBatchBusy, null)
+  assert.equal(f.state().backupStatus.key, 'dialog.backups.selectionChanged')
+  await f.actions.prepareBackupRemoval()
+  assert.deepEqual(f.state().backupRemovalPending, [changed])
+  assert.equal(reads, 2)
+})
+
+test('late verification cannot republish a result for a replaced backup', async () => {
+  const original = { path: 'session-verifying/backup', createdAt: '2026-12-04T00:00:00Z' }
+  const changed = { ...original, createdAt: '2026-12-04T01:00:00Z' }
+  let release
+  const response = new Promise(resolve => { release = resolve })
+  const f = fixture(async action => action === 'verify' ? await response : { backups: [changed] })
+  f.set({ backups: [original] })
+  const verifying = f.actions.verifyBackup(original)
+  await f.actions.refreshBackups()
+  release({ verification: { path: original.path, status: 'healthy', verifiedAt: '2026-12-04T00:00:00Z', errors: [], checks: {} } })
+  assert.equal(await verifying, null)
+  assert.equal(f.state().backupVerifications[original.path], undefined)
+  assert.equal(f.state().verificationBusy, null)
+})
+
+test('in-place replacement cancels single and batch confirmations and rejects their stale buttons', async () => {
+  for (const batch of [false, true]) {
+    const original = { path: 'session-confirming/backup', createdAt: '2026-12-04T00:00:00Z' }
+    const changed = { ...original, createdAt: '2026-12-04T01:00:00Z' }
+    const f = fixture(async action => {
+      assert.equal(action, 'list', 'the changed confirmation must remain read-only')
+      return { backups: [changed] }
+    })
+    f.store.openDialog('backups')
+    f.set({ backups: [original], backupSelection: [original.path] })
+    seedBackupContents(f, [original], backupContentsWith())
+    if (batch) f.store.setBackupRemovalPending([original])
+    else f.store.setRemovePending(original.path)
+    const tree = f.render(batch ? 'BackupRemovalConfirmation' : 'BackupRow')({ backup: original, pending: true, t: translate, actions: f.actions })
+    const confirm = nodes(tree).find(node => node.props.key === (batch ? 'confirmBatchRemove' : 'removeConfirm'))
+    await f.actions.refreshBackups()
+    assert.equal(f.state().removePending, null)
+    assert.equal(f.state().backupRemovalPending, null)
+    assert.equal(f.state().backupStatus.key, 'dialog.backups.selectionChanged')
+    confirm.props.onClick()
+    await flush()
+    assert.deepEqual(f.requests.map(request => request.action), ['list'])
+  }
+})
+
+test('deletion actions reject a frozen version replaced since the last render', async () => {
+  for (const batch of [false, true]) {
+    const original = { path: 'session-executing/backup', createdAt: '2026-12-04T00:00:00Z' }
+    const changed = { ...original, createdAt: '2026-12-04T01:00:00Z' }
+    const f = fixture(async action => assert.fail(`unexpected mutation: ${action}`))
+    f.store.openDialog('backups')
+    f.set({ backups: [original], backupSelection: [original.path] })
+    seedBackupContents(f, [original], backupContentsWith())
+    if (batch) f.store.setBackupRemovalPending([original])
+    else f.store.setRemovePending(original.path)
+    f.set({ backups: [changed] })
+    if (batch) await f.actions.removeSelectedBackups()
+    else await f.actions.removeOne(original)
+    assert.equal(f.state().removePending, null)
+    assert.equal(f.state().backupRemovalPending, null)
+    assert.equal(f.state().backupStatus.key, 'dialog.backups.selectionChanged')
+    assert.deepEqual(f.requests, [])
+  }
+})
+
 test('refresh cancels the whole frozen deletion when any backup disappears and rejects stale confirmation callbacks', async () => {
   const [missing, retained, fresh] = ['missing', 'retained', 'fresh'].map(name => ({ path: `session-${name}/backup` }))
   const f = fixture(async action => {
@@ -316,8 +458,8 @@ test('refresh cancels the whole frozen deletion when any backup disappears and r
 test('refresh adds newly found backups without expanding a frozen deletion', async () => {
   const [first, second, fresh] = ['first', 'second', 'fresh'].map(name => ({ path: `session-${name}/backup` }))
   let lists = 0
-  const f = fixture(async action => {
-    if (action === 'remove') return { removed: {} }
+  const f = fixture(async (action, body) => {
+    if (action === 'remove-batch') return batchRemovalResponse(body)
     assert.equal(action, 'list')
     return { backups: ++lists === 1 ? [first, second, fresh] : [fresh] }
   })
@@ -332,7 +474,7 @@ test('refresh adds newly found backups without expanding a frozen deletion', asy
   assert.deepEqual(f.state().backupSelection, [first.path, second.path])
   confirm.props.onClick()
   await flush()
-  assert.deepEqual(f.requests.filter(request => request.action === 'remove').map(request => request.body), [
+  assert.deepEqual(f.requests.find(request => request.action === 'remove-batch').body.items.map(withoutOperationId), [
     { path: first.path, deletionScope: 'session' }, { path: second.path, deletionScope: 'session' },
   ])
   assert.deepEqual(f.state().backups, [fresh])
@@ -367,9 +509,11 @@ test('batch deletion normalizes each scope, continues failures and excludes back
   const first = new Promise(resolve => { releaseFirst = resolve })
   const f = fixture(async (action, body) => {
     if (action === 'contents') return { contents: loaded[body.path] }
-    if (action === 'remove') {
-      if (body.path === failed.path) { await first; throw new Error('backup in use') }
-      return { removed: {} }
+    if (action === 'remove-batch') {
+      await first
+      return { items: body.items.map(({ path, operationId }) => path === failed.path
+        ? { path, operationId, success: false, error: { message: 'backup in use' } }
+        : { path, operationId, success: true, result: { path } }) }
     }
     assert.equal(action, 'list')
     return { backups: [failed, unselected, fresh] }
@@ -385,16 +529,17 @@ test('batch deletion normalizes each scope, continues failures and excludes back
   f.store.setBackupRemovalPending([fresh])
   await f.actions.removeSelectedBackups()
   await f.actions.verifyBackup(unselected)
-  assert.deepEqual(f.requests.filter(request => request.action === 'remove').map(request => request.body.path), [failed.path])
+  assert.equal(f.requests.filter(request => request.action === 'remove-batch').length, 1, 'busy state prevents a second batch request')
+  assert.deepEqual(f.state().backups, [failed, attachments, empty, unselected, fresh], 'rows stay visible until the batch response arrives')
   releaseFirst()
   await pending
-  assert.deepEqual(f.requests.filter(request => request.action === 'remove').map(request => request.body), [
+  assert.deepEqual(f.requests.find(request => request.action === 'remove-batch').body.items.map(withoutOperationId), [
     { path: failed.path, deletionScope: 'generated' },
     { path: attachments.path, deletionScope: 'attachments' },
     { path: empty.path, deletionScope: 'session' },
   ])
   assert.equal(f.requests.filter(request => request.action === 'list').length, 1)
-  const operationIds = f.wireRequests.filter(request => request.action === 'remove').map(request => request.body.operationId)
+  const operationIds = f.wireRequests.find(request => request.action === 'remove-batch').body.items.map(item => item.operationId)
   assert.equal(new Set(operationIds).size, 3, 'each removal has its own audit receipt')
   assert.ok(operationIds.every(id => /^op-[0-9a-f-]{36}$/i.test(id)))
   assert.deepEqual(f.state().backupSelection, [failed.path])
@@ -405,6 +550,426 @@ test('batch deletion normalizes each scope, continues failures and excludes back
   assert.equal(f.state().backupBatchResult.succeeded, 2)
   assert.equal(f.state().backupBatchResult.failed, 1)
   assert.match(f.state().backupBatchResult.items.find(item => item.path === failed.path).error, /backup in use/)
+})
+
+test('batch results may arrive out of order and are matched to each path and operation ID', async () => {
+  const backups = [{ path: 'session-a/backup', title: 'A' }, { path: 'session-b/backup', title: 'B' }]
+  const f = fixture(async (action, body) => action === 'remove-batch'
+    ? { items: batchRemovalResponse(body).items.reverse() } : { backups: [] })
+  f.store.openDialog('backups')
+  f.set({ backups, backupSelection: backups.map(backup => backup.path) })
+  seedBackupContents(f, backups, backupContentsWith())
+  f.store.setBackupRemovalPending(backups)
+  const result = await f.actions.removeSelectedBackups()
+  assert.equal(result.succeeded, 2)
+  assert.deepEqual(plain(result.items.map(item => [item.path, item.title])), backups.map(backup => [backup.path, backup.title]))
+  assert.deepEqual(plain(result.items.map(item => item.operationId)), f.wireRequests[0].body.items.map(item => item.operationId))
+  assert.deepEqual(f.state().backups, [])
+  assert.deepEqual(f.state().backupSelection, [])
+})
+
+test('malformed or interrupted batch responses never claim success or discard selected backups', async () => {
+  const cases = {
+    'missing items': response => ({ items: response.items.slice(0, 1) }),
+    'duplicate path': response => ({ items: [response.items[0], response.items[0]] }),
+    'unknown path': response => ({ items: [response.items[0], { ...response.items[1], path: 'session-other/backup' }] }),
+    'wrong operation ID': response => ({ items: [response.items[0], { ...response.items[1], operationId: response.items[0].operationId }] }),
+    'invalid success flag': response => ({ items: [response.items[0], { ...response.items[1], success: 'true' }] }),
+    'missing failure message': response => ({ items: [response.items[0], { ...response.items[1], success: false, error: {} }] }),
+    'network failure': () => { throw new Error('batch connection interrupted') },
+  }
+  for (const [name, alter] of Object.entries(cases)) {
+    const backups = [{ path: 'session-a/backup' }, { path: 'session-b/backup' }]
+    const f = fixture(async (action, body) => {
+      if (action === 'remove-batch') return alter(batchRemovalResponse(body))
+      throw new Error('final refresh unavailable')
+    })
+    f.store.openDialog('backups')
+    f.set({ backups, backupSelection: backups.map(backup => backup.path) })
+    seedBackupContents(f, backups, backupContentsWith())
+    f.store.setBackupRemovalPending(backups)
+    const result = await f.actions.removeSelectedBackups()
+    assert.equal(result.succeeded, 0, name)
+    assert.equal(result.failed, 0, name)
+    assert.equal(result.unknown, backups.length, name)
+    assert.ok(result.items.every(item => item.success === null && item.outcomeUnknown === true
+      && /Invalid batch-removal response|batch connection interrupted/.test(item.error)), name)
+    assert.deepEqual(f.state().backups, backups, name)
+    assert.deepEqual(f.state().backupSelection, backups.map(backup => backup.path), name)
+    assert.deepEqual(plain(result.items.map(item => item.operationId)), f.wireRequests[0].body.items.map(item => item.operationId), name)
+    assert.equal(f.state().backupBatchBusy, null, name)
+    assert.match(result.refreshError, /final refresh unavailable/, name)
+  }
+})
+
+test('an interrupted batch remains unconfirmed when the refreshed list no longer contains its backups', async () => {
+  const backups = [{ path: 'session-a/backup' }, { path: 'session-b/backup' }]
+  const f = fixture(async action => {
+    if (action === 'remove-batch') throw new Error('batch reply lost after Host work')
+    return { backups: [] }
+  })
+  f.store.openDialog('backups')
+  f.set({ backups, backupSelection: backups.map(backup => backup.path) })
+  seedBackupContents(f, backups, backupContentsWith())
+  f.store.setBackupRemovalPending(backups)
+  const result = await f.actions.removeSelectedBackups()
+  assert.equal(result.succeeded, 0)
+  assert.equal(result.failed, 0, 'list absence cannot turn an unacknowledged operation into a reported failure')
+  assert.equal(result.unknown, 2)
+  assert.ok(result.items.every(item => item.success === null && item.outcomeUnknown === true))
+  assert.deepEqual(f.state().backups, backups, 'an automatic list refresh cannot discard an unacknowledged row')
+  assert.deepEqual(f.state().backupSelection, backups.map(backup => backup.path))
+  const rendered = textOf(f.render('BackupSelectionToolbar')({ t: translate, actions: f.actions }))
+  assert.match(rendered, /dialog.backups.batchResult.unconfirmed.*"unknown":2/)
+  assert.match(rendered, /dialog.backups.batchResult.unknown/)
+  assert.doesNotMatch(rendered, /dialog.backups.batchResult.failed/)
+  assert.match(rendered, /op-[0-9a-f-]{36}/i)
+  assert.equal(f.requests.filter(request => request.action === 'remove-batch').length, 1, 'unknown results are never replayed automatically')
+})
+
+test('explicit refresh preserves only current unconfirmed batch rows and their existing selection', async () => {
+  const backups = ['unknown', 'confirmed', 'unrelated'].map(name => ({ path: `/fixture/backups/session-${name}/snapshot`, title: name }))
+  const f = fixture(async (action, body) => {
+    if (action === 'list') return { backups: [] }
+    assert.equal(action, 'remove-batch')
+    return { items: body.items.map((request, index) => ({ ...request, success: true,
+      result: { path: request.path, trashed: true, ...(index === 1 ? { trashPath: '/Users/fixture/.Trash/confirmed' } : {}) },
+    })) }
+  })
+  f.store.openDialog('backups')
+  f.set({ backups, backupSelection: backups.map(backup => backup.path) })
+  seedBackupContents(f, backups, backupContentsWith())
+  f.store.setBackupRemovalPending(backups.slice(0, 2))
+  const result = await f.actions.removeSelectedBackups()
+  assert.deepEqual([result.succeeded, result.failed, result.unknown], [1, 0, 1])
+  assert.deepEqual(f.state().backups, [backups[0]])
+  assert.deepEqual(f.state().backupSelection, [backups[0].path])
+  for (let index = 0; index < 2; index += 1) {
+    await f.actions.refreshBackups()
+    assert.deepEqual(f.state().backups, [backups[0]], 'explicit list absence cannot settle the unknown result')
+    assert.deepEqual(f.state().backupSelection, [backups[0].path])
+    assert.deepEqual(f.state().backupBatchResult, plain(result))
+  }
+  f.store.clearBackupSelection()
+  await f.actions.refreshBackups()
+  assert.deepEqual(f.state().backups, [backups[0]], 'deselecting does not turn an unknown move into confirmation')
+  assert.deepEqual(f.state().backupSelection, [], 'refresh never reselects a deliberately deselected row')
+  f.set({ backupBatchResult: null })
+  await f.actions.refreshBackups()
+  assert.deepEqual(f.state().backups, [], 'an obsolete result cannot keep an absent row after a new operation clears it')
+  assert.deepEqual(f.requests.map(request => request.action), ['remove-batch', 'list', 'list', 'list', 'list', 'list'])
+})
+
+test('retaining an unconfirmed row on refresh does not retain a stale deletion confirmation or cached contents', async () => {
+  const backup = { path: '/fixture/backups/session-unknown/snapshot', title: 'Unknown' }
+  const f = fixture(async () => ({ backups: [] }))
+  f.store.openDialog('backups')
+  const result = { kind: 'remove', total: 1, succeeded: 0, failed: 0, unknown: 1,
+    items: [{ path: backup.path, success: null, outcomeUnknown: true, operationId: 'op-unknown' }] }
+  for (const confirmation of ['single', 'batch']) {
+    f.set({ backups: [backup], backupSelection: [backup.path], backupBatchResult: result,
+      backupContents: { [backup.path]: { data: backupContentsWith() } },
+      backupVerifications: { [backup.path]: { data: { status: 'healthy' } } },
+      removePending: confirmation === 'single' ? backup.path : null,
+      backupRemovalPending: confirmation === 'batch' ? [backup] : null })
+    await f.actions.refreshBackups()
+    assert.deepEqual(f.state().backups, [backup])
+    assert.deepEqual(f.state().backupSelection, [backup.path])
+    assert.equal(f.state().removePending, null)
+    assert.equal(f.state().backupRemovalPending, null)
+    assert.deepEqual(f.state().backupContents, {})
+    assert.deepEqual(f.state().backupVerifications, {})
+    assert.equal(f.state().backupStatus.key, 'dialog.backups.selectionChanged')
+    assert.deepEqual(f.state().backupBatchResult, result)
+  }
+  assert.deepEqual(f.requests.map(request => request.action), ['list', 'list'])
+})
+
+test('failed batch items retain cleanup details and nested recording warnings in their visible result', async () => {
+  const backups = [{ path: 'session-success/backup', title: 'Success' }, { path: 'session-failed/backup', title: 'Failed' }]
+  const f = fixture(async (action, body) => {
+    if (action !== 'remove-batch') return { backups: [backups[1]] }
+    const response = batchRemovalResponse(body)
+    response.items[1] = { ...response.items[1], success: false, error: { message: 'backup directory remains' },
+      result: { path: backups[1].path, cleanup: { removed: 1, bytes: 10, failed: [{ reason: 'generated item remains' }] },
+        attachments: { retained: 2, failed: [] }, warnings: ['partial cleanup warning'],
+        recordingWarning: { message: 'partial receipt warning' } } }
+    return response
+  })
+  f.store.openDialog('backups')
+  f.set({ backups, backupSelection: backups.map(backup => backup.path) })
+  seedBackupContents(f, backups, backupContentsWith([backupItem('generated'), backupItem('attachments')]))
+  f.store.setBackupRemovalPending(backups)
+  f.store.setRemoveScope('all')
+  const result = await f.actions.removeSelectedBackups()
+  assert.equal(result.succeeded, 1)
+  assert.equal(result.failed, 1)
+  assert.equal(result.unknown, 0)
+  assert.equal(result.items[1].success, false, 'an explicit Host refusal remains a confirmed failure')
+  assert.notEqual(result.items[1].outcomeUnknown, true)
+  assert.deepEqual(f.state().backups, [backups[1]])
+  assert.deepEqual(f.state().backupSelection, [backups[1].path])
+  const rendered = textOf(f.render('BackupSelectionToolbar')({ t: translate, actions: f.actions }))
+  assert.match(rendered, /backup directory remains/)
+  assert.match(rendered, /status.artifactsCleaned.*"count":1/)
+  assert.match(rendered, /generated item remains/)
+  assert.match(rendered, /status.attachmentsRetained.*"count":2/)
+  assert.match(rendered, /partial cleanup warning/)
+  assert.match(rendered, /partial receipt warning/)
+  assert.match(rendered, /op-[0-9a-f-]{36}/i)
+})
+
+test('result and legacy error-details move claims share validation, unknown counts, and preserved rows', async () => {
+  const backup = { path: '/fixture/session-backups/session-unknown/snapshot', title: 'Unknown receipt' }
+  const trashPath = '/Users/fixture/.Trash/snapshot'
+  const cases = [
+    ['missing details path', request => ({ error: { message: 'follow-up failed', details: { trashed: true, trashPath } } })],
+    ['wrong details path', request => ({ error: { message: 'follow-up failed', details: { path: '/wrong/snapshot', trashed: true, trashPath } } })],
+    ...[undefined, '', '.Trash/relative', '/Trash/../snapshot', '/Trash//snapshot', '/Trash/snapshot/'].map(value => [
+      `invalid details Trash path ${String(value)}`, request => ({ error: { message: 'follow-up failed', details: { path: request.path, trashed: true, trashPath: value } } }),
+    ]),
+    ['relative original path', request => ({ error: { message: 'follow-up failed', details: { path: 'relative/snapshot', trashed: true, trashPath } } })],
+    ['wrong nested operation ID', request => ({ error: { message: 'follow-up failed', details: { path: request.path, operationId: 'op-other', trashed: true, trashPath } } })],
+    ['wrong operation ID without move fields', request => ({ error: { message: 'follow-up failed', details: { operationId: 'op-other' } } })],
+    ['wrong result operation ID', request => ({ result: { path: request.path, operationId: 'op-other', trashed: true, trashPath } })],
+    ['different move destinations', request => ({ result: { path: request.path, trashed: true, trashPath },
+      error: { message: 'follow-up failed', details: { path: request.path, trashed: true, trashPath: '/Users/fixture/.Trash/different' } } })],
+    ['false details conflict', request => ({ result: { path: request.path, trashed: true, trashPath },
+      error: { message: 'follow-up failed', details: { path: request.path, trashed: false } } })],
+    ['invalid details beside valid move', request => ({ result: { path: request.path, trashed: true, trashPath },
+      error: { message: 'follow-up failed', details: { path: request.path, trashed: true, trashPath: '.Trash/relative' } } })],
+    ['invalid result beside valid details', request => ({ result: { path: request.path, trashed: true },
+      error: { message: 'follow-up failed', details: { path: request.path, trashed: true, trashPath } } })],
+  ]
+  for (const [name, response] of cases) {
+    const f = fixture(async (action, body) => {
+      if (action === 'list') return { backups: [] }
+      assert.equal(action, 'remove-batch')
+      const request = body.items[0]
+      return { items: [{ ...request, success: false, error: { message: 'follow-up failed' }, ...response(request) }] }
+    })
+    f.store.openDialog('backups')
+    f.set({ backups: [backup], backupSelection: [backup.path] })
+    seedBackupContents(f, [backup], backupContentsWith())
+    f.store.setBackupRemovalPending([backup])
+    const result = await f.actions.removeSelectedBackups()
+    assert.deepEqual([result.succeeded, result.failed, result.unknown], [0, 0, 1], name)
+    assert.equal(result.items[0].outcomeUnknown, true, name)
+    assert.equal(result.items[0].backupTrashed === true, false, name)
+    assert.deepEqual(f.state().backups, [backup], name)
+    assert.deepEqual(f.state().backupSelection, [backup.path], name)
+    assert.equal(f.state().backupBatchBusy, null, name)
+    for (const locale of ['zh', 'en']) {
+      const t = translationFor(locale)
+      const tree = f.render('BackupSelectionToolbar')({ t, actions: f.actions })
+      const text = textOf(tree)
+      assert.ok(text.includes(t('dialog.backups.batchResult.unknown')), name)
+      assert.equal(text.includes(t('status.backupTrashed')), false, name)
+      assert.equal(text.includes(t('status.backupRemoved')), false, name)
+      assert.match(text, /op-[0-9a-f-]{36}/i, name)
+    }
+    assert.deepEqual(f.requests.map(request => request.action), ['remove-batch', 'list'], `${name}: a read-only refresh cannot replay the move`)
+  }
+})
+
+test('valid legacy details-only moves retain cleanup evidence and recording warnings without replay', async () => {
+  const backup = { path: '/fixture/session-backups/session-legacy/snapshot', title: 'Legacy move' }
+  for (const resultPresent of [false, true]) {
+    const f = fixture(async (action, body) => {
+      if (action === 'list') return { backups: [] }
+      const request = body.items[0]
+      const details = { path: request.path, operationId: request.operationId, trashed: true, trashPath: '/Users/fixture/.Trash/legacy snapshot',
+        cleanup: { removed: 1, bytes: 12, retained: 0, failed: [] }, recordingWarning: 'legacy recording failure' }
+      return { items: [{ ...request, success: false, error: { message: 'legacy follow-up failed', details },
+        ...(resultPresent ? { result: { path: request.path, cleanup: details.cleanup } } : {}) }] }
+    })
+    f.store.openDialog('backups')
+    f.set({ backups: [backup], backupSelection: [backup.path] })
+    seedBackupContents(f, [backup], backupContentsWith())
+    f.store.setBackupRemovalPending([backup])
+    const result = await f.actions.removeSelectedBackups()
+    assert.deepEqual([result.succeeded, result.failed, result.unknown], [0, 1, 0])
+    assert.equal(result.items[0].backupTrashed, true)
+    assert.deepEqual(f.state().backups, [])
+    assert.deepEqual(f.state().backupSelection, [])
+    const t = translationFor('en')
+    const text = textOf(f.render('BackupSelectionToolbar')({ t, actions: f.actions }))
+    assert.ok(text.includes(t('status.backupTrashed')))
+    assert.ok(text.includes(t('status.artifactsCleaned', { count: 1, bytes: '12 B' })))
+    assert.ok(text.includes(t('operations.recordingWarning', { id: f.wireRequests[0].body.items[0].operationId, message: 'legacy recording failure' })))
+    assert.match(text, /legacy follow-up failed/)
+    assert.deepEqual(f.requests.map(request => request.action), ['remove-batch', 'list'])
+  }
+})
+
+test('an ordinary failure may carry only its matching operation ID without inventing a move receipt', async () => {
+  const backup = { path: '/fixture/session-backups/session-failed/snapshot' }
+  const f = fixture(async (action, body) => action === 'list' ? { backups: [backup] } : {
+    items: body.items.map(request => ({ ...request, success: false, error: { message: 'backup remains', details: { operationId: request.operationId } } })),
+  })
+  f.store.openDialog('backups')
+  f.set({ backups: [backup], backupSelection: [backup.path] })
+  seedBackupContents(f, [backup], backupContentsWith())
+  f.store.setBackupRemovalPending([backup])
+  const result = await f.actions.removeSelectedBackups()
+  assert.deepEqual([result.succeeded, result.failed, result.unknown], [0, 1, 0])
+  assert.equal(result.items[0].backupTrashed, false)
+  assert.equal(result.items[0].removed, undefined)
+  assert.deepEqual(f.state().backups, [backup])
+  assert.deepEqual(f.state().backupSelection, [backup.path])
+})
+
+test('an invalid item cannot hide another confirmed move or its recording warning', async () => {
+  const backups = ['confirmed', 'unknown'].map(name => ({ path: `/fixture/session-backups/session-${name}/snapshot`, title: name }))
+  const malformed = [
+    request => ({ success: true }),
+    request => ({ success: true, result: { path: '/wrong/snapshot' } }),
+    request => ({ success: false, error: { message: 'legacy follow-up failed', details: { path: request.path, trashed: true, trashPath: 'relative/path' } } }),
+    request => ({ success: false, result: { path: '/wrong/snapshot' }, error: { message: 'backup remains' } }),
+  ]
+  for (const alter of malformed) {
+    const f = fixture(async (action, body) => action === 'list' ? { backups: [] } : {
+      items: body.items.map((request, index) => index === 0
+        ? { ...request, success: true, result: { path: request.path, trashed: true, trashPath: '/Users/fixture/.Trash/confirmed', recordingWarning: 'confirmed receipt warning' } }
+        : { ...request, ...alter(request) }),
+    })
+    f.store.openDialog('backups')
+    f.set({ backups, backupSelection: backups.map(backup => backup.path) })
+    seedBackupContents(f, backups, backupContentsWith())
+    f.store.setBackupRemovalPending(backups)
+    const result = await f.actions.removeSelectedBackups()
+    assert.deepEqual([result.succeeded, result.failed, result.unknown], [1, 0, 1])
+    assert.equal(result.items[0].backupTrashed, true)
+    assert.equal(result.items[0].warning, 'confirmed receipt warning')
+    assert.equal(result.items[1].outcomeUnknown, true)
+    assert.deepEqual(f.state().backups, [backups[1]])
+    assert.deepEqual(f.state().backupSelection, [backups[1].path])
+    const t = translationFor('en')
+    const tree = f.render('BackupSelectionToolbar')({ t, actions: f.actions })
+    const rows = nodes(tree).filter(node => node.type === 'li')
+    assert.ok(textOf(rows[0]).includes(t('status.backupTrashed')))
+    assert.match(textOf(rows[0]), /confirmed receipt warning/)
+    assert.ok(textOf(rows[0]).includes(f.wireRequests[0].body.items[0].operationId))
+    assert.ok(textOf(rows[1]).includes(t('dialog.backups.batchResult.unknown')))
+    assert.equal(textOf(rows[1]).includes(t('status.backupTrashed')), false)
+    assert.deepEqual(f.requests.map(request => request.action), ['remove-batch', 'list'])
+  }
+})
+
+test('backupRetained takes precedence over conflicting move evidence from result or legacy details', async () => {
+  const backup = { path: '/fixture/session-backups/session-retained/snapshot' }
+  for (const retainedInDetails of [false, true]) {
+    const f = fixture(async (action, body) => {
+      assert.equal(action, 'remove-batch', 'retention avoids an automatic refresh')
+      const request = body.items[0]
+      const retained = { path: request.path, backupRetained: true, reason: 'protected source remains', cleanup: { removed: 0, bytes: 0, retained: 1, failed: [] } }
+      const moved = { path: request.path, trashed: true, trashPath: '.Trash/unconfirmed' }
+      return { items: [{ ...request, success: false, result: retainedInDetails ? moved : retained,
+        error: { message: 'cleanup blocked', details: retainedInDetails ? retained : moved } }] }
+    })
+    f.store.openDialog('backups')
+    f.set({ backups: [backup], backupSelection: [backup.path] })
+    seedBackupContents(f, [backup], backupContentsWith())
+    f.store.setBackupRemovalPending([backup])
+    const result = await f.actions.removeSelectedBackups()
+    assert.deepEqual([result.succeeded, result.failed, result.unknown], [0, 1, 0])
+    assert.equal(result.items[0].backupRetained, true)
+    assert.equal(result.items[0].backupTrashed, false)
+    assert.equal(result.items[0].removed.trashed, undefined)
+    assert.deepEqual(f.state().backups, [backup])
+    assert.deepEqual(f.state().backupSelection, [backup.path])
+    const t = translationFor('en')
+    const text = textOf(f.render('BackupSelectionToolbar')({ t, actions: f.actions }))
+    assert.match(text, /session backup remains.*was not moved to Trash/)
+    assert.equal(text.includes(t('status.backupTrashed')), false)
+    assert.equal(text.includes('.Trash/unconfirmed'), false)
+  }
+})
+
+test('batch cleanup-incomplete details keep protected and partially cleaned backups visible and selected without refresh or replay', async () => {
+  const backups = ['Moved', 'Protected', 'Partial'].map(name => ({ path: `/fixture/backups/sessions/${name}/backup`, title: name }))
+  const protectedDetails = { backupRetained: true, path: backups[1].path, deletionScope: 'all', reason: 'shared generated file remains',
+    cleanup: { removed: 0, bytes: 0, retained: 1, failed: [], retainedDetails: [
+      { path: '/fixture/shared.txt', sessionId: 'session-other', code: 'shared-reference', reason: 'still used by another session' },
+    ] }, attachments: { removed: 0, bytes: 0, retained: 0, failed: [] } }
+  const partialDetails = { backupRetained: true, path: backups[2].path, deletionScope: 'all', reason: 'upload deletion failed',
+    cleanup: { removed: 2, bytes: 20, retained: 0, failed: [] },
+    attachments: { removed: 1, bytes: 10, retained: null, failed: [{ reason: 'upload object changed during deletion' }] } }
+  const f = fixture(async (action, body) => {
+    assert.equal(action, 'remove-batch', 'retained rows must not be discarded by an automatic list refresh')
+    return { items: body.items.map(({ path, operationId }, index) => index === 0
+      ? { path, operationId, success: true, result: { path, trashed: true, trashPath: '/Users/fixture/.Trash/Moved' } }
+      : { path, operationId, success: false, error: { code: 'session-backup/cleanup-incomplete', message: 'Selected cleanup incomplete',
+        details: index === 1 ? protectedDetails : partialDetails },
+        ...(index === 2 ? { result: partialDetails } : {}) }) }
+  })
+  f.store.openDialog('backups')
+  f.set({ backups, backupSelection: backups.map(backup => backup.path) })
+  seedBackupContents(f, backups)
+  f.store.setBackupRemovalPending(backups)
+  f.store.setRemoveScope('all')
+  const result = await f.actions.removeSelectedBackups()
+  assert.deepEqual([result.succeeded, result.failed, result.unknown], [1, 2, 0])
+  assert.deepEqual(f.state().backups, backups.slice(1))
+  assert.deepEqual(f.state().backupSelection, backups.slice(1).map(backup => backup.path))
+  assert.ok(result.items.slice(1).every(item => item.success === false && item.backupRetained === true && item.removed.trashed !== true))
+  assert.equal(result.items[2].details.filter(detail => detail.key === 'status.artifactsCleaned').length, 1, 'result and error.details never double-count cleanup')
+  assert.deepEqual(f.requests.map(request => request.action), ['remove-batch'])
+  assert.equal(f.state().backupBatchBusy, null)
+  for (const locale of ['zh', 'en']) {
+    const t = translationFor(locale)
+    const tree = f.render('BackupSelectionToolbar')({ t, actions: f.actions })
+    const items = nodes(tree).filter(node => node.type === 'li')
+    assert.equal(items.length, 3)
+    for (const retained of items.slice(1)) {
+      const text = textOf(retained)
+      assert.match(text, locale === 'zh' ? /会话备份仍保留.*未移入废纸篓/ : /session backup remains.*was not moved to Trash/)
+      assert.equal(text.includes(t('status.backupTrashed')), false)
+      assert.equal(text.includes(t('status.backupRemoved')), false)
+      assert.match(text, /op-[0-9a-f-]{36}/i)
+    }
+    assert.match(textOf(items[1]), /shared generated file remains.*shared.txt.*session-other/)
+    assert.ok(textOf(items[1]).includes(t('status.artifactsCleaned', { count: 0, bytes: '0 B' })))
+    assert.match(textOf(items[2]), /upload deletion failed/)
+    assert.match(textOf(items[2]), /upload object changed during deletion/)
+    assert.ok(textOf(items[2]).includes(t('status.artifactsCleaned', { count: 2, bytes: '20 B' })))
+    assert.ok(textOf(items[2]).includes(t('status.attachmentsCleaned', { count: 1, bytes: '10 B' })))
+  }
+})
+
+test('single retained-backup errors render protection reasons, confirmed zero cleanup and their operation ID in place', async () => {
+  const backup = { path: '/fixture/backups/sessions/protected-single/backup', title: 'Protected single' }
+  const f = fixture(async (action, body) => {
+    assert.equal(action, 'remove')
+    throw Object.assign(new Error('Generated cleanup blocked'), { status: 409, code: 'session-backup/cleanup-incomplete', details: {
+      backupRetained: true, path: body.path, deletionScope: 'generated', reason: 'original session remains',
+      cleanupSkipped: { code: 'session-exists', source: 'persistence', reason: 'source session record is present' },
+      cleanup: { removed: 0, bytes: 0, retained: null, failed: [] },
+    } })
+  })
+  f.store.openDialog('backups')
+  f.set({ backups: [backup], backupSelection: [backup.path], removePending: backup.path, removeScope: 'generated' })
+  seedBackupContents(f, [backup])
+  await f.actions.removeOne(backup, 'generated')
+  for (const locale of ['zh', 'en']) {
+    const t = translationFor(locale)
+    const dialog = f.render('BackupsDialog')({ open: true, t, actions: f.actions })
+    const error = nodes(dialog.props.children).find(node => node.props.key === 'backup-error')
+    assert.ok(error)
+    const text = textOf(error)
+    assert.match(text, locale === 'zh' ? /会话备份仍保留.*未移入废纸篓/ : /session backup remains.*was not moved to Trash/)
+    assert.match(text, /original session remains/)
+    assert.match(text, /source session record is present/)
+    assert.ok(text.includes(t('status.backupCleanupSkipped.persistence')))
+    assert.ok(text.includes(t('status.artifactsCleaned', { count: 0, bytes: '0 B' })))
+    assert.match(text, /op-[0-9a-f-]{36}/i)
+    assert.equal(text.includes(t('status.backupTrashed')), false)
+    assert.equal(text.includes(t('status.backupRemoved')), false)
+  }
+  assert.deepEqual(f.state().backupSelection, [backup.path])
+  assert.deepEqual(f.state().backups, [backup])
+  assert.equal(f.state().removePending, backup.path)
+  assert.deepEqual(f.requests.map(request => request.action), ['remove'])
 })
 
 test('batch deletion waits for readable contents and never treats a read error as an empty backup', async () => {
@@ -426,8 +991,8 @@ test('batch deletion waits for readable contents and never treats a read error a
 
 test('successful batch removals leave the selection immediately even when the final refresh fails', async () => {
   const backups = [{ path: 'session-a/backup' }, { path: 'session-b/backup' }]
-  const f = fixture(async action => {
-    if (action === 'remove') return { removed: {} }
+  const f = fixture(async (action, body) => {
+    if (action === 'remove-batch') return batchRemovalResponse(body)
     throw new Error('list unavailable')
   })
   f.store.openDialog('backups')
@@ -444,8 +1009,8 @@ test('successful batch removals leave the selection immediately even when the fi
 
 test('the backup dialog keeps batch progress and detailed results visible after deleting every backup', async () => {
   const backup = { path: 'session-last/backup', title: 'Last backup' }
-  const f = fixture(async action => action === 'remove'
-    ? { removed: { warnings: ['fixture cleanup warning'] }, recordingWarning: { message: 'fixture receipt warning' } }
+  const f = fixture(async (action, body) => action === 'remove-batch'
+    ? batchRemovalResponse(body, { warnings: ['fixture cleanup warning'], recordingWarning: { message: 'fixture receipt warning' } })
     : { backups: [] })
   f.store.openDialog('backups')
   f.set({ backups: [backup], backupSelection: [backup.path] })
@@ -473,17 +1038,17 @@ test('starting batch deletion invalidates an older list request even when the fi
   const [first, second, unselected] = ['first', 'second', 'unselected'].map(name => ({ path: `session-${name}/backup` }))
   let releaseList
   const oldList = new Promise(resolve => { releaseList = resolve })
-  let releaseSecond
-  const secondRemoval = new Promise(resolve => { releaseSecond = resolve })
+  let releaseRemoval
+  const batchRemoval = new Promise(resolve => { releaseRemoval = resolve })
   let lists = 0
   const f = fixture(async (action, body) => {
     if (action === 'list') {
       if (++lists === 1) return await oldList
       throw new Error('final list unavailable')
     }
-    assert.equal(action, 'remove')
-    if (body.path === second.path) await secondRemoval
-    return { removed: {} }
+    assert.equal(action, 'remove-batch')
+    await batchRemoval
+    return batchRemovalResponse(body)
   })
   f.store.openDialog('backups')
   f.set({ backups: [first, second, unselected], backupSelection: [first.path, second.path] })
@@ -494,13 +1059,13 @@ test('starting batch deletion invalidates an older list request even when the fi
   const removing = f.actions.removeSelectedBackups()
   await flush()
   assert.equal(f.state().backupsLoading, false, 'deletion retires the list request before changing visible rows')
-  assert.deepEqual(f.state().backups, [second, unselected])
-  releaseList({ backups: [first, second, unselected] })
-  await refreshing
-  assert.deepEqual(f.state().backups, [second, unselected], 'an old list response cannot resurrect the first successful removal')
-  releaseSecond()
+  assert.deepEqual(f.state().backups, [first, second, unselected], 'the batch keeps all rows until its complete response')
+  releaseRemoval()
   await removing
   assert.deepEqual(f.state().backups, [unselected])
+  releaseList({ backups: [first, second, unselected] })
+  await refreshing
+  assert.deepEqual(f.state().backups, [unselected], 'an old list response cannot resurrect completed batch removals')
   assert.deepEqual(f.state().backupSelection, [])
   assert.equal(f.state().backupBatchResult.succeeded, 2)
   assert.match(f.state().backupBatchResult.refreshError, /final list unavailable/)
@@ -508,378 +1073,32 @@ test('starting batch deletion invalidates an older list request even when the fi
   assert.equal(f.state().backupsLoading, false)
 })
 
-test('cleanup settings load the Host value and never guess enabled on failed reads', async () => {
-  const f = fixture(async () => ({ settings: { cleanupOnDelete: false, editable: true, pending: [] } }))
-  await f.actions.refreshCleanup()
-  assert.deepEqual(f.requests, [{ action: 'cleanup-settings', body: undefined }])
-  assert.equal(f.state().cleanupSettings.cleanupOnDelete, false)
-  assert.equal(f.state().cleanupLoading, false)
-  const refused = fixture(async () => { throw new Error('Host unavailable') })
-  await refused.actions.refreshCleanup()
-  assert.equal(refused.state().cleanupSettings, null)
-  assert.equal(refused.state().cleanupError, 'Host unavailable')
-})
 
-test('checkbox changes acknowledge persisted settings, with no optimistic enable on failure', async () => {
-  const f = fixture(async (_action, body) => ({ settings: { cleanupOnDelete: body.cleanupOnDelete, editable: true, pending: [] } }))
-  await f.actions.saveCleanup(true)
-  assert.deepEqual(f.requests, [{ action: 'cleanup-settings', body: { cleanupOnDelete: true } }])
-  assert.equal(f.state().cleanupSettings.cleanupOnDelete, true)
-  assert.deepEqual(f.state().cleanupStatus, { key: 'cleanup.saved' })
-  const refused = fixture(async () => { throw new Error('Configuration is overridden') })
-  refused.set({ cleanupSettings: { cleanupOnDelete: false } })
-  await refused.actions.saveCleanup(true)
-  assert.equal(refused.state().cleanupSettings.cleanupOnDelete, false)
-  assert.equal(refused.state().cleanupError, 'Configuration is overridden')
-  assert.equal(refused.state().cleanupSaving, false)
-})
 
-test('a malformed settings response cannot show a saved setting', async () => {
-  const f = fixture(async () => ({}))
-  f.set({ cleanupSettings: { cleanupOnDelete: false } })
-  await f.actions.saveCleanup(true)
-  assert.equal(f.state().cleanupSettings.cleanupOnDelete, false)
-  assert.equal(f.state().cleanupStatus, null)
-  assert.match(f.state().cleanupError, /not saved/)
-})
 
-test('retry reports partial failures and keeps Host pending inventory visible', async () => {
-  const f = fixture(async () => ({
-    settings: { cleanupOnDelete: true, editable: true, pending: [{ sessionId: 'session-a', count: 1 }] },
-    results: [{ removed: 2, failed: [] }, { removed: 0, failed: [{ id: 'a', reason: 'file changed' }] }],
-  }))
-  await f.actions.retryCleanup()
-  assert.deepEqual(f.requests, [{ action: 'cleanup-retry', body: {} }])
-  assert.deepEqual(f.state().cleanupStatus, { key: 'cleanup.partial', params: { message: 'file changed' } })
-  assert.equal(f.state().cleanupSettings.pending.length, 1)
-  assert.equal(f.state().cleanupSaving, false)
-})
 
-test('retry reports actual removal count and transport failures', async () => {
-  const f = fixture(async () => ({ settings: { cleanupOnDelete: true, pending: [] }, results: [{ removed: 3, failed: [] }] }))
-  await f.actions.retryCleanup()
-  assert.deepEqual(f.state().cleanupStatus, { key: 'cleanup.done', params: { count: 3 } })
-  const refused = fixture(async () => { throw new Error('cleanup off') })
-  await refused.actions.retryCleanup()
-  assert.equal(refused.state().cleanupStatus, null)
-  assert.equal(refused.state().cleanupError, 'cleanup off')
-})
 
-test('sidebar keeps cleanup settings separate from backups and file details', () => {
-  const f = fixture(async () => ({}))
-  const tree = f.render('FooterActions')({ t: key => key, actions: f.actions })
-  const buttons = nodes(tree).filter(node => node.type === 'Button')
-  assert.deepEqual(buttons.map(node => node.props.children), ['footer.select', 'footer.backups', 'footer.cleanup'])
-  buttons.find(node => node.props.children === 'footer.backups').props.onClick()
-  assert.equal(f.state().dialog, 'backups')
-  assert.equal(f.state().backupView, 'backups')
-  buttons.find(node => node.props.children === 'footer.cleanup').props.onClick()
-  assert.equal(f.state().dialog, 'cleanup')
-})
 
-test('settings reflect Host state and contain no direct file-removal controls', () => {
-  const f = fixture(async () => ({}))
-  f.set({ cleanupSettings: { cleanupOnDelete: false, editable: false, pending: [{ sessionId: 'x', count: 1 }] } })
-  const dialog = f.render('CleanupSettings')({ open: true, t: key => key, actions: f.actions })
-  const body = nodes(dialog)
-  const checkbox = body.find(node => node.type === 'input')
-  assert.equal(checkbox.props.type, 'checkbox')
-  assert.equal(checkbox.props.checked, false)
-  assert.equal(checkbox.props.disabled, true)
-  const attachmentCheckbox = body.find(node => node.props.name === 'cleanupAttachmentsOnDelete')
-  assert.equal(attachmentCheckbox.props.checked, false)
-  assert.equal(attachmentCheckbox.props.disabled, true)
-  const retry = body.find(node => node.type === 'Button' && node.props.children === 'cleanup.retry')
-  assert.equal(retry, undefined)
-  f.set({ cleanupSettings: { cleanupOnDelete: true, editable: true, pending: [] }, cleanupSaving: true })
-  const saving = nodes(f.render('CleanupSettings')({ open: true, t: key => key, actions: f.actions }))
-  assert.equal(saving.filter(node => node.type === 'input').length, 2)
-  assert.ok(saving.filter(node => node.type === 'input').every(node => node.props.disabled))
-})
 
-test('unreadable ledgers and pending files belong to file details, not settings', async () => {
-  const settings = { cleanupOnDelete: true, editable: true, pending: [{ sessionId: 'pending', count: 1 }],
-    pendingErrors: [{ sessionId: 'session-corrupt', reason: 'ledger JSON is invalid' }] }
-  const f = fixture(async action => action === 'cleanup-settings' ? { settings } : { groups: [], errors: [] })
-  await f.actions.refreshCleanup()
-  const dialog = f.render('CleanupSettings')({ open: true, t: translate, actions: f.actions })
-  assert.doesNotMatch(textOf(dialog), /session-corrupt|ledger JSON|cleanup.pending/)
-  const inventory = f.render('CleanupFileInventory', true)
-  inventory({ revision: 0, t: translate, actions: f.actions }); await flush()
-  const details = inventory({ revision: 0, t: translate, actions: f.actions })
-  assert.match(textOf(details), /session-corrupt/)
-  assert.match(textOf(details), /ledger JSON is invalid/)
-  assert.match(textOf(details), /cleanup.pending/)
-  assert.doesNotMatch(textOf(details), /cleanup.filesEmpty/)
-  assert.equal(nodes(details).find(node => textOf(node) === 'cleanup.retry'), undefined)
-})
 
-test('attachment cleanup defaults off independently of an enabled legacy setting', async () => {
-  const f = fixture(async () => ({ settings: { cleanupOnDelete: true, editable: true, pending: [] } }))
-  await f.actions.refreshCleanup()
-  assert.equal(f.state().cleanupSettings.cleanupOnDelete, true)
-  assert.equal(f.state().cleanupSettings.cleanupAttachmentsOnDelete, false)
-  assert.deepEqual(f.state().cleanupSettings.attachmentPending, [])
-  const dialog = f.render('CleanupSettings')({ open: true, t: translate, actions: f.actions })
-  const inputs = nodes(dialog).filter(node => node.type === 'input')
-  assert.deepEqual(inputs.map(input => input.props.checked), [true, false])
-})
 
-test('both checkbox callbacks save only their own setting and retain the acknowledged other value', async () => {
-  let settings = { cleanupOnDelete: true, cleanupAttachmentsOnDelete: false, editable: true, pending: [], attachmentPending: [] }
-  const f = fixture(async (_action, body) => ({ settings: settings = { ...settings, ...body } }))
-  await f.actions.refreshCleanup()
-  const render = f.render('CleanupSettings')
-  const checkbox = name => nodes(render({ open: true, t: translate, actions: f.actions }))
-    .find(node => node.props.name === name)
-  checkbox('cleanupAttachmentsOnDelete').props.onChange({ target: { checked: true } })
-  await flush()
-  assert.equal(f.state().cleanupSettings.cleanupOnDelete, true)
-  assert.equal(checkbox('cleanupAttachmentsOnDelete').props.checked, true)
-  checkbox('cleanupOnDelete').props.onChange({ target: { checked: false } })
-  await flush()
-  assert.equal(checkbox('cleanupOnDelete').props.checked, false)
-  assert.equal(f.state().cleanupSettings.cleanupAttachmentsOnDelete, true)
-  assert.deepEqual(f.requests, [
-    { action: 'cleanup-settings', body: undefined },
-    { action: 'cleanup-settings', body: { cleanupAttachmentsOnDelete: true } },
-    { action: 'cleanup-settings', body: { cleanupOnDelete: false } },
-  ])
-})
 
-test('failed attachment saves and missing acknowledgments cannot enable the new checkbox', async () => {
-  for (const respond of [async () => { throw new Error('configuration refused') },
-    async () => ({ settings: { cleanupOnDelete: true } })]) {
-    const f = fixture(respond)
-    f.set({ cleanupSettings: { cleanupOnDelete: true, cleanupAttachmentsOnDelete: false } })
-    await f.actions.saveAttachmentCleanup(true)
-    assert.equal(f.state().cleanupSettings.cleanupAttachmentsOnDelete, false)
-    assert.equal(f.state().cleanupSettings.cleanupOnDelete, true)
-    assert.equal(f.state().cleanupStatus, null)
-    assert.ok(f.state().cleanupError)
-    assert.equal(f.state().cleanupSaving, false)
-  }
-})
 
-test('neither enabled setting reintroduces file operations or inventories into settings', () => {
-  const f = fixture(async () => ({}))
-  for (const field of ['pending', 'pendingErrors', 'attachmentPending', 'attachmentPendingErrors']) {
-    for (const cleanupOnDelete of [false, true]) for (const cleanupAttachmentsOnDelete of [false, true]) {
-      f.set({ cleanupSettings: { cleanupOnDelete, cleanupAttachmentsOnDelete, editable: true,
-        [field]: [{ sessionId: 'hidden-pending', count: 1, reason: 'inventory unavailable' }] },
-        cleanupStatus: { key: 'cleanup.partial', details: [{ key: 'status.attachmentsFailed' }] }, cleanupError: 'file removal error' })
-      const dialog = f.render('CleanupSettings')({ open: true, t: translate, actions: f.actions })
-      assert.doesNotMatch(textOf(dialog), /hidden-pending|inventory unavailable|cleanup.partial|status.attachmentsFailed|file removal error/)
-      assert.equal(nodes(dialog).filter(node => node.type === 'input').length, 2)
-      assert.equal(nodes(dialog).filter(node => node.type === 'Button').length, 0)
-    }
-  }
-})
 
-test('upload inventory errors and cleanup results are visible only in file details', async () => {
-  const settings = { cleanupOnDelete: false, cleanupAttachmentsOnDelete: true, editable: true, pending: [], attachmentPending: [],
-    attachmentPendingErrors: [{ sessionId: 'session-upload', reason: 'candidate inventory unreadable' }] }
-  const f = fixture(async action => action === 'cleanup-settings' ? { settings } : { settings, results: [
-    { kind: 'attachments', removed: 0, bytes: 0, retained: 1, deferred: 0, failed: [{ reason: 'candidate inventory unreadable' }] },
-  ] })
-  await f.actions.refreshCleanup()
-  const props = { revision: 0, t: translate, actions: f.actions }
-  assert.match(textOf(f.render('CleanupFileInventory')(props)), /cleanup.attachmentPendingErrors.*session-upload.*candidate inventory unreadable/)
-  await f.actions.retryCleanup() // Legacy API remains covered, but no UI button invokes it.
-  const inventory = f.render('CleanupFileInventory')(props)
-  assert.match(textOf(inventory), /status.attachmentsFailed/)
-  assert.match(textOf(inventory), /candidate inventory unreadable/)
-  assert.doesNotMatch(textOf(f.render('CleanupSettings')({ open: true, t: translate, actions: f.actions })), /status.attachmentsFailed|candidate inventory unreadable/)
-})
 
-test('mixed retries total actual removals and treat referenced or deferred uploads as normal retention', async () => {
-  const f = fixture(async () => ({
-    settings: { cleanupOnDelete: true, cleanupAttachmentsOnDelete: true, pending: [], attachmentPending: [{ sessionId: 'a', count: 3 }] },
-    results: [
-      { removed: 2, bytes: 20, failed: [] },
-      { kind: 'attachments', removed: 3, bytes: 1024, retained: 2, deferred: 1, failed: [] },
-      { kind: 'attachments', removed: 1, bytes: 1024, retained: 1, deferred: 0, failed: [] },
-    ],
-  }))
-  await f.actions.retryCleanup()
-  assert.deepEqual(f.state().cleanupStatus, {
-    key: 'cleanup.done', params: { count: 6 }, details: [
-      { key: 'status.attachmentsCleaned', params: { count: 4, bytes: '2.0 KB' } },
-      { key: 'status.attachmentsRetained', params: { count: 3 } },
-      { key: 'status.attachmentsDeferred', params: { count: 1 } },
-    ],
-  })
-  const rendered = textOf(f.render('CleanupFileInventory')({ revision: 0, t: translate, actions: f.actions }))
-  assert.match(rendered, /status.attachmentsRetained/)
-  assert.match(rendered, /status.attachmentsDeferred/)
-  assert.doesNotMatch(rendered, /status.attachmentsFailed|cleanup.partial/)
-})
 
-test('retry groups three hot-start candidates into one restart notice without failure or usage claims', async () => {
-  const f = fixture(async () => ({
-    settings: { cleanupOnDelete: false, cleanupAttachmentsOnDelete: true, pending: [], attachmentPending: [{ sessionId: 'a', count: 3 }] },
-    results: [{ kind: 'attachments', removed: 0, bytes: 0, retained: 3, deferred: 3, restartRequired: 3, failed: [] }],
-  }))
-  await f.actions.retryCleanup()
-  assert.deepEqual(f.state().cleanupStatus, {
-    key: 'cleanup.done', params: { count: 0 }, details: [
-      { key: 'status.attachmentsRetained', params: { count: 3 } },
-      { key: 'status.attachmentsRestartRequired', params: { count: 3 } },
-    ],
-  })
-  assert.equal(f.state().cleanupSettings.attachmentPending[0].count, 3)
-  const rendered = textOf(f.render('CleanupFileInventory')({ revision: 0, t: translate, actions: f.actions }))
-  assert.equal((rendered.match(/status.attachmentsRestartRequired/g) ?? []).length, 1)
-  assert.doesNotMatch(rendered, /status.attachmentsDeferred|status.attachmentsFailed|cleanup.partial/)
-})
 
-test('retry separates startup protection from used copies and keeps real failures with deduplicated reasons', async () => {
-  const f = fixture(async () => ({
-    settings: { cleanupOnDelete: false, cleanupAttachmentsOnDelete: true, pending: [], attachmentPending: [] },
-    results: [
-      { kind: 'attachments', removed: 0, retained: 2, deferred: 2, restartRequired: 2, failed: [] },
-      { kind: 'attachments', removed: 0, retained: 1, deferred: 1, restartRequired: 1, failed: [] },
-      { kind: 'attachments', removed: 0, retained: 1, deferred: 1, failed: [] },
-      { kind: 'attachments', removed: 0, retained: 2, deferred: 0, failed: [{ id: 'bad-a', reason: 'upload changed' }, { id: 'bad-b', reason: 'upload changed' }] },
-    ],
-  }))
-  await f.actions.retryCleanup()
-  assert.deepEqual(f.state().cleanupStatus, {
-    key: 'cleanup.partial', params: { message: 'upload changed' }, details: [
-      { key: 'status.attachmentsRetained', params: { count: 6 } },
-      { key: 'status.attachmentsDeferred', params: { count: 1 } },
-      { key: 'status.attachmentsRestartRequired', params: { count: 3 } },
-      { key: 'status.attachmentsFailed', params: { count: 2, message: 'upload changed' } },
-    ],
-  })
-})
 
-test('mixed retry failures include reasons from both artifact kinds', async () => {
-  const f = fixture(async () => ({
-    settings: { cleanupOnDelete: true, cleanupAttachmentsOnDelete: true, pending: [], attachmentPending: [] },
-    results: [
-      { removed: 1, failed: [{ reason: 'temporary file changed' }] },
-      { kind: 'attachments', removed: 2, bytes: 22, retained: 0, deferred: 0, failed: [{ id: 'upload', reason: 'upload is unreadable' }] },
-    ],
-  }))
-  await f.actions.retryCleanup()
-  assert.equal(f.state().cleanupStatus.key, 'cleanup.partial')
-  assert.equal(f.state().cleanupStatus.params.message, 'temporary file changed; upload is unreadable')
-  assert.deepEqual(f.state().cleanupStatus.details.at(-1), {
-    key: 'status.attachmentsFailed', params: { count: 1, message: 'upload is unreadable' },
-  })
-})
 
-test('localized cleanup text explains independent policies and upload retention in both languages', () => {
-  const dictionary = locale => {
-    const match = source.match(new RegExp(`^const ${locale} = \\{[\\s\\S]*?^\\}`, 'm'))
-    assert.ok(match)
-    return new Script(`${match[0]}\n${locale}`).runInNewContext()
-  }
-  const zh = dictionary('zh')
-  const en = dictionary('en')
-  assert.match(zh['status.artifactsFailed'], /未确认/)
-  assert.doesNotMatch(zh['status.artifactsFailed'], /文件已保留/)
-  assert.match(en['status.artifactsFailed'], /unconfirmed/)
-  assert.doesNotMatch(en['status.artifactsFailed'], /files were kept/)
-  assert.equal(zh['footer.cleanup'], '清理设置')
-  assert.equal(en['footer.cleanup'], 'Cleanup settings')
-  assert.match(zh['cleanup.attachmentsDescription'], /不影响原件/)
-  assert.match(zh['cleanup.attachmentsDescription'], /仍被备份或其他会话引用的副本会保留/)
-  assert.match(zh['cleanup.attachmentsDescription'], /已登记的上传副本.*历史孤儿文件/)
-  assert.match(en['cleanup.attachmentsDescription'], /originals are unaffected/)
-  assert.match(en['cleanup.attachmentsDescription'], /backups or other sessions.*remain/)
-  assert.match(en['cleanup.attachmentsDescription'], /Only registered upload copies.*historical orphan files are not scanned/)
-  for (const key of ['cleanup.attachmentsDescription', 'status.attachmentsDeferred']) {
-    assert.match(zh[key], /Host 运行/)
-    assert.match(en[key], /this Host run/)
-  }
-  assert.match(zh['status.attachmentsRetained'], /原件不受影响.*正常保留.*不是清理失败/)
-  assert.match(en['status.attachmentsRetained'], /Originals are unaffected.*normal retention, not a cleanup failure/)
-  assert.doesNotMatch(zh['status.attachmentsRetained'], /回收失败|使用过/)
-  assert.doesNotMatch(en['status.attachmentsRetained'], /cleanup failed|were used/)
-  assert.match(zh['cleanup.attachmentsDescription'], /Host 完全重启后再试/)
-  assert.match(en['cleanup.attachmentsDescription'], /Host fully restarts/)
-  assert.match(zh['status.attachmentsDeferred'], /Host 完全退出并重新启动后可重试/)
-  assert.match(en['status.attachmentsDeferred'], /Host fully exits and restarts/)
-  assert.match(zh['status.attachmentsRestartRequired'], /观察器在 Web 服务启动后才启用.*单纯重试无效/)
-  assert.match(en['status.attachmentsRestartRequired'], /observer started after the Web service.*retrying alone will not help/)
-  assert.doesNotMatch(zh['status.attachmentsRestartRequired'], /使用过|回收失败/)
-  assert.doesNotMatch(en['status.attachmentsRestartRequired'], /were used|Cleanup failed/)
-  assert.match(zh['cleanup.default'], /独立/)
-  assert.match(en['cleanup.default'], /independently/)
-  for (const key of ['cleanup.artifactHint', 'cleanup.description', 'cleanup.attachmentsDescription', 'cleanup.default']) {
-    assert.match(zh[key], /仅用于重试待清理/)
-    assert.match(zh[key], /会话.*备份.*各自/)
-    assert.doesNotMatch(zh[key], /用于移除备份|移除备份和重试/)
-    assert.match(en[key], /only control.*pending cleanup retries/)
-    assert.match(en[key], /[Ss]ession.*backup.*(own confirmation|own confirmations)/)
-    assert.doesNotMatch(en[key], /when removing backups/)
-  }
-  for (const key of ['cleanup.enabled', 'cleanup.attachmentsEnabled']) {
-    assert.match(zh[key], /重试清理/)
-    assert.doesNotMatch(zh[key], /移除备份/)
-    assert.match(en[key], /cleanup retries/)
-    assert.doesNotMatch(en[key], /removing backups/)
-  }
-  assert.deepEqual(['session', 'generated', 'attachments', 'all'].map(scope => zh[`backupDeleteScope.${scope}`]), [
-    '仅备份', '备份及生成内容', '备份及上传附件', '备份、上传附件及生成内容',
-  ])
-  assert.equal(zh['dialog.backups.removeDescription'], '备份及其中快照将永久删除。')
-  assert.equal(en['dialog.backups.removeDescription'], 'Permanently deletes the backup and its snapshots.')
-  for (const locale of [zh, en]) for (const scope of ['session', 'generated', 'attachments', 'all']) {
-    assert.ok(locale[`backupDeleteScope.${scope}`])
-    assert.ok(locale[`backupDeleteScope.${scope}Desc`])
-  }
-  assert.match(zh['backupDeleteScope.sessionDesc'], /只删除备份及快照.*不处理关联文件/)
-  assert.match(zh['backupDeleteScope.generatedDesc'], /生成文件和登记对象.*被引用、已变更或不安全.*保留/)
-  assert.match(zh['backupDeleteScope.attachmentsDesc'], /上传副本.*原件.*被引用副本会保留/)
-  assert.match(zh['backupDeleteScope.allDesc'], /生成内容和上传副本.*被引用、已变更或不安全.*保留.*不删原件/)
-  assert.match(en['backupDeleteScope.sessionDesc'], /Deletes only the backup and snapshots.*associated files are untouched/)
-  assert.match(en['backupDeleteScope.generatedDesc'], /generated files and registered objects.*referenced, changed, or unsafe.*remain/)
-  assert.match(en['backupDeleteScope.attachmentsDesc'], /upload copies.*originals stay untouched.*referenced copies remain/)
-  assert.match(en['backupDeleteScope.allDesc'], /generated content and upload copies.*referenced, changed, or unsafe.*remain.*Originals stay untouched/)
-  assert.match(zh['backupFiles.unavailable'], /旧备份无文件清单.*无法判断关联文件.*仍会删除备份及快照/)
-  assert.match(en['backupFiles.unavailable'], /older backup has no file list.*associated files are unknown.*still be deleted/)
-  for (const locale of [zh, en]) {
-    assert.match(locale['cleanup.filesScope'], /deliverables\/presented/)
-    assert.match(locale['cleanup.filesScope'], /shell/)
-    assert.ok(locale['cleanup.fileKind.delivered'])
-    assert.ok(locale['cleanup.deliveredHint'])
-    assert.ok(locale['cleanup.fileStatus.external'])
-  }
-  for (const key of ['cleanup.artifactHint', 'cleanup.description', 'cleanup.filesScope', 'cleanup.removePreviewDescription']) {
-    assert.match(zh[key], /删除源文件后备份内副本仍保留，恢复会话时还原；删除备份才移除该备份副本/)
-    assert.match(en[key], /Deleting a source file keeps its backup copy for session restoration; deleting that backup removes its copy/)
-    assert.doesNotMatch(zh[key], /原件只读，不纳入清理|实体交付原件不受影响|无法通过会话备份恢复/)
-    assert.doesNotMatch(en[key], /Originals are read-only and excluded|delivered originals are unaffected|cannot be restored/)
-  }
-  assert.match(zh['cleanup.description'], /生成内容包括.*可验证原生创建记录.*归属空文件夹/)
-  assert.match(en['cleanup.description'], /Generated content includes.*verified native creation records.*owned empty folders/)
-  assert.match(zh['cleanup.description'], /预存文件夹.*无归属证据的工作区内容.*上传原件不受影响/)
-  assert.match(en['cleanup.description'], /Pre-existing folders.*workspace content without ownership evidence.*upload originals are unaffected/)
-  assert.match(zh['cleanup.filesScope'], /已备份.*可勾选删除.*未备份、已变更或不安全.*只读.*不扫描工作区.*缺少交付记录/)
-  assert.match(en['cleanup.filesScope'], /Backed-up.*can be selected.*unbacked, changed, or unsafe.*read-only.*not scanned.*without delivery records/)
-  for (const locale of [zh, en]) for (const status of ['backed-up', 'backup-only', 'changed', 'external']) {
-    assert.ok(locale[`cleanup.fileStatus.${status}`])
-  }
-  assert.match(zh['cleanup.fileStatus.external'], /未备份.*只读查看.*不自动删除/)
-  assert.match(en['cleanup.fileStatus.external'], /Unbacked.*read-only.*never automatically deleted/)
-  assert.doesNotMatch(zh['cleanup.deliveredHint'], /备份/, 'The shared read-only hint must also fit unbacked files and uploaded copies')
-  assert.doesNotMatch(en['cleanup.deliveredHint'], /backup/i, 'The shared read-only hint must not imply that every protected row has a backup')
-  assert.doesNotMatch(zh['cleanup.removePreviewScopeAll'], /不含交付原件/)
-  assert.doesNotMatch(en['cleanup.removePreviewScopeAll'], /excluding delivered originals/)
-  assert.doesNotMatch(zh['cleanup.removeAcknowledge'], /不可恢复/)
-  assert.doesNotMatch(en['cleanup.removeAcknowledge'], /irreversible/)
-})
+
 
 test('status and error components render raw warnings and translated progress details', () => {
   const f = fixture(async () => ({}))
   const details = ['cleanup marker warning', {
-    key: 'status.batchDeleteProgress', params: { deleted: 2, active: 1, pending: 1, files: 3 },
+    key: 'status.batchDeleteProgress', params: { deleted: 2, active: 1 },
   }]
   f.set({
-    status: { key: 'status.deletedCleanupPending', details },
+    status: { key: 'status.deletedWithSkipped', details },
     error: { key: 'error.deleteFailed', params: { message: 'backup failed' }, details },
   })
   const footer = f.render('FooterActions')({ t: translate, actions: f.actions })
@@ -889,7 +1108,6 @@ test('status and error components render raw warnings and translated progress de
     assert.match(rendered, /status.batchDeleteProgress/)
     assert.match(rendered, /"deleted":2/)
     assert.match(rendered, /"active":1/)
-    assert.match(rendered, /"pending":1/)
   }
 })
 
@@ -905,14 +1123,114 @@ test('unsafe historical backups show the actual warning and disable restore', ()
   const metadata = nodes(row).find(node => node.props.className === 'dshsb-backup-metadata')
   const warningNotice = nodes(row).find(node => node.props.className === 'dshsb-itemWarn')
   const notRestorableNotice = nodes(row).find(node => textOf(node) === 'dialog.backups.notRestorable')
-  assert.ok(metadata)
+  assert.equal(metadata, undefined, 'internal backup metadata is omitted')
   assert.ok(warningNotice)
   assert.ok(notRestorableNotice)
-  assert.equal(nodes(metadata).includes(warningNotice), false, 'warnings remain visible without opening backup details')
-  assert.equal(nodes(metadata).includes(notRestorableNotice), false, 'the restore restriction remains visible without opening backup details')
   const restore = nodes(row).find(node => node.props.key === 'restore')
   assert.equal(restore.props.disabled, true)
   assert.equal(restore.props.title, warning)
+})
+
+test('each backup keeps its full directory visible before the file list is expanded', () => {
+  const f = fixture(async () => assert.fail('showing the backup location is read-only'))
+  const backup = {
+    path: '/fixture/备份目录 with spaces/sessions/session-a/20261207-050000-long-snapshot-name',
+    title: 'Backup with a full path',
+  }
+  for (const locale of ['zh', 'en']) {
+    const row = f.render('BackupRow')({ backup, pending: false, t: translationFor(locale), actions: f.actions })
+    const location = nodes(row).find(node => node.props.className === 'dshsb-backup-location')
+    assert.ok(location, 'the record itself shows where this exact snapshot is stored')
+    assert.deepEqual(nodes(location).filter(node => node.type === 'code').map(textOf), [backup.path])
+    assert.equal(nodes(row).find(node => node.props.className === 'dshsb-files-toggle').props['aria-expanded'], false)
+  }
+  assert.deepEqual(f.requests, [])
+})
+
+test('each backup expands its own file list lazily and reopening unchanged details reuses the cached manifest', async () => {
+  const first = { path: 'session-a/first', title: 'First backup', createdAt: '2026-12-04T01:00:00Z', bytes: 20 }
+  const second = { path: 'session-a/second', title: 'Second backup', createdAt: '2026-12-04T02:00:00Z', bytes: 30 }
+  const firstContents = backupContentsWith([{ ...backupItem('generated'), names: ['first-report.txt'] }])
+  const secondContents = backupContentsWith([{ ...backupItem('attachments'), names: ['second-upload.txt'] }])
+  const f = fixture(async (action, body) => {
+    assert.equal(action, 'contents', 'ordinary browsing must only read the requested snapshot')
+    return { contents: body.path === first.path ? firstContents : secondContents }
+  })
+  f.store.openDialog('backups')
+  f.set({ backups: [first, second] })
+  const renderFirst = f.render('BackupRow', true, 'first-row')
+  const renderSecond = f.render('BackupRow', true, 'second-row')
+  const firstProps = { backup: first, pending: false, t: translate, actions: f.actions }
+  const secondProps = { ...firstProps, backup: second }
+  const toggle = tree => nodes(tree).find(node => node.props.className === 'dshsb-files-toggle')
+  const list = tree => nodes(tree).find(node => node.type?.name === 'BackupContents')
+  let firstRow = renderFirst(firstProps)
+  let secondRow = renderSecond(secondProps)
+  assert.equal(toggle(firstRow).props['aria-expanded'], false)
+  assert.equal(toggle(secondRow).props['aria-expanded'], false)
+  assert.equal(list(firstRow), undefined)
+  assert.equal(list(secondRow), undefined)
+  assert.deepEqual(f.requests, [], 'opening the backup manager does not read every manifest')
+
+  toggle(firstRow).props.onClick()
+  renderFirst(firstProps)
+  await flush()
+  firstRow = renderFirst(firstProps)
+  secondRow = renderSecond(secondProps)
+  assert.deepEqual(f.requests, [{ action: 'contents', body: { path: first.path } }])
+  assert.equal(toggle(secondRow).props['aria-expanded'], false, 'another snapshot of the same session stays folded')
+  assert.equal(list(firstRow).props.mode, 'browse')
+  assert.deepEqual(plain(list(firstRow).props.contents.data), firstContents)
+  assert.ok(nodes(firstRow).some(node => node.props.id === toggle(firstRow).props['aria-controls']))
+
+  toggle(secondRow).props.onClick()
+  renderSecond(secondProps)
+  await flush()
+  secondRow = renderSecond(secondProps)
+  assert.deepEqual(plain(list(secondRow).props.contents.data), secondContents)
+  assert.notEqual(toggle(firstRow).props['aria-controls'], toggle(secondRow).props['aria-controls'])
+  toggle(firstRow).props.onClick()
+  firstRow = renderFirst(firstProps)
+  assert.equal(list(firstRow), undefined)
+  toggle(firstRow).props.onClick()
+  renderFirst(firstProps)
+  await flush()
+  firstRow = renderFirst(firstProps)
+  assert.deepEqual(plain(list(firstRow).props.contents.data), firstContents)
+  assert.deepEqual(f.requests.map(request => request.body.path), [first.path, second.path], 'unchanged reopen neither rereads nor mutates a snapshot')
+  assert.equal(f.state().removePending, null)
+  assert.equal(f.state().cleanupRemovalPlan, null)
+})
+
+test('an open backup file list refreshes only when the backup version changes', async () => {
+  let backup = { path: 'session-version/backup', sessionId: 'session-version', title: 'Backup', createdAt: '2026-12-04T01:00:00Z', bytes: 20, files: 1 }
+  let contents = backupContentsWith([{ ...backupItem('generated'), names: ['before.txt'] }])
+  const f = fixture(async action => action === 'list' ? { backups: [{ ...backup }] } : { contents })
+  f.store.openDialog('backups')
+  f.set({ backups: [backup] })
+  const render = f.render('BackupRow', true)
+  const props = () => ({ backup: f.state().backups[0], pending: false, t: translate, actions: f.actions })
+  const toggle = tree => nodes(tree).find(node => node.props.className === 'dshsb-files-toggle')
+  toggle(render(props())).props.onClick()
+  render(props())
+  await flush()
+  assert.equal(f.requests.filter(request => request.action === 'contents').length, 1)
+  await f.actions.refreshBackups()
+  render(props())
+  await flush()
+  assert.equal(f.requests.filter(request => request.action === 'contents').length, 1, 'a new list object with the same backup identity reuses the saved details')
+
+  backup = { ...backup, createdAt: '2026-12-04T03:00:00Z', bytes: 40 }
+  contents = backupContentsWith([{ ...backupItem('generated'), names: ['after.txt'] }])
+  await f.actions.refreshBackups()
+  render(props())
+  await flush()
+  const changed = render(props())
+  assert.equal(toggle(changed).props['aria-expanded'], true, 'refresh preserves the user\'s open list')
+  assert.equal(f.requests.filter(request => request.action === 'contents').length, 2)
+  const list = nodes(changed).find(node => node.type?.name === 'BackupContents')
+  assert.deepEqual(plain(list.props.contents.data), contents)
+  assert.ok(f.requests.every(request => ['list', 'contents'].includes(request.action)))
 })
 
 test('backup delete opens an explained two-checkbox confirmation and cancellation requests no deletion', async () => {
@@ -961,8 +1279,8 @@ test('backup delete opens an explained two-checkbox confirmation and cancellatio
 test('backup confirmation sends the selected scope for all four checkbox combinations', async () => {
   for (const deletionScope of ['session', 'generated', 'attachments', 'all']) {
     const backup = { path: `session-${deletionScope}/backup`, title: 'Backup' }
-    const f = fixture(async action => action === 'contents' ? { contents: sampleBackupContents }
-      : action === 'remove' ? { removed: { deletionScope } } : { backups: [] })
+    const f = fixture(async (action, body) => action === 'contents' ? { contents: sampleBackupContents }
+      : action === 'remove' ? { removed: { path: body.path, deletionScope } } : { backups: [] })
     f.set({ backups: [backup] })
     const render = f.render('BackupRow')
     const row = () => render({ backup, pending: f.state().removePending === backup.path, t: translate, actions: f.actions })
@@ -1004,8 +1322,11 @@ test('backup file rows change cleanup and retention labels for each selected sco
   for (const [scope, labels] of Object.entries(expected)) {
     const tree = render({ contents: data, backup: { path: 'session-a/backup' }, scope, t: translate, actions: f.actions })
     const rows = nodes(tree).filter(node => node.props.className === 'dshsb-backup-file')
-    assert.deepEqual(rows.map(row => textOf(row.children[1])), labels.map(key => `${key} {}`), scope)
-   }
+    assert.deepEqual(sampleBackupContents.items.map(item => {
+      const row = rows.find(candidate => textOf(candidate).includes(item.names[0]))
+      return textOf(nodes(row).find(node => node.props.className === 'dshsb-backup-file-status'))
+    }), labels.map(key => `${key} {}`), scope)
+  }
   const skipped = { ...sampleBackupContents, items: [
     ...sampleBackupContents.items,
     { id: 'generated:skipped', category: 'generated', kind: 'file', names: ['unsafe.dat'], bytes: 0, included: false },
@@ -1022,13 +1343,397 @@ test('backup file rows change cleanup and retention labels for each selected sco
   assert.doesNotMatch(textOf(oldTree), /backupFiles.empty/)
 })
 
+test('browsing one backup shows its recorded files without implying verification or source-file cleanup', () => {
+  const f = fixture(async () => { assert.fail('rendering the recorded file list cannot change files') })
+  const render = f.render('BackupContents')
+  const data = backupContentsWith([
+    { ...backupItem('generated'), names: ['empty.txt'], bytes: 0 },
+    { ...backupItem('attachments', false), names: ['skipped-upload.txt'] },
+  ])
+  for (const locale of ['zh', 'en']) {
+    const t = translationFor(locale)
+    const tree = render({ contents: { loading: false, error: null, data }, backup: { path: 'session-browse/backup' }, mode: 'browse', scope: 'all', t, actions: f.actions })
+    const rows = nodes(tree).filter(node => node.props.className === 'dshsb-backup-file')
+    assert.equal(rows.length, 2)
+    const included = rows.find(row => textOf(row).includes('empty.txt'))
+    const excluded = rows.find(row => textOf(row).includes('skipped-upload.txt'))
+    assert.match(textOf(included), /empty\.txt.*0 B/)
+    assert.equal(nodes(included).some(node => node.props.className === 'dshsb-backup-file-status'), false, 'ordinary captured rows do not repeat their successful inclusion state')
+    assert.match(textOf(excluded), new RegExp(t('backupFiles.excluded')))
+    assert.ok(rows.every(row => row.props['data-cleanup'] !== 'attempt'))
+    for (const key of ['backupFiles.tryClean', 'backupFiles.retain', 'backupFiles.notIncluded', 'verification.check.healthy']) {
+      assert.equal(textOf(tree).includes(t(key)), false, 'a manifest listing is not an integrity check or deletion preview')
+    }
+    assert.equal(nodes(tree).some(node => node.type === 'input'), false, 'snapshot rows do not authorize individual source deletion')
+  }
+  assert.deepEqual(f.requests, [])
+})
+
+test('backup browsing separates uploads from generated sources without losing same-name or unknown files', () => {
+  const f = fixture(async () => assert.fail('grouping must only render the recorded manifest'))
+  const render = f.render('BackupContents')
+  const items = ['generated', 'artifacts', 'attachments', 'future-source'].map(category => ({
+    ...backupItem(category), id: 'shared-id', names: ['same-name.txt'],
+    kind: category === 'attachments' ? 'artifact' : 'image', openable: true, itemToken: `${category}-token`,
+  }))
+  const data = backupContentsWith(items, { counts: { generated: 1, artifacts: 1, attachments: 1, 'future-source': 1 }, desktop: { available: true } })
+  const tree = render({ contents: { data }, backup: { path: 'session-groups/backup' }, mode: 'browse', t: translationFor('zh'), actions: f.actions })
+  const groups = nodes(tree).filter(node => node.props['data-file-group'])
+  assert.deepEqual(groups.map(node => node.props['data-file-group']), ['attachments', 'generated', 'other'])
+  assert.deepEqual(groups.map(group => textOf(nodes(group).find(node => node.type === 'h5')).replace(/\s+/g, ' ')), ['上传文件 · 1', '生成文件 · 2', '其他文件 · 1'])
+  assert.deepEqual(groups.map(group => nodes(group).filter(node => node.props.className === 'dshsb-backup-file').length), [1, 2, 1])
+  const rows = nodes(tree).filter(node => node.props.className === 'dshsb-backup-file')
+  assert.equal(new Set(rows.map(row => row.props.key)).size, items.length, 'same IDs from different sources remain separate rows')
+  const controls = nodes(tree).filter(node => node.type === f.context.BackupFileActions)
+  assert.equal(controls.length, items.length)
+  for (const item of items) assert.equal(controls.find(node => node.props.item.itemToken === item.itemToken).props.item, item)
+  assert.equal(textOf(tree).split('仅 DSH 保存的副本，不含本机原件。').length - 1, 1)
+  assert.doesNotMatch(textOf(tree), /已收录|登记对象/)
+  assert.deepEqual(f.requests, [])
+})
+
+test('backup file lists preserve full recorded originals and archive locations without inventing upload originals', () => {
+  const f = fixture(async () => assert.fail('displaying recorded paths must not open or mutate files'))
+  const backup = { path: '/fixture/backups/session-paths/snapshot' }
+  const original = '/fixture/工作区 with spaces/nested/final report.txt'
+  const secondOriginal = '/fixture/工作区 with spaces/another/final report.txt'
+  const items = [
+    { ...backupItem('generated'), names: ['final report.txt'], sourcePaths: [original, secondOriginal], backupPath: `${backup.path}/.generated-files/report-payload` },
+    { ...backupItem('generated', true, 'directory'), id: 'generated:2', names: ['generated directory'], sourcePaths: ['/fixture/工作区 with spaces/generated directory'] },
+    { ...backupItem('generated', false), id: 'generated:3', names: ['missing.txt'], sourcePaths: ['/fixture/工作区 with spaces/missing.txt'] },
+    { ...backupItem('attachments'), names: ['upload.txt'], sourcePaths: [], backupPath: `${backup.path}/.attachment-files/upload-payload` },
+  ]
+  const data = backupContentsWith(items)
+  const render = f.render('BackupContents')
+  for (const mode of ['browse', 'removal']) {
+    for (const locale of ['zh', 'en']) {
+      const tree = render({ contents: { data }, backup, mode, scope: 'all', t: translationFor(locale), actions: f.actions })
+      const rows = nodes(tree).filter(node => node.props.className === 'dshsb-backup-file')
+      for (const item of items) {
+        const row = rows.find(node => node.props.key === `${item.category}:${item.id}`)
+        assert.ok(row)
+        const paths = nodes(row).filter(node => node.props.className === 'dshsb-backup-file-path')
+        const actual = paths.flatMap(path => nodes(path).filter(node => node.type === 'code').map(textOf))
+        assert.deepEqual(actual, [...item.sourcePaths, ...(item.backupPath ? [item.backupPath] : [])], 'every full recorded path remains selectable text, including excluded files and directories')
+        if (item.sourcePaths.length > 0 && item.backupPath) {
+          assert.notEqual(textOf(paths[0]).replace(original, '').trim(), textOf(paths.at(-1)).replace(item.backupPath, '').trim(), 'original and archive locations have distinct labels')
+        }
+        if (item.category === 'attachments') assert.equal(paths.length, 1, 'an archived upload does not imply a known local original')
+      }
+    }
+  }
+  assert.deepEqual(f.requests, [])
+})
+
+test('backup groups hide known empties and preserve unknown or truncated counts', () => {
+  const f = fixture(async () => ({}))
+  const render = f.render('BackupContents')
+  const props = { backup: { path: 'session-groups/backup' }, mode: 'browse', t: translate, actions: f.actions }
+  const groupsOf = data => nodes(render({ ...props, contents: { data } })).filter(node => node.props['data-file-group'])
+  for (const category of ['attachments', 'generated', 'artifacts']) {
+    const groups = groupsOf(backupContentsWith([backupItem(category)]))
+    assert.deepEqual(groups.map(node => node.props['data-file-group']), [category === 'attachments' ? 'attachments' : 'generated'])
+  }
+  const partial = backupContentsWith([], { declared: { generated: true, artifacts: false, attachments: true } })
+  const uncertain = groupsOf(partial)
+  assert.deepEqual(uncertain.map(node => node.props['data-file-group']), ['generated'])
+  assert.match(textOf(uncertain[0]), /backupFiles.unknown/)
+  assert.doesNotMatch(textOf(nodes(uncertain[0]).find(node => node.type === 'h5')), /· 0/)
+  const data = backupContentsWith([backupItem('generated')], { truncated: true, counts: { generated: 700, artifacts: 2, attachments: 4 } })
+  const tree = render({ ...props, contents: { data } })
+  const groups = nodes(tree).filter(node => node.props['data-file-group'])
+  assert.deepEqual(groups.map(group => textOf(nodes(group).find(node => node.type === 'h5')).replace(/\s+/g, ' ')), ['backupFiles.group.attachments {} · 4', 'backupFiles.group.generated {} · 702'])
+  assert.match(textOf(groups[0]), /backupFiles.categoryTruncated.*"count":4/)
+  assert.match(textOf(tree), /backupFiles.truncated.*"count":706.*"shown":1/)
+  assert.doesNotMatch(textOf(tree), /backupFiles.sessionOnly/)
+})
+
+test('browse mode distinguishes a session-only backup, unavailable legacy lists and retriable read errors', async () => {
+  const backup = { path: 'session-browse/backup' }
+  const f = fixture(async action => {
+    assert.equal(action, 'contents')
+    return { contents: backupContentsWith() }
+  })
+  const render = f.render('BackupContents')
+  const props = { backup, mode: 'browse', scope: 'all', t: translate, actions: f.actions }
+  const empty = render({ ...props, contents: { loading: false, error: null, data: backupContentsWith() } })
+  assert.match(textOf(empty), /backupFiles.sessionOnly/)
+  assert.doesNotMatch(textOf(empty), /backupFiles\.group\./, 'empty categories do not create repeated empty headings')
+  const legacy = render({ ...props, contents: { loading: false, error: null, data: { ...backupContentsWith(), available: false } } })
+  assert.match(textOf(legacy), /backupFiles.browseUnavailable/)
+  assert.doesNotMatch(textOf(legacy), /backupFiles\.unavailable /, 'ordinary browsing does not mention deleting a backup')
+  const failure = render({ ...props, contents: { loading: false, error: 'fixture read error', data: null } })
+  assert.match(textOf(failure), /backupFiles.browseLoadFailed.*fixture read error/)
+  nodes(failure).find(node => node.props.key === 'retry').props.onClick()
+  await flush()
+  assert.deepEqual(f.requests, [{ action: 'contents', body: { path: backup.path } }], 'retry only reads this backup')
+})
+
+test('backup file opening sends the exact backup and item token without querying current-session files', async () => {
+  const f = fixture(async action => {
+    assert.equal(action, 'backup-file-action')
+    return { opened: true }
+  })
+  const first = { path: '/fixture/backups/session-a/first', itemId: 'generated:1', itemToken: 'first-item-token' }
+  const second = { path: '/fixture/backups/session-a/second', itemId: 'generated:1', itemToken: 'second-item-token' }
+  assert.equal((await f.actions.backupFileAction(first, 'open')).opened, true)
+  assert.equal((await f.actions.backupFileAction(second, 'open')).opened, true)
+  assert.deepEqual(f.requests, [
+    { action: 'backup-file-action', body: { ...first, action: 'open' } },
+    { action: 'backup-file-action', body: { ...second, action: 'open' } },
+  ], 'different backups of the same session must not share a file reference')
+})
+
+test('backup browsing mounts direct open controls only for captured files supported by this Host', () => {
+  const f = fixture(async () => { throw new Error('Rendering a file list must not query anything') })
+  const backup = { path: '/fixture/backups/session-a/first' }
+  const good = [
+    { ...backupItem('generated'), bytes: 0, openable: true, itemToken: 'generated-token' },
+    { ...backupItem('artifacts', true, 'artifact'), openable: true, itemToken: 'artifact-token' },
+    { ...backupItem('attachments', true, 'image'), openable: true, itemToken: 'attachment-token' },
+  ]
+  const unavailable = [
+    { ...backupItem('generated', false), id: 'generated:2', openable: true, itemToken: 'skipped-token' },
+    { ...backupItem('generated', true, 'directory'), id: 'generated:3', openable: true, itemToken: 'directory-token' },
+    { ...backupItem('generated'), id: 'generated:4', openable: false, itemToken: 'closed-token' },
+    { ...backupItem('generated'), id: 'generated:5', openable: true },
+    { ...backupItem('generated'), id: 'generated:6', openable: true, itemToken: '' },
+    { ...backupItem('generated'), id: '', openable: true, itemToken: 'empty-id-token' },
+  ]
+  const data = backupContentsWith([...good, ...unavailable], { desktop: { available: true, fileManager: 'finder' } })
+  const render = f.render('BackupContents')
+  const props = { backup, mode: 'browse', scope: 'all', t: translate, actions: f.actions }
+  const browse = render({ ...props, contents: { data } })
+  const controls = nodes(browse).filter(node => node.type === f.context.BackupFileActions)
+  assert.equal(controls.length, 3)
+  assert.deepEqual(controls.map(node => node.props.item.itemToken).sort(), good.map(item => item.itemToken).sort())
+  for (const item of good) assert.equal(controls.find(node => node.props.item.itemToken === item.itemToken).props.item, item)
+  assert.ok(controls.every(node => node.props.backup === backup && node.props.desktop === data.desktop))
+  assert.match(textOf(browse), /generated.txt.*0 B/, 'empty files remain eligible for opening')
+  for (const desktop of [undefined, { available: false }]) {
+    const tree = render({ ...props, contents: { data: { ...data, desktop } } })
+    assert.equal(nodes(tree).some(node => node.type === f.context.BackupFileActions), false)
+  }
+  const removal = render({ ...props, mode: 'removal', contents: { data } })
+  assert.equal(nodes(removal).some(node => node.type === f.context.BackupFileActions), false, 'deletion confirmation is not a file-opening gesture')
+  assert.deepEqual(f.requests, [])
+})
+
+test('one direct open click opens its backup file and reports only an acknowledged success', async () => {
+  const f = fixture(async action => {
+    assert.equal(action, 'backup-file-action')
+    return { opened: true }
+  })
+  const backup = { path: '/fixture/backups/session-a/first' }
+  const item = { ...backupItem('generated'), openable: true, itemToken: 'report-token' }
+  f.set({ backups: [backup] })
+  const render = f.render('BackupFileActions', true)
+  const props = { backup, item, desktop: { available: true }, t: translate, actions: f.actions }
+  let tree = render(props)
+  const open = nodes(tree).find(node => node.props.key === 'open')
+  assert.ok(open, 'opening is immediately available without expanding another menu')
+  assert.match(textOf(open), /backupFiles.open/)
+  assert.match(open.props['aria-label'], /backupFiles.openLabel.*generated.txt/)
+  assert.equal(open.props.disabled, false)
+  assert.deepEqual(f.requests, [])
+  open.props.onClick()
+  await flush()
+  tree = render(props)
+  assert.deepEqual(f.requests, [{ action: 'backup-file-action', body: {
+    path: backup.path, itemId: item.id, itemToken: item.itemToken, action: 'open',
+  } }])
+  assert.match(textOf(tree), /backupFiles.opened/)
+  assert.ok(nodes(tree).some(node => node.props.role === 'status'))
+  assert.equal(nodes(tree).some(node => node.props.role === 'alert'), false)
+})
+
+test('backup Finder controls reveal the exact snapshot item and use the Host file manager label', async () => {
+  for (const locale of ['zh', 'en']) {
+    for (const fileManager of ['finder', 'explorer']) {
+      const f = fixture(async action => {
+        assert.equal(action, 'backup-file-action')
+        return { opened: true }
+      })
+      const backup = { path: '/fixture/backups/session-finder/exact-snapshot' }
+      const item = { ...backupItem('generated'), openable: true, itemToken: 'finder-item-token', backupPath: `${backup.path}/.generated-files/report` }
+      f.set({ backups: [backup] })
+      const t = translationFor(locale)
+      const render = f.render('BackupFileActions', true)
+      const props = { backup, item, desktop: { available: true, fileManager }, t, actions: f.actions }
+      let tree = render(props)
+      const reveal = nodes(tree).find(node => node.props.key === 'reveal')
+      assert.ok(reveal, 'the Finder action belongs directly to this backup file')
+      assert.equal(textOf(reveal), t(fileManager === 'finder' ? 'cleanup.openFinder' : 'cleanup.openReveal'))
+      assert.equal(reveal.props.disabled, false)
+      assert.ok(nodes(tree).some(node => node.props.key === 'open'), 'default application opening remains available')
+      assert.deepEqual(f.requests, [])
+      reveal.props.onClick()
+      await flush()
+      tree = render(props)
+      assert.deepEqual(f.requests, [{ action: 'backup-file-action', body: {
+        path: backup.path, itemId: item.id, itemToken: item.itemToken, action: 'reveal',
+      } }])
+      assert.match(textOf(nodes(tree).find(node => node.props.role === 'status')), new RegExp(t('cleanup.revealed')))
+      assert.equal(nodes(tree).some(node => node.props.role === 'alert'), false)
+    }
+  }
+})
+
+test('older Host contents retain default opening without offering an unconfirmed archive location', async () => {
+  for (const backupPath of [undefined, '', null, 42]) {
+    const f = fixture(async (action, body) => {
+      assert.equal(action, 'backup-file-action')
+      assert.equal(body.action, 'open', 'legacy metadata cannot authorize an archive reveal')
+      return { opened: true }
+    })
+    const backup = { path: '/fixture/backups/session-legacy/exact-snapshot' }
+    const item = { ...backupItem('generated'), openable: true, itemToken: 'legacy-item-token', backupPath }
+    f.set({ backups: [backup] })
+    const render = f.render('BackupFileActions', true)
+    const props = { backup, item, desktop: { available: true, fileManager: 'finder' }, t: translate, actions: f.actions }
+    const tree = render(props)
+    assert.equal(nodes(tree).some(node => node.props.key === 'reveal'), false, 'only a Host-confirmed archive path enables the new Finder action')
+    const open = nodes(tree).find(node => node.props.key === 'open')
+    assert.ok(open)
+    assert.equal(open.props.disabled, false)
+    open.props.onClick()
+    await flush()
+    assert.deepEqual(f.requests, [{ action: 'backup-file-action', body: {
+      path: backup.path, itemId: item.id, itemToken: item.itemToken, action: 'open',
+    } }])
+    assert.match(textOf(render(props)), /backupFiles.opened/)
+  }
+})
+
+test('failed and unacknowledged Finder reveals do not claim a location and remain retryable', async () => {
+  let attempts = 0
+  const f = fixture(async (action, body) => {
+    assert.equal(action, 'backup-file-action')
+    assert.equal(body.action, 'reveal')
+    if (++attempts === 1) throw new Error('Archived file is missing')
+    return { opened: attempts > 2 }
+  })
+  const backup = { path: '/fixture/backups/session-finder/exact-snapshot' }
+  const item = { ...backupItem('attachments'), openable: true, itemToken: 'upload-token', backupPath: `${backup.path}/.attachment-files/upload` }
+  f.set({ backups: [backup] })
+  const render = f.render('BackupFileActions', true)
+  const props = { backup, item, desktop: { available: true, fileManager: 'finder' }, t: translate, actions: f.actions }
+  let tree = render(props)
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    nodes(tree).find(node => node.props.key === 'reveal').props.onClick()
+    await flush()
+    tree = render(props)
+    assert.equal(nodes(tree).find(node => node.props.key === 'reveal').props.disabled, false)
+    if (attempt < 3) {
+      assert.ok(nodes(tree).some(node => node.props.role === 'alert'))
+      assert.equal(nodes(tree).some(node => node.props.role === 'status'), false)
+      if (attempt === 1) assert.match(textOf(tree), /Archived file is missing/)
+    } else {
+      assert.match(textOf(tree), /cleanup.revealed/)
+      assert.equal(nodes(tree).some(node => node.props.role === 'alert'), false)
+    }
+  }
+})
+
+test('pending Finder reveals block both file actions and stale callbacks recheck backup mutation state', async () => {
+  let finish
+  const response = new Promise(resolve => { finish = resolve })
+  const f = fixture(async () => response)
+  const backup = { path: '/fixture/backups/session-finder/exact-snapshot' }
+  const item = { ...backupItem('generated'), openable: true, itemToken: 'report-token', backupPath: `${backup.path}/.generated-files/report` }
+  f.set({ backups: [backup] })
+  const render = f.render('BackupFileActions', true)
+  const props = { backup, item, desktop: { available: true, fileManager: 'finder' }, t: translate, actions: f.actions }
+  const initial = render(props)
+  const staleReveal = nodes(initial).find(node => node.props.key === 'reveal')
+  const staleOpen = nodes(initial).find(node => node.props.key === 'open')
+  staleReveal.props.onClick()
+  staleOpen.props.onClick()
+  staleReveal.props.onClick()
+  let tree = render(props)
+  assert.equal(f.requests.length, 1, 'open and reveal share the same in-flight action guard')
+  for (const key of ['open', 'reveal']) assert.equal(nodes(tree).find(node => node.props.key === key).props.disabled, true)
+  finish({ opened: true })
+  await flush()
+  tree = render(props)
+  const currentReveal = nodes(tree).find(node => node.props.key === 'reveal')
+  const currentOpen = nodes(tree).find(node => node.props.key === 'open')
+  for (const blocked of [{ removeBusy: true }, { restoreBusy: true }, { removePending: backup.path }, { backupRemovalPending: [backup] }]) {
+    f.set({ removeBusy: false, restoreBusy: false, removePending: null, backupRemovalPending: null, ...blocked })
+    tree = render(props)
+    for (const key of ['open', 'reveal']) assert.equal(nodes(tree).find(node => node.props.key === key).props.disabled, true)
+    currentReveal.props.onClick()
+    currentOpen.props.onClick()
+  }
+  assert.equal(f.requests.length, 1, 'stale handlers cannot reveal or open while a backup is being changed')
+})
+
+test('failed and unacknowledged backup opens show an inline error and remain retryable', async () => {
+  let attempts = 0
+  const f = fixture(async action => {
+    assert.equal(action, 'backup-file-action')
+    if (++attempts === 1) throw new Error('Backup file is missing')
+    return { opened: attempts > 2 }
+  })
+  const backup = { path: '/fixture/backups/session-a/first' }
+  const item = { ...backupItem('artifacts', true, 'artifact'), openable: true, itemToken: 'artifact-token' }
+  f.set({ backups: [backup] })
+  const render = f.render('BackupFileActions', true)
+  const props = { backup, item, desktop: { available: true }, t: translate, actions: f.actions }
+  let tree = render(props)
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    nodes(tree).find(node => node.props.key === 'open').props.onClick()
+    await flush()
+    tree = render(props)
+    assert.equal(nodes(tree).find(node => node.props.key === 'open').props.disabled, false)
+    if (attempt < 3) {
+      assert.ok(nodes(tree).some(node => node.props.role === 'alert'))
+      assert.doesNotMatch(textOf(tree), /backupFiles.opened/)
+      if (attempt === 1) assert.match(textOf(tree), /Backup file is missing/)
+    } else {
+      assert.match(textOf(tree), /backupFiles.opened/)
+      assert.equal(nodes(tree).some(node => node.props.role === 'alert'), false)
+    }
+  }
+  assert.equal(f.requests.length, 3)
+})
+
+test('pending backup opening blocks repeated clicks and backup mutations block old handlers', async () => {
+  let finish
+  const response = new Promise(resolve => { finish = resolve })
+  const f = fixture(async () => response)
+  const backup = { path: '/fixture/backups/session-a/first' }
+  const item = { ...backupItem('attachments'), openable: true, itemToken: 'upload-token' }
+  f.set({ backups: [backup] })
+  const render = f.render('BackupFileActions', true)
+  const props = { backup, item, desktop: { available: true }, t: translate, actions: f.actions }
+  const staleOpen = nodes(render(props)).find(node => node.props.key === 'open')
+  staleOpen.props.onClick()
+  staleOpen.props.onClick()
+  let tree = render(props)
+  assert.equal(f.requests.length, 1, 'a stale callback cannot open the same file twice while pending')
+  assert.equal(nodes(tree).find(node => node.props.key === 'open').props.disabled, true)
+  assert.match(textOf(tree), /backupFiles.opening/)
+  finish({ opened: true })
+  await flush()
+  tree = render(props)
+  assert.equal(nodes(tree).find(node => node.props.key === 'open').props.disabled, false)
+  const currentOpen = nodes(tree).find(node => node.props.key === 'open')
+  for (const blocked of [{ removeBusy: true }, { restoreBusy: true }, { removePending: backup.path }, { backupRemovalPending: [backup] }]) {
+    f.set({ removeBusy: false, restoreBusy: false, removePending: null, backupRemovalPending: null, ...blocked })
+    assert.equal(nodes(render(props)).find(node => node.props.key === 'open').props.disabled, true)
+    currentOpen.props.onClick()
+  }
+  assert.equal(f.requests.length, 1, 'already rendered handlers re-read the current mutation state')
+})
+
 test('backup deletion waits for read-only file contents and blocks removal on list errors', async () => {
   let reads = 0
   const backup = { path: 'session-a/backup', title: 'Backup' }
-  const f = fixture(async action => {
+  const f = fixture(async (action, body) => {
     if (action === 'contents' && ++reads === 1) throw new Error('manifest unavailable')
     if (action === 'contents') return { contents: sampleBackupContents }
-    if (action === 'remove') return { removed: { deletionScope: 'session' } }
+    if (action === 'remove') return { removed: { path: body.path, deletionScope: 'session' } }
     return { backups: [] }
   })
   f.set({ backups: [backup] })
@@ -1111,16 +1816,16 @@ test('busy backup confirmation disables all related controls and prevents repeat
   const manager = f.render('BackupsDialog')({ open: true, t: translate, actions: f.actions })
   assert.equal(manager.props.footer.props.disabled, true)
   const viewButtons = nodes(manager.props.children).filter(node => node.props.className === 'dshsb-cleanup-view')
-  assert.equal(viewButtons.length, 3)
+  assert.equal(viewButtons.length, 2)
   assert.ok(viewButtons.every(button => button.props.disabled))
-  viewButtons.find(button => button.props.key === 'files').props.onClick()
+  viewButtons.find(button => button.props.key === 'operations').props.onClick()
   manager.props.onClose()
   manager.props.footer.props.onClick()
   assert.equal(f.state().dialog, 'backups')
   assert.equal(f.state().removePending, backup.path)
   assert.equal(f.state().removeScope, 'all')
   assert.deepEqual(f.requests, [{ action: 'remove', body: { path: backup.path, deletionScope: 'all' } }])
-  resolveRemoval({ removed: { deletionScope: 'all' } })
+  resolveRemoval({ removed: { path: backup.path, deletionScope: 'all' } })
   await flush()
   assert.equal(f.state().removeBusy, false)
   assert.equal(f.state().removePending, null)
@@ -1156,6 +1861,8 @@ for (const code of ['gateway/internal', 'workspace/session-active']) {
     f.store.openDeleteOne('session-a', 'A')
     confirmButton(render({ open: true, t: translate, actions: f.actions })).props.onClick()
     f.store.openDeleteOne('session-b', 'B')
+    assert.equal(f.state().deleteReq.sessionId, 'session-a', 'the normal UI cannot switch a pending deletion')
+    f.set({ deleteReq: { sessionId: 'session-b', displayTitle: 'B', activity: [] } })
     render({ open: true, t: translate, actions: f.actions })
     reject(Object.assign(new Error('old failure'), {
       code, details: { activity: [{ kind: 'agent', items: [{ id: 'run-a' }] }] },
@@ -1169,354 +1876,349 @@ for (const code of ['gateway/internal', 'workspace/session-active']) {
   })
 }
 
-test('single-delete dialog waits for impact preview, scopes candidates, and preserves the token on stop-first retry', async () => {
+test('single and batch session confirmations explain file retention without file controls or preview requests', async () => {
+  for (const locale of ['zh', 'en']) for (const batch of [false, true]) {
+    const f = fixture(async () => assert.fail('opening or cancelling a session confirmation cannot request a preview or mutation'))
+    const t = translationFor(locale)
+    if (batch) { f.set({ ids: ['session-a', 'session-b'] }); f.store.openDialog('confirmDelete') }
+    else f.store.openDeleteOne('session-a', 'Session A')
+    const render = f.render(batch ? 'ConfirmDeleteDialog' : 'DeleteOneDialog', true)
+    const dialog = render({ open: true, t, actions: f.actions })
+    assert.equal(nodes(dialog.props.children).some(node => node.type === 'fieldset' || node.props.type === 'checkbox'
+      || /DeleteScopeOptions|DeletionImpact/.test(node.type?.name ?? '')), false, 'file cleanup choices and impact components are absent')
+    const description = textOf(dialog.props.description)
+    if (locale === 'zh') {
+      assert.match(description, /先自动备份，再删除/)
+      assert.match(description, /上传副本和生成文件保留，可在备份管理选择清理/)
+      if (batch) assert.match(description, /运行中的会话会跳过/)
+    } else {
+      assert.match(description, /Save a backup, then delete/)
+      assert.match(description, /Uploaded copies and generated files are kept; choose cleanup in Backups/)
+    }
+    assert.equal(confirmButton(dialog).props.disabled, false)
+    assert.equal(confirmButton(dialog).props.children, t(batch ? 'dialog.delete.confirm' : 'deleteOne.action', batch ? { count: 2 } : {}))
+    await flush()
+    assert.deepEqual(f.requests, [], 'rendering effects never query delete-preview or file inventories')
+    dialog.props.onClose()
+    confirmButton(dialog).props.onClick()
+    await flush()
+    assert.deepEqual(f.requests, [], 'a stale confirmation cannot run after cancellation')
+  }
+})
+
+test('single-delete activity refusal upgrades in place and retries with only stopActivity', async () => {
+  const sessionId = 'session-stop-first'
   const activity = [{ kind: 'agent', items: [{ id: 'fixture-run', label: 'Fixture run' }] }]
-  const sessionId = 'session-a'
-  const previewGroup = id => ({
-    sessionId: id, title: 'A',
-    files: [
-      { source: 'attachments', id: 'upload-1', name: 'upload.txt', disposition: 'candidate', paths: ['/fixture/upload.txt'] },
-      { source: 'generated', id: 'generated-1', name: 'generated.txt', disposition: 'unknown', paths: ['/fixture/generated.txt'] },
-    ],
-    errors: [{ source: 'generated', reason: 'generated inventory unreadable' }],
-    backups: [], token: `preview-${id}`, expiresAt: Date.now() + 60_000,
-  })
   let deletes = 0
-  const f = fixture(async (action, body) => {
-    if (action === 'delete-preview') return { preview: { groups: body.sessionIds.map(previewGroup), errors: [] } }
-    assert.equal(action, 'delete')
+  const f = fixture(async action => {
+    assert.equal(action, 'delete', 'neither confirmation stage requests a file preview')
     if (++deletes === 1) throw Object.assign(new Error('Session has active work'), {
       code: 'workspace/session-active', details: { activity },
     })
-    return { deleted: { deleted: true, deletionScope: 'attachments', attachments: { removed: 0, retained: 1, failed: [] } } }
+    return { deleted: { deleted: true, deletionScope: 'session' } }
   })
+  f.store.openDeleteOne(sessionId, 'Activity fixture')
   const render = f.render('DeleteOneDialog', true)
-  const renderImpact = f.render('DeletionImpact', true)
   const props = { open: true, t: translate, actions: f.actions }
-  const dialog = () => render(props)
-  const impact = tree => {
-    const child = nodes(tree.props.children).find(node => node.type?.name === 'DeletionImpact')
-    assert.ok(child, 'single-delete confirmation includes its real impact component')
-    return renderImpact(child.props)
-  }
-  const scopeInputs = tree => {
-    const scope = nodes(tree.props.children).find(node => node.props.name === 'single-deletionScope')
-    assert.ok(scope)
-    return nodes(scope.type(scope.props)).filter(node => node.props.type === 'checkbox')
-  }
-
-  f.store.openDeleteOne(sessionId, 'A')
-  let current = dialog()
-  impact(current) // The real component starts the preview request.
-  assert.equal(f.state().deletionPreviews[sessionId].loading, true)
-  assert.equal(confirmButton(dialog()).props.disabled, false, 'session-only deletion remains available during loading')
-  f.store.setDeleteScope('generated')
-  assert.equal(confirmButton(dialog()).props.disabled, true, 'broad cleanup stays blocked before the preview is ready')
+  const initial = render(props)
+  assert.equal(confirmButton(initial).props.children, 'deleteOne.action {}')
+  confirmButton(initial).props.onClick()
+  confirmButton(initial).props.onClick()
   await flush()
-  assert.deepEqual(f.requests[0], { action: 'delete-preview', body: { sessionIds: [sessionId] } })
-
-  current = dialog()
-  impact(current)
-  assert.equal(f.state().deletionPreviews[sessionId].data.token, `preview-${sessionId}`)
-  assert.equal(confirmButton(current).props.disabled, true, 'selected generated unknown/error inventory blocks cleanup')
-  const inputs = scopeInputs(current)
-  inputs.find(input => input.props.value === 'generated').props.onChange({ target: { checked: false } })
-  const attachments = scopeInputs(dialog())
-  attachments.find(input => input.props.value === 'attachments').props.onChange({ target: { checked: true } })
-  current = dialog()
-  assert.equal(f.state().deleteReq.deletionScope, 'attachments')
-  assert.equal(confirmButton(current).props.disabled, false, 'unknown/error generated content does not block attachments-only cleanup')
-  assert.equal(confirmButton(current).props.children, 'deleteScope.action.files {"count":1}')
-  confirmButton(current).props.onClick()
-  await flush()
+  assert.equal(f.state().dialog, 'deleteOne')
+  assert.equal(f.state().deleteReq.sessionId, sessionId)
   assert.deepEqual(f.state().deleteReq.activity, activity)
-  const retry = dialog()
-  assert.match(retry.props.title, /deleteOne.stopTitle/)
-  assert.equal(confirmButton(retry).props.children, 'deleteScope.stopPrefix {}deleteScope.action.files {"count":1}')
+  const retry = render(props)
+  assert.equal(retry.props.title, 'deleteOne.stopTitle {}')
+  assert.equal(confirmButton(retry).props.children, 'deleteOne.stopAction {}')
+  assert.match(textOf(retry.props.children), /Fixture run/)
+  assert.match(textOf(retry.props.children), /operations.failureId/)
+  assert.equal(nodes(retry.props.children).some(node => node.props.type === 'checkbox'), false)
   confirmButton(retry).props.onClick()
   await flush()
   assert.deepEqual(f.requests, [
-    { action: 'delete-preview', body: { sessionIds: [sessionId] } },
-    { action: 'delete', body: { sessionId, deletionScope: 'attachments', previewToken: `preview-${sessionId}` } },
-    { action: 'delete', body: { sessionId, deletionScope: 'attachments', previewToken: `preview-${sessionId}`, stopActivity: true } },
+    { action: 'delete', body: { sessionId } },
+    { action: 'delete', body: { sessionId, stopActivity: true } },
   ])
+  for (const { body } of f.wireRequests) assert.match(body.operationId, /^op-[0-9a-f-]{36}$/i)
+  assert.deepEqual(Object.keys(f.wireRequests[1].body).sort(), ['operationId', 'sessionId', 'stopActivity'])
+  assert.notEqual(f.wireRequests[0].body.operationId, f.wireRequests[1].body.operationId)
   assert.equal(f.state().deleteReq, null)
   assert.equal(f.state().error, null)
+  assert.deepEqual(f.refreshes, ['refreshList', sessionId])
 })
 
-test('batch-delete dialog previews selected sessions, uses checkbox scope, and forwards each token', async () => {
-  const ids = ['session-a', 'session-b']
-  const previewGroup = id => ({
-    sessionId: id, title: id,
-    files: [
-      { source: 'attachments', id: `upload-${id}`, name: 'upload.txt', disposition: 'candidate' },
-      { source: 'artifacts', id: `artifact-${id}`, name: 'artifact.txt', disposition: 'unknown' },
-    ],
-    errors: [{ source: 'artifacts', reason: 'artifact inventory unreadable' }],
-    backups: [], token: `token-${id}`, expiresAt: Date.now() + 60_000,
-  })
-  const f = fixture(async action => {
-    if (action === 'delete-preview') return { preview: { groups: ids.map(previewGroup), errors: [] } }
-    assert.equal(action, 'delete')
-    return { deleted: { deleted: true, deletionScope: 'attachments' } }
-  })
-  f.set({ ids })
-  f.store.openDialog('confirmDelete')
-  const render = f.render('ConfirmDeleteDialog')
-  const renderImpact = f.render('DeletionImpact', true)
-  const props = { open: true, t: translate, actions: f.actions }
-  const dialog = () => render(props)
-  const impact = tree => {
-    const child = nodes(tree.props.children).find(node => node.type?.name === 'DeletionImpact')
-    assert.ok(child, 'batch confirmation includes its real impact component')
-    return renderImpact(child.props)
-  }
-  const scopeInputs = tree => {
-    const scope = nodes(tree.props.children).find(node => node.props.name === 'batch-deletionScope')
-    assert.ok(scope)
-    return nodes(scope.type(scope.props)).filter(node => node.props.type === 'checkbox')
-  }
-  let current = dialog()
-  impact(current)
-  assert.equal(confirmButton(dialog()).props.disabled, false, 'session-only batch action is not blocked by the still-loading preview')
-  f.store.setBatchDeleteScope('generated')
-  assert.equal(confirmButton(dialog()).props.disabled, true, 'selected unknown source and errors disable the broad batch action')
-  await flush()
-  current = dialog()
-  impact(current)
-  assert.equal(f.requests.length, 1)
-  assert.deepEqual(f.requests[0], { action: 'delete-preview', body: { sessionIds: ids } })
-  assert.equal(confirmButton(current).props.disabled, true)
-  const generated = scopeInputs(current).find(input => input.props.value === 'generated')
-  generated.props.onChange({ target: { checked: false } })
-  scopeInputs(dialog()).find(input => input.props.value === 'attachments').props.onChange({ target: { checked: true } })
-  current = dialog()
-  assert.equal(f.state().batchDeleteScope, 'attachments')
-  assert.equal(confirmButton(current).props.disabled, false, 'unselected unknown and error categories do not block')
-  assert.equal(confirmButton(current).props.children, 'deleteScope.batchFilesAction {"count":2,"files":2}')
-  confirmButton(current).props.onClick()
-  await flush()
-  assert.deepEqual(f.requests, [
-    { action: 'delete-preview', body: { sessionIds: ids } },
-    { action: 'delete', body: { sessionId: ids[0], deletionScope: 'attachments', previewToken: `token-${ids[0]}` } },
-    { action: 'delete', body: { sessionId: ids[1], deletionScope: 'attachments', previewToken: `token-${ids[1]}` } },
-  ])
-  assert.deepEqual(f.state().ids, [])
-  assert.equal(f.state().error, null)
-})
-
-test('healthy empty deletion previews omit file controls and impact prose', () => {
-  const f = fixture(async () => ({}))
-  f.store.openDeleteOne('empty', 'Empty session')
-  f.set({ deletionPreviews: { empty: { loading: false, error: null, data: {
-    sessionId: 'empty', files: [], errors: [], backups: [], token: 'empty-token', expiresAt: Date.now() + 60_000,
-  } } } })
-  const dialog = f.render('DeleteOneDialog')({ open: true, t: translate, actions: f.actions })
-  const options = nodes(dialog.props.children).find(node => node.props.name === 'single-deletionScope')
-  assert.equal(options.type(options.props), null)
-  const impact = nodes(dialog.props.children).find(node => node.type?.name === 'DeletionImpact')
-  assert.equal(f.render('DeletionImpact')(impact.props), null)
-  assert.equal(confirmButton(dialog).props.disabled, false)
-  assert.equal(confirmButton(dialog).props.children, 'deleteScope.action.session {}')
-})
-
-test('unknown file dispositions remain visible and retryable despite stale missing or backup-only statuses', () => {
-  const f = fixture(async () => ({}))
-  const files = ['missing', 'backup-only'].map(status => ({ source: 'artifacts', id: status, name: `${status}.txt`, status, disposition: 'unknown' }))
-  f.set({ deletionPreviews: { uncertain: { loading: false, error: null, data: {
-    sessionId: 'uncertain', files, errors: [], backups: [], token: 'token', expiresAt: Date.now() + 60_000,
-  } } } })
-  const tree = f.render('DeletionImpact')({ sessionIds: ['uncertain'], scope: 'generated', t: translate, actions: f.actions })
-  assert.equal(nodes(tree).filter(node => node.type === 'li').length, 2)
-  assert.ok(nodes(tree).filter(node => node.type === 'li').every(node => node.props['data-decision'] === 'unknown'))
-  assert.match(textOf(tree), /deleteImpact\.partial/)
-  assert.ok(nodes(tree).some(node => node.props.children === 'deleteImpact.retry {}'))
-})
-
-test('single and batch confirmation re-read the latest scope when a selected file category disappears', async () => {
-  for (const batch of [false, true]) {
-    const ids = batch ? ['first', 'second'] : ['first']
-    const f = fixture(async action => { assert.equal(action, 'delete'); return { deleted: { deleted: true } } })
-    const group = id => ({ loading: false, error: null, data: { sessionId: id,
-      files: [{ source: 'attachments', id: 'upload', disposition: 'candidate' }, { source: 'generated', id: 'created', disposition: 'candidate' }],
-      errors: [], backups: [], token: `token-${id}`, expiresAt: Date.now() + 60_000,
-    } })
-    if (batch) { f.set({ ids }); f.store.openDialog('confirmDelete'); f.store.setBatchDeleteScope('all') }
-    else { f.store.openDeleteOne(ids[0], 'First'); f.store.setDeleteScope('all') }
-    f.set({ deletionPreviews: Object.fromEntries(ids.map(id => [id, group(id)])) })
-    const render = f.render(batch ? 'ConfirmDeleteDialog' : 'DeleteOneDialog')
-    const props = { open: true, t: translate, actions: f.actions }
-    const staleConfirm = confirmButton(render(props))
-    f.set({ deletionPreviews: Object.fromEntries(ids.map(id => {
-      const entry = group(id); entry.data.files = entry.data.files.filter(file => file.source === 'attachments'); return [id, entry]
-    })) })
-    const options = nodes(render(props).props.children).find(node => node.props.name === (batch ? 'batch-deletionScope' : 'single-deletionScope'))
-    assert.deepEqual(nodes(options.type(options.props)).filter(node => node.props.type === 'checkbox').map(node => node.props.value), ['attachments'])
-    staleConfirm.props.onClick()
-    await flush()
-    assert.deepEqual(f.requests, ids.map(id => ({ action: 'delete', body: { sessionId: id, deletionScope: 'attachments', previewToken: `token-${id}` } })))
-  }
-})
-
-test('deletion impact shows a concise incomplete warning and keeps technical reasons collapsed', () => {
-  const sessionId = 'session-partial-impact'
-  const technicalReason = 'technical backup-reference trace'
-  const f = fixture(async () => ({}))
-  f.set({ deletionPreviews: { [sessionId]: { loading: false, error: null, data: {
-    sessionId, title: 'Partial session',
-    files: [{
-      source: 'attachments', id: 'upload', name: 'upload.txt', disposition: 'retained',
-      reasonCode: 'final-backup-reference', reason: technicalReason,
-    }],
-    errors: [{ source: 'delivered', reason: 'delivery inventory unreadable' }],
-    backups: null, token: 'partial-token', expiresAt: Date.now() + 60_000,
-  } } } })
-  const tree = f.render('DeletionImpact')({
-    sessionIds: [sessionId], scope: 'attachments', t: key => key, actions: f.actions,
-  })
-  assert.match(textOf(tree), /deleteImpact\.partial/)
-  assert.doesNotMatch(textOf(tree), /deleteImpact\.(?:summary|partialSummary|backupPolicy|backupCount|candidateNote)/)
-  const issueDetails = nodes(tree).find(node => node.type === 'details' && textOf(node).includes('delivery inventory unreadable'))
-  assert.ok(issueDetails, 'technical inventory errors remain available in a disclosure')
-  assert.equal(Object.hasOwn(issueDetails.props, 'open'), false)
-  const item = nodes(tree).find(node => node.type === 'li')
-  assert.equal(item.children.find(node => node?.type === 'p' && node.props.className === 'dshsb-impact-decision').children[0], 'deleteImpact.decision.retained')
-  assert.equal(item.children.find(node => node?.type === 'p' && node.children[0] === 'deleteImpact.reason.final-backup-reference').children[0], 'deleteImpact.reason.final-backup-reference')
-  const diagnostics = item.children.find(node => node?.type === 'details' && node.props.className === 'dshsb-impact-diagnostics')
-  assert.ok(diagnostics, 'original technical reason is available in a disclosure')
-  assert.match(textOf(diagnostics), /technical backup-reference trace/)
-  assert.ok(!item.children.some(node => node?.type === 'p' && node.children.includes(technicalReason)), 'technical detail is not shown as the normal reason')
-})
-
-test('an expired preview at click time forces a read and requires a second explicit confirmation', async () => {
-  const sessionId = 'session-preview-expires-between-render-and-confirm'
-  const freshGroup = token => ({ sessionId, title: 'A', files: [{ source: 'attachments', id: 'upload', disposition: 'candidate' }], errors: [], backups: [], token, expiresAt: Date.now() + 60_000 })
-  const f = fixture(async action => {
-    if (action === 'delete-preview') return { preview: { groups: [freshGroup('fresh-token')], errors: [] } }
-    assert.equal(action, 'delete')
-    return { deleted: { deleted: true } }
-  })
-  f.store.openDeleteOne(sessionId, 'A')
-  f.store.setDeleteScope('attachments')
-  f.set({ deletionPreviews: { [sessionId]: { loading: false, error: null, data: freshGroup('rendered-token') } } })
-  const render = f.render('DeleteOneDialog')
-  const props = { open: true, t: translate, actions: f.actions }
-  const staleRenderConfirm = confirmButton(render(props))
-  f.set({ deletionPreviews: { [sessionId]: { loading: false, error: null, data: {
-    ...freshGroup('rendered-token'), expiresAt: Date.now() - 1,
-  } } } })
-  staleRenderConfirm.props.onClick()
-  await flush()
-  assert.deepEqual(f.requests, [{ action: 'delete-preview', body: { sessionIds: [sessionId] } }])
-  assert.equal(f.store.getSnapshot().deletionPreviews[sessionId].data.token, 'fresh-token')
-  assert.ok(f.state().deleteReq, 'a fresh preview alone cannot trigger deletion')
-  assert.equal(confirmButton(render(props)).props.disabled, false)
-  confirmButton(render(props)).props.onClick()
-  await flush()
-  assert.deepEqual(f.requests, [
-    { action: 'delete-preview', body: { sessionIds: [sessionId] } },
-    { action: 'delete', body: { sessionId, deletionScope: 'attachments', previewToken: 'fresh-token' } },
-  ])
-  assert.equal(f.state().deleteReq, null)
-})
-
-test('server preview-stale refusal invalidates the single preview until the user retries it', async () => {
-  const sessionId = 'session-server-preview-stale'
-  const group = token => ({ sessionId, title: 'A', files: [{ source: 'attachments', id: 'upload', disposition: 'candidate' }], errors: [], backups: [], token, expiresAt: Date.now() + 60_000 })
-  let deletes = 0
-  const f = fixture(async action => {
-    if (action === 'delete-preview') return { preview: { groups: [group('refreshed-token')], errors: [] } }
-    assert.equal(action, 'delete')
-    if (++deletes === 1) throw Object.assign(new Error('preview invalidated'), { code: 'session-backup/preview-stale' })
-    return { deleted: { deleted: true } }
-  })
-  f.store.openDeleteOne(sessionId, 'A')
-  f.store.setDeleteScope('attachments')
-  f.set({ deletionPreviews: { [sessionId]: { loading: false, error: null, data: group('old-token') } } })
-  const render = f.render('DeleteOneDialog')
-  const impactRender = f.render('DeletionImpact')
-  const props = { open: true, t: translate, actions: f.actions }
-  confirmButton(render(props)).props.onClick()
-  await flush()
-  assert.equal(f.state().deletionPreviews[sessionId].data, null)
-  assert.equal(f.state().deletionPreviews[sessionId].error, 'deleteImpact.changed {}')
-  let current = render(props)
-  assert.equal(confirmButton(current).props.disabled, true)
-  assert.match(textOf(current.props.children), /deleteImpact.changed/)
-  const impactNode = nodes(current.props.children).find(node => node.type?.name === 'DeletionImpact')
-  const impact = impactRender(impactNode.props)
-  assert.ok(nodes(impact).some(node => node.props.children === 'deleteImpact.retry {}'))
-  nodes(impact).find(node => node.props.children === 'deleteImpact.retry {}').props.onClick()
-  await flush()
-  assert.equal(f.state().deletionPreviews[sessionId].data.token, 'refreshed-token')
-  assert.equal(deletes, 1, 'retrying the preview itself does not repeat deletion')
-  confirmButton(render(props)).props.onClick()
-  await flush()
-  assert.equal(deletes, 2)
-  assert.deepEqual(f.requests, [
-    { action: 'delete', body: { sessionId, deletionScope: 'attachments', previewToken: 'old-token' } },
-    { action: 'delete-preview', body: { sessionIds: [sessionId] } },
-    { action: 'delete', body: { sessionId, deletionScope: 'attachments', previewToken: 'refreshed-token' } },
-  ])
-})
-
-test('single-delete success includes cache and temporary-file cleanup warnings', async () => {
-  const f = fixture(async () => ({ deleted: {
-    cleanup: { removed: 1, failed: [{ reason: 'file changed' }] }, warnings: ['cache unavailable'],
-  } }))
-  f.store.openDeleteOne('session-a', 'A')
+for (const [backup, key] of [
+  [{ updated: false, reused: false }, 'status.backupBeforeDelete'],
+  [{ updated: true, reused: false }, 'status.backupUpdated'],
+  [{ updated: false, reused: true }, 'status.backupOneReused'],
+]) test(`single delete shows ${key} alongside stop and cache warnings`, async () => {
+  const f = fixture(async () => ({ deleted: { deleted: true, backup,
+    warnings: ['A stop provider failed, but the session was confirmed idle.', 'cache unavailable'] } }))
+  f.store.openDeleteOne('session-result', 'Result')
   const dialog = f.render('DeleteOneDialog', true)({ open: true, t: translate, actions: f.actions })
   confirmButton(dialog).props.onClick()
   await flush()
-  assert.equal(f.state().deleteReq, null)
-  assert.deepEqual(plain(f.state().status), {
-    key: 'status.deletedCleanupPending', params: { title: 'A', count: 1 },
-    details: [
-      { key: 'status.deleteWarning', params: { message: 'cache unavailable' } },
-      { key: 'status.artifactsCleaned', params: { count: 1, bytes: '0 B' } },
-      { key: 'status.artifactsFailed', params: { count: 1, message: 'file changed' } },
-    ],
-  })
-  assert.deepEqual(f.refreshes, ['refreshList', 'session-a'])
+  assert.deepEqual(f.state().status, { key: 'status.deletedOne', params: { title: 'Result' }, details: [
+    { key }, { key: 'status.stopWarning' }, { key: 'status.deleteWarning', params: { message: 'cache unavailable' } },
+  ] })
 })
 
-test('single delete totals uploaded copies and explains retention without a cleanup error', async () => {
-  const f = fixture(async () => ({ deleted: {
-    cleanup: { removed: 1, failed: [] },
-    attachments: { removed: 2, bytes: 2048, retained: 3, deferred: 1, failed: [] },
-  } }))
-  f.store.openDeleteOne('session-a', 'A')
-  confirmButton(f.render('DeleteOneDialog', true)({ open: true, t: translate, actions: f.actions })).props.onClick()
+test('localized deletion details distinguish backup outcomes and avoid guessing warning causes', () => {
+  const zh = translationFor('zh')
+  const en = translationFor('en')
+  const counts = { created: 3, updated: 2, reused: 1 }
+  assert.match(zh('status.batchDeleteBackups', counts), /新建 3 个，更新 2 个，复用 1 个/)
+  assert.match(en('status.batchDeleteBackups', counts), /3 created, 2 updated, 1 reused/)
+  assert.match(zh('status.stopWarning'), /复查.*空闲/)
+  assert.match(en('status.stopWarning'), /stop service.*confirmed.*idle/)
+  for (const t of [zh, en]) {
+    const text = t('status.deleteWarning', { message: 'history damaged' })
+    assert.match(text, /history damaged/)
+    assert.doesNotMatch(text, /清理失败|cleanup failed/)
+  }
+})
+
+test('single-delete pending state blocks duplicate requests and closing while preserving cache warnings', async () => {
+  let finish
+  const f = fixture(() => new Promise(resolve => { finish = resolve }))
+  const render = f.render('DeleteOneDialog', true)
+  f.store.openDeleteOne('session-pending', 'Pending')
+  const props = { open: true, t: translate, actions: f.actions }
+  const initial = render(props)
+  confirmButton(initial).props.onClick()
+  confirmButton(initial).props.onClick()
+  initial.props.onClose()
+  assert.equal(f.state().deleteReq.sessionId, 'session-pending')
+  assert.equal(f.requests.length, 1)
+  const pending = render(props)
+  assert.equal(confirmButton(pending).props.disabled, true)
+  assert.equal(nodes(pending.props.footer).find(node => node.props.key === 'cancel').props.disabled, true)
+  assert.ok(nodes(pending.props.children).some(node => node.props.role === 'status' && textOf(node).includes('deleteOne.pending')))
+  finish({ deleted: { deleted: true, warnings: ['cache unavailable'] } })
   await flush()
+  assert.equal(f.state().deleteReq, null)
   assert.deepEqual(f.state().status, {
-    key: 'status.deletedOneCleaned', params: { title: 'A', count: 3 }, details: [
-      { key: 'status.artifactsCleaned', params: { count: 1, bytes: '0 B' } },
-      { key: 'status.attachmentsCleaned', params: { count: 2, bytes: '2.0 KB' } },
-      { key: 'status.attachmentsRetained', params: { count: 3 } },
-      { key: 'status.attachmentsDeferred', params: { count: 1 } },
-    ],
+    key: 'status.deletedOne', params: { title: 'Pending' },
+    details: [{ key: 'status.deleteWarning', params: { message: 'cache unavailable' } }],
   })
-  assert.equal(f.state().error, null)
-  assert.equal(f.state().deleteReq, null)
+  assert.deepEqual(f.refreshes, ['refreshList', 'session-pending'])
 })
 
-test('single delete explicitly warns about attachment failures after the session is deleted', async () => {
-  const f = fixture(async () => ({ deleted: { attachments: {
-    removed: 0, bytes: 0, retained: 1, deferred: 0, failed: [{ id: 'upload', reason: 'candidate changed' }],
-  } } }))
-  f.store.openDeleteOne('session-a', 'A')
+test('single-session deletion clears only the successfully deleted selection and preserves selections on refusal', async () => {
+  for (const succeeds of [false, true]) {
+    const f = fixture(async () => {
+      if (!succeeds) throw new Error('backup refused')
+      return { deleted: { deleted: true } }
+    })
+    f.set({ selecting: true, ids: ['selected-a', 'selected-b'] })
+    f.store.openDeleteOne('selected-a', 'Selected A')
+    confirmButton(f.render('DeleteOneDialog', true)({ open: true, t: translate, actions: f.actions })).props.onClick()
+    await flush()
+    assert.deepEqual(f.state().ids, succeeds ? ['selected-b'] : ['selected-a', 'selected-b'])
+    assert.equal(f.state().selecting, true)
+  }
+})
+
+test('an empty activity refusal stays retryable with an operation ID and never offers stop-first', async () => {
+  const f = fixture(async () => { throw Object.assign(new Error('log lease held'), {
+    code: 'workspace/session-active', details: { activity: [] },
+  }) })
+  f.store.openDeleteOne('session-lease', 'Lease')
+  const render = f.render('DeleteOneDialog', true)
+  const props = { open: true, t: translate, actions: f.actions }
+  confirmButton(render(props)).props.onClick()
+  await flush()
+  const failed = render(props)
+  assert.equal(failed.props.title, 'deleteOne.title {}')
+  assert.equal(confirmButton(failed).props.children, 'deleteOne.action {}')
+  assert.equal(confirmButton(failed).props.disabled, false)
+  assert.match(textOf(failed.props.children), /deleteOne.leaseBusy/)
+  assert.match(textOf(failed.props.children), /operations.failureId/)
+  assert.deepEqual(f.requests, [{ action: 'delete', body: { sessionId: 'session-lease' } }])
+})
+
+test('batch session confirmation calls deleteMany with only IDs and blocks repeated confirmation while pending', async () => {
+  const ids = ['session-batch-a', 'session-batch-b']
+  let finish
+  const f = fixture(async (action, body) => {
+    assert.equal(action, 'delete')
+    if (body.sessionId === ids[0]) return await new Promise(resolve => { finish = resolve })
+    return { deleted: { deleted: true } }
+  })
+  const calls = []
+  const actions = { ...f.actions, deleteMany: (...args) => { calls.push(plain(args)); return f.actions.deleteMany(...args) } }
+  f.set({ ids })
+  f.store.openDialog('confirmDelete')
+  const render = f.render('ConfirmDeleteDialog', true)
+  const props = { open: true, t: translate, actions }
+  const initial = render(props)
+  await flush()
+  assert.deepEqual(f.requests, [])
+  confirmButton(initial).props.onClick()
+  confirmButton(initial).props.onClick()
+  assert.deepEqual(calls, [[ids]], 'the UI forwards no scope or token options')
+  assert.equal(f.state().dialog, null)
+  assert.equal(confirmButton(render(props)).props.disabled, true)
+  assert.deepEqual(f.requests, [{ action: 'delete', body: { sessionId: ids[0] } }])
+  finish({ deleted: { deleted: true } })
+  await flush()
+  assert.deepEqual(f.requests, ids.map(sessionId => ({ action: 'delete', body: { sessionId } })))
+  assert.deepEqual(f.state().ids, [])
+  assert.equal(f.state().status.key, 'status.deleted')
+  assert.equal(f.state().error, null)
+})
+
+test('stale session cleanup state cannot add file authorization to single or batch confirmation', async () => {
+  for (const batch of [false, true]) {
+    const f = fixture(async action => { assert.equal(action, 'delete'); return { deleted: { deleted: true } } })
+    if (batch) { f.set({ ids: ['session-old'] }); f.store.openDialog('confirmDelete') }
+    else f.store.openDeleteOne('session-old', 'Old options')
+    const snapshot = f.state()
+    f.set({ batchDeleteScope: 'all', deletionPreviews: { 'session-old': { data: { token: 'old-token' } } },
+      ...(!batch ? { deleteReq: { ...snapshot.deleteReq, deletionScope: 'all', previewToken: 'old-token' } } : {}),
+    })
+    const dialog = f.render(batch ? 'ConfirmDeleteDialog' : 'DeleteOneDialog', true)({ open: true, t: translate, actions: f.actions })
+    assert.equal(nodes(dialog.props.children).some(node => node.props.type === 'checkbox'), false)
+    confirmButton(dialog).props.onClick()
+    await flush()
+    assert.deepEqual(f.requests, [{ action: 'delete', body: { sessionId: 'session-old' } }])
+  }
+})
+
+test('single-session success ignores obsolete file cleanup fields without claiming any reclamation', async () => {
+  const f = fixture(async () => ({ deleted: {
+    deleted: true, cleanup: { removed: 1, failed: [{ reason: 'legacy-file-warning' }] },
+    attachments: { removed: 2, previews: { removed: 3, failed: [{ reason: 'legacy-preview-warning' }] } },
+  } }))
+  f.store.openDeleteOne('session-legacy-result', 'Legacy result')
   confirmButton(f.render('DeleteOneDialog', true)({ open: true, t: translate, actions: f.actions })).props.onClick()
   await flush()
-  assert.equal(f.state().status.key, 'status.deletedCleanupPending')
-  assert.deepEqual(f.state().status.details.at(-1), {
-    key: 'status.attachmentsFailed', params: { count: 1, message: 'candidate changed' },
-  })
+  assert.deepEqual(f.state().status, { key: 'status.deletedOne', params: { title: 'Legacy result' } })
   assert.equal(f.state().deleteReq, null)
-  const warning = nodes(f.render('FooterActions')({ t: translate, actions: f.actions }))
-    .find(node => node.props.role === 'alert')
-  assert.equal(warning.props.className, 'dshsb-error')
-  assert.match(textOf(warning), /candidate changed/)
-  assert.deepEqual(f.refreshes, ['refreshList', 'session-a'])
+  assert.equal(f.state().error, null)
+})
+
+test('batch deletion keeps progress visible and disables session controls while the confirmation is closed', async () => {
+  const ids = ['session-visible-progress-a', 'session-visible-progress-b']
+  const pending = []
+  const f = fixture(() => new Promise(resolve => pending.push(resolve)))
+  f.set({ ids, selecting: true })
+  const staleFooter = f.render('FooterActions')({ t: translate, actions: f.actions })
+  f.store.openDialog('confirmDelete')
+  confirmButton(f.render('ConfirmDeleteDialog')({ open: true, t: translate, actions: f.actions })).props.onClick()
+  assert.equal(f.state().dialog, null)
+  const footer = () => f.render('FooterActions')({ t: translationFor('zh'), actions: f.actions })
+  assert.equal(f.state().sessionDeleteBusy, true)
+  assert.match(textOf(footer()), /正在自动备份并删除会话：已完成 0\/2/)
+  assert.ok(nodes(footer()).filter(node => node.type === 'Button').every(node => node.props.disabled === true))
+  const staleButtons = nodes(staleFooter).filter(node => ['backup', 'delete'].includes(node.props.key))
+  for (const button of staleButtons) button.props.onClick()
+  const menu = f.render('SessionMenuItems')({ sessionId: ids[0], t: translate, actions: f.actions })
+  assert.ok(nodes(menu).filter(node => node.type === 'MenuItemButton').every(node => node.props.disabled === true))
+  const row = f.render('RowSelectCheckbox')({ sessionId: ids[0], t: translate })
+  assert.equal(nodes(row).find(node => node.type === 'Checkbox').props.disabled, true)
+  assert.equal(f.requests.length, 1, 'stale footer handlers cannot repeat deletion or launch a backup')
+  pending[0]({ deleted: { deleted: true } })
+  await flush()
+  assert.match(textOf(footer()), /正在自动备份并删除会话：已完成 1\/2/)
+  assert.ok(nodes(footer()).some(node => node.props.role === 'status' && /1\/2/.test(textOf(node))))
+  assert.equal(f.state().sessionDeleteBusy, true)
+  pending[1]({ deleted: { deleted: true } })
+  await flush()
+  assert.equal(f.state().sessionDeleteBusy, false)
+  assert.match(textOf(footer()), /已删除 2 个会话/)
+})
+
+for (const batch of [false, true]) {
+  test(`${batch ? 'batch' : 'single'} session success displays the nested receipt failure without reporting deletion failure`, async () => {
+    const ids = ['session-receipt-warning', 'session-receipt-tail']
+    const f = fixture(async (_action, body) => ({ deleted: { deleted: true,
+      ...(body.sessionId === ids[0] ? { recordingWarning: { message: 'receipt store unavailable' } } : {}),
+    } }))
+    f.set({ ids })
+    if (batch) f.store.openDialog('confirmDelete')
+    else f.store.openDeleteOne(ids[0], 'Receipt warning')
+    confirmButton(f.render(batch ? 'ConfirmDeleteDialog' : 'DeleteOneDialog', true)({ open: true, t: translate, actions: f.actions })).props.onClick()
+    await flush()
+    assert.equal(f.state().status.key, batch ? 'status.deleted' : 'status.deletedOne')
+    assert.equal(f.state().error, null)
+    const footer = f.render('FooterActions')({ t: translationFor('zh'), actions: f.actions })
+    assert.match(textOf(footer), /操作已完成，但操作记录未保存：receipt store unavailable/)
+    assert.match(textOf(footer), new RegExp(f.wireRequests[0].body.operationId))
+    assert.ok(nodes(footer).some(node => node.props.role === 'status' && textOf(node).includes('receipt store unavailable')))
+  })
+}
+
+for (const kind of ['backup', 'delete']) {
+  test(`${kind} batches display each recording warning and operation ID after later successes`, async () => {
+    const ids = ['session-warning-one', 'session-warning-two', 'session-clean-tail']
+    const f = fixture(async (action, body) => {
+      assert.equal(action, kind === 'backup' ? 'create' : 'delete')
+      const warned = body.sessionId !== ids[2]
+      return { [kind === 'backup' ? 'backup' : 'deleted']: { deleted: true,
+        ...(warned ? { recordingWarning: { message: `recording failed for ${body.sessionId}` } } : {}),
+        ...(kind === 'backup' && warned ? { warnings: [`corrupt history retained: /fixture/${body.sessionId}`] } : {}),
+      } }
+    })
+    if (kind === 'backup') await f.actions.backupMany(ids)
+    else await f.actions.deleteMany(ids)
+    assert.equal(f.state().operationWarnings.length, 2)
+    assert.equal(f.state().status.key, kind === 'backup' ? 'status.backupCreated' : 'status.deleted')
+    assert.equal(f.state().error, null)
+    for (const locale of ['zh', 'en']) {
+      const t = translationFor(locale)
+      const text = textOf(f.render('FooterActions')({ t, actions: f.actions }))
+      assert.ok(text.includes(t(f.state().status.key, f.state().status.params)))
+      for (const index of [0, 1]) {
+        assert.ok(text.includes(t('operations.recordingWarning', { id: f.wireRequests[index].body.operationId, message: `recording failed for ${ids[index]}` })))
+        if (kind === 'backup') assert.ok(text.includes(`corrupt history retained: /fixture/${ids[index]}`))
+      }
+    }
+    assert.equal(f.requests.length, 3, 'warnings cannot automatically replay a successful mutation')
+  })
+}
+
+test('single backup warnings are success details and a later clean operation retires recording notices', async () => {
+  let warned = true
+  const f = fixture(async () => ({ backup: warned ? { warnings: ['history attachment part is corrupt: /fixture/history'], recordingWarning: 'receipt unavailable' } : {} }))
+  f.store.openDialog('backups')
+  await f.actions.backupOne('session-warning')
+  const t = translationFor('en')
+  let text = textOf(f.render('BackupsDialog')({ open: true, t, actions: f.actions }).props.children)
+  assert.match(text, /Backed up 1 sessions/)
+  assert.match(text, /Backup completed with warnings: history attachment part is corrupt: \/fixture\/history/)
+  assert.match(text, /record could not be saved: receipt unavailable/)
+  assert.equal(f.state().backupError, null)
+  warned = false
+  await f.actions.backupOne('session-clean')
+  text = textOf(f.render('BackupsDialog')({ open: true, t, actions: f.actions }).props.children)
+  assert.equal(text.includes('receipt unavailable'), false)
+  assert.deepEqual(f.state().operationWarnings, [])
+})
+
+test('single remove renders its stored recording warning after either refresh outcome without duplicate notices', async () => {
+  const backup = { path: '/fixture/session-backups/session-recording/snapshot' }
+  for (const refreshFails of [false, true]) {
+    const f = fixture(async (action, body) => {
+      if (action === 'remove') return { removed: { path: body.path, trashed: true, trashPath: '/Users/fixture/.Trash/recording', recordingWarning: 'remove receipt unavailable' } }
+      if (refreshFails) throw new Error('list unavailable')
+      return { backups: [] }
+    })
+    f.store.openDialog('backups')
+    f.set({ backups: [backup], backupSelection: [backup.path] })
+    seedBackupContents(f, [backup], backupContentsWith())
+    await f.actions.removeOne(backup)
+    assert.equal(f.state().backupStatus.warning, 'remove receipt unavailable')
+    const t = translationFor('en')
+    const render = () => textOf(f.render('BackupsDialog')({ open: true, t, actions: f.actions }).props.children)
+    assert.equal(render().split('remove receipt unavailable').length - 1, 1)
+    f.set({ operationWarning: null, operationWarnings: [] })
+    const text = render()
+    assert.ok(text.includes(t('status.backupTrashed')))
+    assert.ok(text.includes(t('operations.recordingWarning', { id: f.wireRequests[0].body.operationId, message: 'remove receipt unavailable' })), 'backupStatus.warning is independently rendered')
+    assert.deepEqual(f.requests.map(request => request.action), ['remove', 'list'])
+  }
 })
 
 test('session file details stay lazy, reuse unchanged cached rows, and nested path toggles do not reload the session', async () => {
@@ -1649,27 +2351,6 @@ test('a failed native gesture shows an inline error instead of reporting success
   assert.ok(nodes(result).some(node => node.props.role === 'alert'))
 })
 
-test('unreadable inventories never claim that no registered files exist', async () => {
-  const f = fixture(async action => action === 'cleanup-inventory'
-    ? { groups: [], errors: [{ source: 'artifacts', reason: 'ledger unreadable' }], desktop: { available: false } }
-    : { files: [], errors: [{ source: 'artifacts', reason: 'ledger unreadable' }] })
-  const renderInventory = f.render('CleanupFileInventory', true)
-  const props = { revision: 0, t: translate, actions: f.actions }
-  renderInventory(props)
-  await flush()
-  const inventory = renderInventory(props)
-  assert.match(textOf(inventory), /ledger unreadable/)
-  assert.doesNotMatch(textOf(inventory), /cleanup.filesEmpty/)
-  const renderSession = f.render('CleanupSessionFiles', true)
-  const sessionProps = { group: { sessionId: 'session-a', count: 1, bytes: 1 }, t: translate, actions: f.actions }
-  const session = renderSession(sessionProps)
-  nodes(session).find(node => node.props.className === 'dshsb-session-toggle').props.onClick()
-  renderSession(sessionProps)
-  await flush()
-  const loaded = renderSession(sessionProps)
-  assert.match(textOf(loaded), /ledger unreadable/)
-  assert.doesNotMatch(textOf(loaded), /cleanup.filesGone/)
-})
 
 test('normal retained-upload reasons do not use an error style', async () => {
   const f = fixture(async () => ({ files: [{ source: 'attachments', id: 'image:hash', name: 'photo.png', kind: 'image', status: 'referenced', reason: 'Still referenced', bytes: 20, paths: [] }], errors: [] }))
@@ -1686,35 +2367,151 @@ test('normal retained-upload reasons do not use an error style', async () => {
   assert.match(textOf(result), /cleanup.fileStatus.referenced/)
 })
 
-test('opening backups selects history and exposes only history and file-details views', () => {
+test('backups show inline file management on the same page and only operations uses a separate view', () => {
   const f = fixture(async () => ({}))
   f.store.openDialog('backups')
-  f.store.setBackupView('files')
+  f.store.setBackupFilesExpanded(true)
   f.store.closeDialog()
   f.store.openDialog('backups')
   assert.equal(f.state().backupView, 'backups', 'each opening starts at backup history')
+  assert.equal(f.state().backupFilesExpanded, false, 'file management starts folded')
   const render = f.render('BackupsDialog')
   const props = { open: true, t: translate, actions: f.actions }
   const panel = (tree, id) => nodes(tree.props.children).find(node => node.props.id === id)
   const buttons = tree => nodes(tree.props.children).filter(node => node.props.className === 'dshsb-cleanup-view')
+  const toggle = tree => nodes(tree.props.children).find(node => node.props['aria-controls'] === 'dshsb-associated-files-content')
   let dialog = render(props)
   assert.equal(dialog.props.className, 'dshsb-cleanup-dialog')
   assert.equal(dialog.props.contentClassName, 'dshsb-cleanup')
-  assert.deepEqual(buttons(dialog).map(button => button.props.key), ['backups', 'files', 'operations'])
-  assert.deepEqual(buttons(dialog).map(button => button.props['aria-controls']), ['dshsb-backups-backups', 'dshsb-backups-files', 'dshsb-backups-operations'])
-  assert.deepEqual(buttons(dialog).map(button => button.props['aria-pressed']), [true, false, false])
+  assert.deepEqual(buttons(dialog).map(button => button.props.key), ['backups', 'operations'])
+  assert.deepEqual(buttons(dialog).map(button => button.props['aria-controls']), ['dshsb-backups-backups', 'dshsb-backups-operations'])
+  assert.deepEqual(buttons(dialog).map(button => button.props['aria-pressed']), [true, false])
   assert.equal(panel(dialog, 'dshsb-backups-backups').props.hidden, false)
-  assert.equal(panel(dialog, 'dshsb-backups-files').props.hidden, true)
+  assert.equal(panel(dialog, 'dshsb-backups-files'), undefined)
   assert.equal(panel(dialog, 'dshsb-backups-settings'), undefined)
-  buttons(dialog).find(button => button.props.key === 'files').props.onClick()
+  assert.equal(toggle(dialog).props['aria-expanded'], false)
+  assert.equal(nodes(dialog.props.children).some(node => node.type === 'CleanupFileInventory'), false, 'folded management does not query all sessions')
+  toggle(dialog).props.onClick()
   dialog = render(props)
-  assert.equal(f.state().backupView, 'files')
-  assert.deepEqual(buttons(dialog).map(button => button.props['aria-pressed']), [false, true, false])
+  assert.equal(f.state().backupView, 'backups', 'opening file management stays on the backup page')
+  assert.equal(toggle(dialog).props['aria-expanded'], true)
+  const inventory = nodes(dialog.props.children).find(node => node.type === 'CleanupFileInventory')
+  assert.ok(inventory)
+  assert.ok(nodes(panel(dialog, 'dshsb-backups-backups')).includes(inventory), 'file controls belong to the visible backup page')
+  assert.ok(nodes(dialog.props.children).some(node => node.props.id === toggle(dialog).props['aria-controls']))
+  buttons(dialog).find(button => button.props.key === 'operations').props.onClick()
+  dialog = render(props)
+  assert.equal(f.state().backupView, 'operations')
+  assert.deepEqual(buttons(dialog).map(button => button.props['aria-pressed']), [false, true])
   assert.equal(panel(dialog, 'dshsb-backups-backups').props.hidden, true)
-  assert.equal(panel(dialog, 'dshsb-backups-files').props.hidden, false)
+  assert.equal(nodes(dialog.props.children).some(node => node.type === 'CleanupFileInventory'), false)
+  f.store.setBackupView('files')
   f.store.setBackupView('settings')
-  assert.equal(f.state().backupView, 'files', 'settings remain outside the backup manager')
+  assert.equal(f.state().backupView, 'operations', 'file management and settings cannot reintroduce obsolete tabs')
   assert.deepEqual(f.requests, [])
+})
+
+test('reopening backups retires the old library scan without querying or dropping per-backup caches', () => {
+  const f = fixture(async () => { throw new Error('Opening the store alone must not query the Host') })
+  const backup = { path: 'session-health/backup', createdAt: '2026-12-04T00:00:00Z' }
+  const contents = { [backup.path]: { data: backupContentsWith([backupItem('generated')]) } }
+  const verification = { [backup.path]: { data: { status: 'healthy' } } }
+  f.store.openDialog('backups')
+  f.set({ backups: [backup], backupContents: contents, backupVerifications: verification,
+    backupHealthScan: { status: 'invalid', issues: [{ path: '/fixture/.DS_Store' }] } })
+  const revision = f.state().backupHealthRevision
+  f.store.closeDialog()
+  f.store.openDialog('backups')
+  assert.equal(f.state().backupHealthScan, null)
+  assert.ok(f.state().backupHealthRevision > revision)
+  assert.deepEqual(f.state().backupContents, contents)
+  assert.deepEqual(f.state().backupVerifications, verification)
+  assert.deepEqual(f.requests, [], 'reopening never starts a whole-library integrity scan')
+})
+
+test('backup list refresh retires library findings while unchanged file details retain their cache', async () => {
+  const backup = { path: 'session-health/backup', createdAt: '2026-12-04T00:00:00Z' }
+  let release
+  const pending = new Promise(resolve => { release = resolve })
+  const f = fixture(async action => {
+    assert.equal(action, 'list', 'refreshing the list must not start an integrity scan')
+    return pending
+  })
+  const contents = { [backup.path]: { data: backupContentsWith([backupItem('generated')]) } }
+  const verification = { [backup.path]: { data: { status: 'healthy' } } }
+  f.set({ backups: [backup], backupContents: contents, backupVerifications: verification,
+    backupHealthScan: { status: 'invalid', issues: [{ path: '/fixture/.DS_Store' }] } })
+  const refreshing = f.actions.refreshBackups()
+  assert.equal(f.state().backupHealthScan, null, 'old findings disappear before the list request completes')
+  release({ backups: [{ ...backup }] })
+  await refreshing
+  assert.deepEqual(f.state().backupContents, contents)
+  assert.deepEqual(f.state().backupVerifications, verification)
+  assert.deepEqual(f.requests.map(request => request.action), ['list'])
+})
+
+test('only an explicit library scan replaces old findings with the newly returned result', async () => {
+  const health = { status: 'healthy', rootStatus: 'present', scannedAt: '2026-12-04T03:00:00Z',
+    summary: { discovered: 1, healthy: 1, limited: 0, invalid: 0, unreadable: 0, pending: 0, issues: 0 },
+    backups: [{ path: '/fixture/backup', status: 'healthy', errors: [] }], issues: [] }
+  const f = fixture(async action => {
+    assert.equal(action, 'health')
+    return { health }
+  })
+  f.store.openDialog('backups')
+  f.set({ backupHealthScan: { status: 'invalid', issues: [{ path: '/fixture/.DS_Store' }] } })
+  assert.equal(await f.actions.scanBackupLibrary(), health)
+  assert.deepEqual(f.state().backupHealthScan, health)
+  assert.equal(f.state().backupHealthLoading, false)
+  assert.deepEqual(f.requests, [{ action: 'health', body: {} }])
+})
+
+test('late library scan successes and errors cannot restore findings after a list refresh', async () => {
+  for (const failed of [false, true]) {
+    let release
+    let reject
+    const pending = new Promise((resolve, fail) => { release = resolve; reject = fail })
+    const f = fixture(async action => action === 'health' ? pending : { backups: [] })
+    f.store.openDialog('backups')
+    const scanning = f.actions.scanBackupLibrary()
+    assert.equal(f.state().backupHealthLoading, true)
+    await f.actions.refreshBackups()
+    assert.equal(f.state().backupHealthScan, null)
+    if (failed) reject(new Error('old scan failed'))
+    else release({ health: { status: 'invalid', rootStatus: 'present', scannedAt: '2026-12-04T03:00:00Z',
+      summary: { discovered: 0, healthy: 0, limited: 0, invalid: 0, unreadable: 0, pending: 0, issues: 1 },
+      backups: [], issues: [{ path: '/fixture/.DS_Store' }] } })
+    assert.equal(await scanning, null)
+    assert.equal(f.state().backupHealthScan, null, 'the superseded result never returns to the panel')
+    assert.equal(f.state().backupHealthLoading, false)
+    assert.deepEqual(f.requests.map(request => request.action), ['health', 'list'])
+  }
+})
+
+test('file-changing operations retire old library results even if the mutation fails', async () => {
+  for (const action of ['create', 'delete', 'restore', 'remove', 'remove-batch']) {
+    const backup = { path: 'session-health/backup', title: 'Backup' }
+    const f = fixture(async called => {
+      if (called === 'list') return { backups: [backup] }
+      assert.equal(called, action)
+      assert.equal(f.state().backupHealthScan, null, 'the old scan is invalidated before file changes are requested')
+      throw new Error('fixture mutation failed')
+    })
+    f.store.openDialog('backups')
+    f.set({ backups: [backup], backupSelection: [backup.path] })
+    seedBackupContents(f, [backup])
+    if (action === 'remove-batch') f.store.setBackupRemovalPending([backup])
+    f.set({ backupHealthScan: { status: 'healthy', issues: [] } })
+    const revision = f.state().backupHealthRevision
+    const run = () => action === 'create' ? f.actions.backupOne('session-health')
+      : action === 'delete' ? f.actions.deleteOne('session-health')
+        : action === 'restore' ? f.actions.restoreOne(backup)
+          : action === 'remove' ? f.actions.removeOne(backup) : f.actions.removeSelectedBackups()
+    await Promise.resolve(run()).catch(() => {})
+    assert.equal(f.state().backupHealthScan, null)
+    assert.ok(f.state().backupHealthRevision > revision)
+    assert.equal(f.requests.some(request => request.action === 'health'), false)
+  }
 })
 
 test('backup library scan announces concise progress and completion outside the static detail panel', () => {
@@ -1758,10 +2555,9 @@ test('backup library scan announces concise progress and completion outside the 
   assert.equal(nodes(healthPanel(tree)).some(node => node.props.role === 'alert'), true)
 })
 
-test('backup disclosure summaries and restore retention control have 44px touch targets', () => {
-  assert.match(stylesheet, /\.dshsb-backup-metadata > summary, \.dshsb-verification-details > summary \{[^}]*min-height: 44px;/)
+test('backup disclosure summaries have 44px touch targets', () => {
+  assert.match(stylesheet, /\.dshsb-verification-details > summary \{[^}]*min-height: 44px;/)
   assert.match(stylesheet, /\.dshsb-backup-health-details > summary \{[^}]*min-height: 44px;/)
-  assert.match(stylesheet, /\.dshsb-restore-keep \{[^}]*min-height: 44px;/)
   assert.match(stylesheet, /@media \(max-width: 360px\)[^}]*first-child \{ flex-basis: 100%; \}/)
 })
 
@@ -1799,16 +2595,428 @@ test('operation history lists operation metadata, checks state, and exposes only
   assert.deepEqual(f.refreshes, ['refreshList'])
 })
 
-test('unreadable operation records remain visible beside readable rows', () => {
-  const operation = { operationId: 'op-good', kind: 'restore', path: 'backup/path', stage: 'restore-attached', status: 'completed' }
-  const f = fixture(async () => ({}))
-  f.set({ operations: [operation], operationsReadErrors: [{ operationId: 'op-bad', reason: 'invalid record' }] })
-  const tree = f.render('OperationHistory')({ t: translate, actions: f.actions })
-  assert.match(textOf(tree), /op-good/)
-  assert.match(textOf(tree), /invalid record/)
+test('operation history pages from the first page through more to the final page without duplicate rows or diagnostics', async () => {
+  const record = operationId => ({ operationId, kind: 'create', stage: 'backup-published', status: 'completed' })
+  const [first, second, third] = ['op-page-1', 'op-page-2', 'op-page-3'].map(record)
+  const updatedSecond = { ...second, status: 'failed' }
+  const repeated = { id: 'op-unreadable', code: 'bad-record', reason: 'invalid record' }
+  const distinct = { ...repeated, reason: 'record changed' }
+  const cursor = 'next_page-2'
+  const f = fixture(async action => action === 'operations'
+    ? { operations: [first, first, second], errors: [repeated], nextCursor: cursor }
+    : { operations: [updatedSecond, third, third], errors: [{ ...repeated }, distinct] })
+  const render = f.render('OperationHistory')
+  const tree = () => render({ t: translate, actions: f.actions })
+  const more = () => nodes(tree()).find(node => node.props.key === 'load-more-operations')
+  assert.equal(more(), undefined)
+  nodes(tree()).find(node => node.props.key === 'refresh-operations').props.onClick()
+  await flush()
+  assert.deepEqual(f.state().operations, [first, second])
+  assert.equal(f.state().operationsNextCursor, cursor)
+  assert.equal(more().props.disabled, false)
+  for (const locale of ['zh', 'en']) {
+    const t = translationFor(locale)
+    const localized = render({ t, actions: f.actions })
+    assert.equal(textOf(nodes(localized).find(node => node.props.key === 'load-more-operations')), t('operations.more'))
+  }
+  assert.equal((source.match(/key: 'load-more-operations'/g) ?? []).length, 1, 'load more is declared once')
+  assert.match(declaration('OperationHistory'), /key: 'load-more-operations'/, 'the button belongs to operation history, not an unrelated component')
+  more().props.onClick()
+  await flush()
+  assert.deepEqual(f.state().operations, [first, updatedSecond, third], 'overlapping IDs keep their original position and update their DTO')
+  assert.deepEqual(f.state().operationsReadErrors, [repeated, distinct], 'identical id/code/reason diagnostics appear only once across pages')
+  assert.deepEqual(nodes(tree()).filter(node => node.props['data-operation-id']).map(node => node.props['data-operation-id']), [first.operationId, second.operationId, third.operationId])
+  assert.equal(f.state().operationsNextCursor, null, 'omitted nextCursor marks the end for old and new Hosts')
+  assert.equal(more(), undefined)
+  await f.actions.loadMoreOperations()
+  assert.deepEqual(f.requests.map(request => request.action), ['operations', `operations?limit=100&cursor=${cursor}`])
+  assert.ok(f.requests.every(request => request.body === undefined), 'pagination uses read-only GET requests')
 })
 
-test('backup rows let the user retain a backup after restore and request a content verification', async () => {
+test('operation history load more coalesces repeated callbacks and remains disabled while loading', async () => {
+  let release
+  const response = new Promise(resolve => { release = resolve })
+  const first = { operationId: 'op-page-first', kind: 'create', status: 'completed' }
+  const next = { operationId: 'op-page-next', kind: 'create', status: 'completed' }
+  const f = fixture(async () => response)
+  f.set({ operations: [first], operationsNextCursor: 'next_page' })
+  const render = f.render('OperationHistory')
+  const props = { t: translate, actions: f.actions }
+  const button = nodes(render(props)).find(node => node.props.key === 'load-more-operations')
+  button.props.onClick()
+  button.props.onClick()
+  await f.actions.loadMoreOperations()
+  assert.equal(f.requests.length, 1, 'an old callback and a direct action cannot start another request')
+  assert.equal(f.state().operationsLoading, true)
+  assert.deepEqual(f.state().operations, [first], 'the loaded page stays visible')
+  assert.equal(f.state().operationsNextCursor, 'next_page')
+  const pending = render(props)
+  assert.equal(pending.props['aria-busy'], true)
+  assert.equal(nodes(pending).find(node => node.props.key === 'load-more-operations').props.disabled, true)
+  assert.ok(nodes(pending).some(node => node.props.role === 'status' && /operations.moreLoading/.test(textOf(node))))
+  release({ operations: [next], errors: [], nextCursor: null })
+  await flush()
+  assert.deepEqual(f.state().operations, [first, next])
+  assert.equal(f.state().operationsLoading, false)
+  assert.equal(f.state().operationsNextCursor, null)
+})
+
+test('operation checks cannot cancel a pending page or hide its progress', async () => {
+  let release
+  const response = new Promise(resolve => { release = resolve })
+  const first = { operationId: 'op-page-first', kind: 'create', status: 'completed' }
+  const next = { operationId: 'op-page-next', kind: 'create', status: 'completed' }
+  const f = fixture(async () => response)
+  f.set({ operations: [first], operationsNextCursor: 'next_page' })
+  const render = f.render('OperationHistory')
+  const props = { t: translate, actions: f.actions }
+  const page = f.actions.loadMoreOperations()
+  assert.equal(await f.actions.checkOperation(first), undefined, 'an assessment does not supersede a page read')
+  const pending = render(props)
+  assert.equal(f.requests.length, 1)
+  assert.equal(f.state().operationsLoading, true)
+  assert.equal(f.state().operationsNextCursor, 'next_page')
+  assert.equal(nodes(pending).find(node => node.props.key === 'load-more-operations').props.disabled, true)
+  assert.equal(nodes(pending).filter(node => node.props.key === 'check-operation').every(node => node.props.disabled), true,
+    'operation check actions stay disabled while a page is loading')
+  assert.ok(nodes(pending).some(node => node.props.role === 'status' && /operations.moreLoading/.test(textOf(node))))
+  release({ operations: [next], errors: [], nextCursor: null })
+  await page
+  assert.deepEqual(f.state().operations, [first, next])
+  assert.equal(f.state().operationsLoading, false)
+  assert.equal(f.state().operationsNextCursor, null)
+})
+
+test('operation history refresh retires late page responses and errors without clearing the newer loading state', async () => {
+  for (const append of [false, true]) for (const failed of [false, true]) {
+    let resolveOld, rejectOld, resolveNew
+    const oldResponse = new Promise((resolve, reject) => { resolveOld = resolve; rejectOld = reject })
+    const newResponse = new Promise(resolve => { resolveNew = resolve })
+    let reads = 0
+    const f = fixture(async () => ++reads === 1 ? oldResponse : newResponse)
+    const first = { operationId: 'op-old-page', kind: 'create', status: 'completed' }
+    f.set({ operations: [first], operationsReadErrors: [{ id: 'old-error', reason: 'old read issue' }], operationsNextCursor: 'old_cursor' })
+    const oldRead = append ? f.actions.loadMoreOperations() : f.actions.refreshOperations()
+    const freshRead = f.actions.refreshOperations()
+    assert.equal(f.requests.length, 2, 'refresh can supersede either kind of in-flight page')
+    assert.equal(f.requests.at(-1).action, 'operations', 'refresh always starts at the first page')
+    if (failed) rejectOld(new Error('obsolete history error'))
+    else resolveOld({ operations: [{ operationId: 'op-obsolete-page' }], errors: [], nextCursor: 'obsolete_cursor' })
+    await oldRead
+    assert.equal(f.state().operationsLoading, true, 'a retired response cannot unlock the new request')
+    assert.deepEqual(f.state().operations, [first])
+    assert.equal(f.state().operationsError, null)
+    const fresh = { operationId: 'op-fresh-page', kind: 'create', status: 'completed' }
+    resolveNew({ operations: [fresh], errors: [], nextCursor: 'fresh_cursor' })
+    await freshRead
+    assert.deepEqual(f.state().operations, [fresh])
+    assert.deepEqual(f.state().operationsReadErrors, [])
+    assert.equal(f.state().operationsNextCursor, 'fresh_cursor')
+    assert.equal(f.state().operationsLoading, false)
+    assert.equal(f.state().operationsError, null)
+  }
+})
+
+test('operation history append failure preserves records, diagnostics, and cursor for an explicit retry', async () => {
+  const first = { operationId: 'op-retained-page', kind: 'create', status: 'completed' }
+  const next = { operationId: 'op-retried-page', kind: 'create', status: 'completed' }
+  const issues = [{ id: 'op-unreadable', reason: 'original issue' }]
+  let reads = 0
+  const f = fixture(async () => {
+    if (++reads === 1) throw new Error('history connection interrupted')
+    return { operations: [next], errors: [] }
+  })
+  f.set({ operations: [first], operationsReadErrors: issues, operationsNextCursor: 'retry_cursor' })
+  const render = f.render('OperationHistory')
+  const tree = () => render({ t: translate, actions: f.actions })
+  nodes(tree()).find(node => node.props.key === 'load-more-operations').props.onClick()
+  await flush()
+  assert.deepEqual(f.state().operations, [first])
+  assert.deepEqual(f.state().operationsReadErrors, issues)
+  assert.equal(f.state().operationsNextCursor, 'retry_cursor')
+  assert.equal(f.state().operationsLoading, false)
+  const failed = tree()
+  const pagination = nodes(failed).find(node => node.props.className === 'dshsb-operation-pagination')
+  assert.ok(pagination, 'append feedback is placed alongside the bottom pagination control')
+  assert.ok(pagination.children.some(node => node?.props?.role === 'alert' && /history connection interrupted/.test(textOf(node))))
+  const retry = nodes(tree()).find(node => node.props.key === 'load-more-operations')
+  assert.equal(retry.props.disabled, false)
+  assert.equal(textOf(retry), translate('operations.moreRetry'))
+  retry.props.onClick()
+  await flush()
+  assert.deepEqual(f.state().operations, [first, next])
+  assert.equal(f.state().operationsNextCursor, null)
+  assert.equal(f.state().operationsError, null)
+  assert.deepEqual(f.requests.map(request => request.action), [1, 2].map(() => 'operations?limit=100&cursor=retry_cursor'))
+})
+
+test('operation history rejects malformed pages and cursors atomically and allows retrying the same cursor', async () => {
+  const first = { operationId: 'op-valid-page', kind: 'create', status: 'completed' }
+  const next = { operationId: 'op-next-valid-page', kind: 'create', status: 'completed' }
+  const baselineErrors = [{ id: 'op-original-error', reason: 'existing issue' }]
+  const valid = { operations: [next], errors: [] }
+  const malformed = [
+    null, {}, { ...valid, operations: {} }, { ...valid, errors: null },
+    ...[null, [], 'not a record', {}, { operationId: '' }, { operationId: 1 }].map(value => ({ ...valid, operations: [value] })),
+    ...[1, true, {}, [], '', ' ', 'cursor/unsafe', 'cursor\nunsafe', 'a'.repeat(1025)].map(nextCursor => ({ ...valid, nextCursor })),
+    { ...valid, nextCursor: 'retry_cursor' },
+    { operations: [], errors: [], nextCursor: 'empty_page_cursor' },
+  ]
+  for (const payload of malformed) {
+    let reads = 0
+    const f = fixture(async () => ++reads === 1 ? payload : valid)
+    f.set({ operations: [first], operationsReadErrors: baselineErrors, operationsNextCursor: 'retry_cursor' })
+    await f.actions.loadMoreOperations()
+    assert.deepEqual(f.state().operations, [first])
+    assert.deepEqual(f.state().operationsReadErrors, baselineErrors)
+    assert.equal(f.state().operationsNextCursor, 'retry_cursor')
+    assert.equal(f.state().operationsLoading, false)
+    assert.match(f.state().operationsAppendError, /Invalid operation-history response/)
+    await f.actions.loadMoreOperations()
+    assert.deepEqual(f.state().operations, [first, next])
+    assert.equal(f.state().operationsNextCursor, null)
+    assert.equal(f.state().operationsAppendError, null)
+    assert.equal(f.state().operationsError, null)
+    assert.deepEqual(f.requests.map(request => request.action), [1, 2].map(() => 'operations?limit=100&cursor=retry_cursor'))
+  }
+})
+
+test('operation history keeps legacy complete responses compatible and rejects malformed initial pages', async () => {
+  const operation = { operationId: 'op-legacy-page', kind: 'create', status: 'completed' }
+  const legacy = fixture(async () => ({ operations: [operation], errors: [] }))
+  await legacy.actions.refreshOperations()
+  assert.deepEqual(legacy.state().operations, [operation])
+  assert.equal(legacy.state().operationsNextCursor, null)
+  await legacy.actions.loadMoreOperations()
+  assert.deepEqual(legacy.requests.map(request => request.action), ['operations'])
+  const f = fixture(async () => ({ operations: [null], errors: [], nextCursor: 'bad_page' }))
+  await f.actions.refreshOperations()
+  assert.equal(f.state().operations, null)
+  assert.equal(f.state().operationsNextCursor, null)
+  assert.equal(f.state().operationsLoading, false)
+  assert.match(f.state().operationsError, /Invalid operation-history response/)
+})
+
+test('history refresh discards prior assessments and action errors even when the returned DTO is unchanged', async () => {
+  const operation = { operationId: 'op-refresh-assessed', kind: 'delete', status: 'failed' }
+  const removed = { ...operation, operationId: 'op-no-longer-loaded' }
+  const assessment = { status: 'completed', summary: 'Previous check granted a retry', canRetryCaches: true }
+  const f = fixture(async action => action === 'operation-check' ? { operation, assessment }
+    : { operations: [operation], errors: [] })
+  f.set({ operations: [operation, removed], operationsNextCursor: 'old_cursor',
+    operationAssessments: { [operation.operationId]: assessment, [removed.operationId]: assessment },
+    operationErrors: { [operation.operationId]: 'previous action error', [removed.operationId]: 'old removed error' } })
+  const render = f.render('OperationHistory')
+  const tree = () => render({ t: translate, actions: f.actions })
+  const oldRetry = nodes(tree()).find(node => node.props.key === 'canRetryCaches')
+  await f.actions.refreshOperations()
+  assert.deepEqual(f.state().operations, [operation])
+  assert.deepEqual(f.state().operationAssessments, {})
+  assert.deepEqual(f.state().operationErrors, {})
+  assert.doesNotMatch(textOf(tree()), /Previous check granted a retry|previous action error/)
+  assert.equal(nodes(tree()).some(node => node.props.key === 'canRetryCaches'), false)
+  oldRetry.props.onClick()
+  await f.actions.retryOperation(operation)
+  await f.actions.retryOperation(removed)
+  assert.deepEqual(f.requests.map(request => request.action), ['operations'], 'old callbacks have no remaining retry grant')
+  await f.actions.checkOperation(operation)
+  assert.deepEqual(f.state().operationAssessments, { [operation.operationId]: assessment })
+  assert.ok(nodes(tree()).some(node => node.props.key === 'canRetryCaches' && !node.props.disabled))
+})
+
+test('history append invalidates returned and unreadable IDs while preserving assessments on untouched rows', async () => {
+  const operation = operationId => ({ operationId, kind: 'delete', status: 'failed' })
+  const [overlap, untouched, unreadable, next] = ['op-overlap-check', 'op-untouched-check', 'op-unreadable-check', 'op-new-page'].map(operation)
+  const assessment = { status: 'completed', summary: 'Earlier check', canRetryCaches: true }
+  const issue = { id: unreadable.operationId, code: 'bad-record', reason: 'record is now unreadable' }
+  const f = fixture(async () => ({ operations: [{ ...overlap }, next], errors: [issue] }))
+  f.set({ operations: [overlap, untouched, unreadable], operationsNextCursor: 'assessment_page',
+    operationAssessments: Object.fromEntries([overlap, untouched, unreadable].map(record => [record.operationId, assessment])),
+    operationErrors: Object.fromEntries([overlap, untouched, unreadable].map(record => [record.operationId, 'earlier failure'])) })
+  const render = f.render('OperationHistory')
+  const tree = () => render({ t: translate, actions: f.actions })
+  const oldRetries = nodes(tree()).filter(node => node.props.key === 'canRetryCaches')
+  await f.actions.loadMoreOperations()
+  assert.deepEqual(f.state().operations, [overlap, untouched, unreadable, next])
+  assert.deepEqual(f.state().operationAssessments, { [untouched.operationId]: assessment })
+  assert.deepEqual(f.state().operationErrors, { [untouched.operationId]: 'earlier failure' })
+  assert.deepEqual(f.state().operationsReadErrors, [issue])
+  for (const record of [overlap, unreadable]) {
+    const row = nodes(tree()).find(node => node.props['data-operation-id'] === record.operationId)
+    assert.equal(nodes(row).some(node => node.props.key === 'canRetryCaches'), false)
+    assert.doesNotMatch(textOf(row), /Earlier check|earlier failure/)
+  }
+  const preserved = nodes(tree()).find(node => node.props['data-operation-id'] === untouched.operationId)
+  assert.ok(nodes(preserved).some(node => node.props.key === 'canRetryCaches' && !node.props.disabled))
+  oldRetries[0].props.onClick()
+  oldRetries[2].props.onClick()
+  await f.actions.retryOperation(overlap)
+  await f.actions.retryOperation(unreadable)
+  assert.equal(f.requests.length, 1, 'replaced or unreadable rows cannot use captured retry callbacks')
+})
+
+test('failed history reads preserve existing assessments and action errors until a valid replacement arrives', async () => {
+  const operation = { operationId: 'op-read-failed', kind: 'delete', status: 'failed' }
+  const assessment = { status: 'completed', summary: 'Retained check', canRetryCaches: true }
+  for (const append of [false, true]) for (const malformed of [false, true]) {
+    const f = fixture(async () => {
+      if (malformed) return { operations: [null], errors: [] }
+      throw new Error('history unavailable')
+    })
+    f.set({ operations: [operation], operationsNextCursor: 'retained_cursor',
+      operationAssessments: { [operation.operationId]: assessment }, operationErrors: { [operation.operationId]: 'retained action failure' } })
+    await (append ? f.actions.loadMoreOperations() : f.actions.refreshOperations())
+    assert.deepEqual(f.state().operations, [operation])
+    assert.deepEqual(f.state().operationAssessments, { [operation.operationId]: assessment })
+    assert.deepEqual(f.state().operationErrors, { [operation.operationId]: 'retained action failure' })
+    assert.equal(f.state().operationsLoading, false)
+    assert.match(append ? f.state().operationsAppendError : f.state().operationsError,
+      malformed ? /Invalid operation-history response/ : /history unavailable/)
+  }
+})
+
+test('late history responses cannot invalidate a newer assessment or action error', async () => {
+  const operation = { operationId: 'op-late-read', kind: 'delete', status: 'failed' }
+  const assessment = { status: 'completed', summary: 'Newer check', canRetryCaches: true }
+  for (const rejected of [false, true]) {
+    let resolveOld, rejectOld
+    const pending = new Promise((resolve, reject) => { resolveOld = resolve; rejectOld = reject })
+    let reads = 0
+    const f = fixture(async action => action === 'operation-check' ? { operation, assessment }
+      : ++reads === 1 ? pending : { operations: [operation], errors: [] })
+    f.set({ operations: [operation], operationsNextCursor: 'late_cursor' })
+    const oldRead = f.actions.loadMoreOperations()
+    await f.actions.refreshOperations()
+    await f.actions.checkOperation(operation)
+    const before = f.state()
+    if (rejected) rejectOld(new Error('obsolete failure'))
+    else resolveOld({ operations: [operation], errors: [{ id: operation.operationId, reason: 'obsolete diagnostic' }] })
+    await oldRead
+    assert.deepEqual(f.state(), before, 'a retired response changes neither the new result nor diagnostics')
+  }
+})
+
+for (const action of ['checkOperation', 'retryOperation']) for (const malformed of [false, true]) {
+  test(`new ${action} consumes its old assessment and requires a fresh check after ${malformed ? 'an invalid response' : 'failure'}`, async () => {
+    const operation = { operationId: 'op-assessment-lifecycle', kind: 'delete', status: 'failed' }
+    const assessment = { status: 'completed', summary: 'Obsolete granted check', canRetryCaches: true }
+    const fresh = { ...assessment, summary: 'Fresh successful check' }
+    let resolveRequest, rejectRequest
+    const pending = new Promise((resolve, reject) => { resolveRequest = resolve; rejectRequest = reject })
+    let attempts = 0
+    const route = action === 'retryOperation' ? 'operation-retry' : 'operation-check'
+    const f = fixture(async () => ++attempts === 1 ? pending : { operation, assessment: fresh })
+    f.set({ operations: [operation], operationAssessments: { [operation.operationId]: assessment },
+      operationErrors: { [operation.operationId]: 'obsolete failure' } })
+    const render = f.render('OperationHistory')
+    const tree = () => render({ t: translate, actions: f.actions })
+    const oldRetry = nodes(tree()).find(node => node.props.key === 'canRetryCaches')
+    const request = f.actions[action](operation)
+    assert.equal(f.state().operationAssessments[operation.operationId] == null, true)
+    assert.doesNotMatch(textOf(tree()), /Obsolete granted check|obsolete failure/)
+    assert.equal(nodes(tree()).some(node => node.props.key === 'canRetryCaches'), false)
+    assert.ok(nodes(tree()).find(node => node.props.key === 'check-operation').props.disabled)
+    oldRetry.props.onClick()
+    await f.actions.checkOperation(operation)
+    await f.actions.retryOperation(operation)
+    assert.equal(f.requests.length, 1, 'neither old callbacks nor direct actions duplicate an in-flight assessment')
+    if (malformed) resolveRequest({ operation, assessment: { status: 'completed' } })
+    else rejectRequest(new Error('latest assessment failed'))
+    assert.equal(await request, null)
+    assert.equal(f.state().operationBusy, null)
+    assert.equal(f.state().operationAssessments[operation.operationId] == null, true)
+    assert.ok(nodes(tree()).some(node => node.props.role === 'alert'
+      && (malformed ? /Invalid operation-assessment response/ : /latest assessment failed/).test(textOf(node))))
+    assert.equal(nodes(tree()).find(node => node.props.key === 'check-operation').props.disabled, false)
+    oldRetry.props.onClick()
+    await f.actions.retryOperation(operation)
+    assert.equal(f.requests.length, 1, 'failure cannot reactivate an old follow-up permission')
+    await f.actions.checkOperation(operation)
+    assert.deepEqual(f.state().operationAssessments[operation.operationId], fresh)
+    assert.equal(f.state().operationErrors[operation.operationId], null)
+    assert.ok(nodes(tree()).some(node => node.props.key === 'canRetryCaches' && !node.props.disabled))
+    assert.deepEqual(f.requests.map(request => request.action), [route, 'operation-check'])
+  })
+}
+
+test('unreadable operation records remain visible beside readable rows and are announced through a persistent live region', async () => {
+  const operation = { operationId: 'op-good', kind: 'restore', path: 'backup/path', stage: 'restore-attached', status: 'completed' }
+  const issue = { id: 'op-bad', reason: 'invalid record' }
+  let payload = { operations: [operation], errors: [] }
+  const f = fixture(async () => payload)
+  const render = f.render('OperationHistory')
+  const tree = () => render({ t: translate, actions: f.actions })
+  const region = value => nodes(value).find(node => node.props.className === 'dshsb-diagnostics')
+  // The region must already be mounted: diagnostics arrive after a successful
+  // page load, and a container first inserted together with its text is not
+  // reliably announced.
+  const initial = region(tree())
+  assert.ok(initial, 'the live region is mounted before any diagnostic exists')
+  assert.equal(initial.props.role, 'status')
+  assert.equal(initial.props['aria-live'], 'polite')
+  assert.equal(initial.props['aria-atomic'], 'true')
+  assert.equal(initial.children.length, 0)
+  payload = { operations: [operation], errors: [issue] }
+  await f.actions.refreshOperations()
+  assert.match(textOf(tree()), /op-good/)
+  assert.match(textOf(tree()), /invalid record/)
+  assert.match(textOf(region(tree())), /invalid record/)
+  assert.equal(nodes(tree()).filter(node => node.props.className === 'dshsb-diagnostics').length, 1,
+    'all read diagnostics share one live region')
+  payload = { operations: [operation], errors: [] }
+  await f.actions.refreshOperations()
+  assert.equal(region(tree()).children.length, 0, 'a clean successful refresh empties the live region')
+})
+
+test('history preserves original and historical Trash paths through refresh and read-only checks', async () => {
+  const path = '/fixture/session-backups/session-history/snapshot'
+  const trashPath = '/Users/fixture/.Trash/备份 snapshot 2'
+  const operation = { operationId: 'op-history-trash', kind: 'remove', sessionId: 'session-history', path,
+    stage: 'remove-backup-complete', status: 'completed', receipt: { path, trashed: true, trashPath },
+    recordingWarning: { message: 'historical receipt checkpoint warning' } }
+  const assessment = { status: 'completed', summary: 'The original backup path is absent', canRetryCaches: false, canRetryAttachment: false, canRecoverBackup: false }
+  const f = fixture(async action => action === 'operation-check' ? { operation, assessment } : { operations: [operation], errors: [] })
+  await f.actions.refreshOperations()
+  const render = f.render('OperationHistory')
+  for (const phase of ['initial', 'checked', 'refreshed']) {
+    if (phase === 'checked') await f.actions.checkOperation(operation)
+    if (phase === 'refreshed') await f.actions.refreshOperations()
+    for (const locale of ['zh', 'en']) {
+      const t = translationFor(locale)
+      const tree = render({ t, actions: f.actions })
+      const text = textOf(tree)
+      assert.ok(text.includes(path), `${phase}: session ID must not replace the original path`)
+      assert.ok(text.includes(trashPath))
+      assert.ok(text.includes('session-history'))
+      assert.ok(text.includes(t('operations.trashReceiptHint')))
+      assert.match(text, locale === 'zh' ? /未核验该路径当前是否存在或仍可恢复/ : /Current existence and recoverability.*have not been checked/)
+      assert.ok(text.includes(t('operations.recordingWarning', { id: operation.operationId, message: operation.recordingWarning.message })))
+      const paths = nodes(tree).filter(node => node.type === 'code' && [path, trashPath].includes(textOf(node)))
+      assert.equal(paths.length, 2)
+      assert.ok(paths.every(node => node.props.className === 'dshsb-impact-path'), 'full text uses the existing user-select:text path rule')
+      assert.deepEqual(nodes(tree).filter(node => node.type === 'Button').map(node => node.props.key), ['refresh-operations', 'check-operation'])
+    }
+  }
+  assert.deepEqual(f.requests.map(request => request.action), ['operations', 'operation-check', 'operations'], 'refresh and checking never replay removal')
+  assert.match(stylesheet, /\.dshsb-impact-path \{[^}]*user-select: text;/)
+})
+
+test('history never invents a Trash receipt from an old or invalid record', () => {
+  const path = '/fixture/session-backups/session-old/snapshot'
+  for (const receipt of [undefined, {}, { path: '/wrong/snapshot', trashed: true, trashPath: '/Trash/wrong' },
+    { path, trashed: true }, { path, trashed: true, trashPath: '.Trash/relative' },
+    { path, trashed: true, trashPath: '/Trash/../snapshot' }, { path, trashed: false, trashPath: '/Trash/old' }]) {
+    const f = fixture(async () => ({}))
+    f.set({ operations: [{ operationId: 'op-old', kind: 'remove', stage: 'remove-backup-complete', status: 'completed', sessionId: 'session-old', path,
+      result: { path, trashed: true, trashPath: '/Trash/not-a-public-receipt' }, receipt }] })
+    const tree = f.render('OperationHistory')({ t: translationFor('en'), actions: f.actions })
+    assert.ok(textOf(tree).includes(path))
+    assert.equal(textOf(tree).includes('Trash path confirmed at the time:'), false)
+    assert.equal(textOf(tree).includes('/Trash/not-a-public-receipt'), false)
+  }
+})
+
+test('backup rows restore directly and allow optional content verification', async () => {
   const path = 'session-verify/backup'
   const backup = { path, title: 'Fixture', restorable: true, payloads: { generated: false, artifacts: false, attachments: false } }
   const verification = { path, sessionId: 'session-verify', verifiedAt: '2026-12-01T00:00:00Z', status: 'limited',
@@ -1818,19 +3026,15 @@ test('backup rows let the user retain a backup after restore and request a conte
   const row = () => f.render('BackupRow')({ backup, pending: false, t: translate, actions: f.actions })
   let tree = row()
   const keep = nodes(tree).find(node => node.props.name === 'keepBackup')
-  assert.equal(keep.props.checked, false, 'keeping a backup defaults off for compatibility')
+  assert.equal(keep, undefined, 'restoring does not offer a backup-retention choice')
   const metadata = nodes(tree).find(node => node.props.className === 'dshsb-backup-metadata')
-  assert.ok(metadata, 'version and payload declarations are grouped into a disclosure')
-  assert.equal(Object.hasOwn(metadata.props, 'open'), false, 'secondary metadata is collapsed by default')
-  assert.ok(nodes(metadata).some(node => textOf(node).includes('dialog.backups.version')))
-  assert.equal(nodes(metadata).includes(keep), false, 'the restore-retention control stays visible outside the disclosure')
+  assert.equal(metadata, undefined, 'restore controls do not require internal backup metadata')
   const initialActions = nodes(tree).filter(node => node.type === 'Button')
   assert.deepEqual(initialActions.map(node => node.props.key), ['restore', 'verify', 'remove'])
   assert.equal(initialActions[0].props.variant, 'primary')
   assert.equal(initialActions[1].props.variant, 'outline')
   assert.equal(initialActions[2].props.variant, 'outline')
   assert.equal(initialActions[2].props.className, 'dshsb-danger')
-  keep.props.onChange({ target: { checked: true } })
   const verify = () => nodes(row()).find(node => node.props.key === 'verify')
   verify().props.onClick()
   await flush()
@@ -1846,8 +3050,9 @@ test('backup rows let the user retain a backup after restore and request a conte
   assert.deepEqual(f.requests, [{ action: 'verify', body: { path } }])
   nodes(tree).find(node => node.props.key === 'restore').props.onClick()
   await flush()
-  assert.equal(f.wireRequests[1].body.keepBackup, true)
+  assert.deepEqual(f.wireRequests[1].body, { path, operationId: f.wireRequests[1].body.operationId })
   assert.match(f.wireRequests[1].body.operationId, /^op-[0-9a-f-]{36}$/i)
+  assert.equal(f.state().backupStatus.details.some(detail => detail.key === 'status.restoreBackupRemoveFailed'), true)
 })
 
 test('backup rows keep invalid verification alerts visible and fold their detailed reasons', async () => {
@@ -1870,28 +3075,93 @@ test('backup rows keep invalid verification alerts visible and fold their detail
   assert.match(textOf(details), /digest mismatch/)
 })
 
-test('cleanup settings retain their own dialog, read path and save-time close guard', async () => {
-  const f = fixture(async () => ({ settings: { cleanupOnDelete: false, cleanupAttachmentsOnDelete: false, editable: true } }))
-  const render = f.render('CleanupDialog', true)
-  render({ open: false, t: translate, actions: f.actions })
-  assert.deepEqual(f.requests, [])
-  f.store.openDialog('cleanup')
-  let dialog = render({ open: true, t: translate, actions: f.actions })
-  await flush()
-  assert.match(dialog.props.title, /^cleanup.viewSettings/)
-  assert.equal(dialog.props.children.type, f.context.CleanupSettings)
-  assert.deepEqual(f.requests, [{ action: 'cleanup-settings', body: undefined }])
-  assert.equal(f.state().cleanupSettings.cleanupOnDelete, false)
-  assert.equal(f.state().cleanupSettings.cleanupAttachmentsOnDelete, false)
-  f.set({ cleanupSaving: true })
-  dialog = render({ open: true, t: translate, actions: f.actions })
-  assert.equal(dialog.props.footer.props.disabled, true)
-  dialog.props.onClose()
-  assert.equal(f.state().dialog, 'cleanup')
-  f.set({ cleanupSaving: false })
-  dialog.props.onClose()
-  assert.equal(f.state().dialog, null)
+test('verification details distinguish session-only, attachment-only and generated-only backups from absent categories', () => {
+  for (const locale of ['zh', 'en']) {
+    const t = translationFor(locale)
+    for (const [kind, counts] of [
+      ['session-only', { generated: 0, artifacts: 0, attachments: 0 }],
+      ['attachment-only', { generated: 0, artifacts: 0, attachments: 2 }],
+      ['generated-only', { generated: 3, artifacts: 0, attachments: 0 }],
+    ]) {
+      const path = `session-${kind}/backup`
+      const f = fixture(async () => ({}))
+      const checks = { logs: { status: 'healthy' }, ...Object.fromEntries(Object.entries(counts).map(([part, count]) => [part, {
+        status: count > 0 ? 'healthy' : 'absent', count, skipped: 0,
+      }])) }
+      f.set({ backupVerifications: { [path]: { data: { status: 'healthy', verifiedAt: '2026-12-04T00:00:00Z', checks, errors: [] } } } })
+      const row = f.render('BackupRow')({ backup: { path, title: kind }, pending: false, t, actions: f.actions })
+      const summary = nodes(row).find(node => node.props.role === 'status')
+      assert.ok(textOf(summary).startsWith(t('verification.healthy')), `${locale}: ${kind} summary applies to backed-up contents`)
+      const details = nodes(row).find(node => node.props.className === 'dshsb-verification-details')
+      assert.ok(details)
+      assert.equal(Object.hasOwn(details.props, 'open'), false, 'per-category information stays collapsed')
+      for (const [part, count] of Object.entries(counts)) {
+        const line = nodes(details).find(node => node.props.key === part)
+        assert.equal(textOf(line).replace(/\s+/g, ' ').trim(), `${t(`verification.part.${part}`)} · ${t(count > 0 ? 'verification.check.healthy' : 'verification.absent')} · ${t('verification.count', { count })}`)
+        if (count === 0) assert.equal(textOf(line).includes(t('verification.check.healthy')), false, 'an empty category never claims its contents passed verification')
+      }
+      assert.equal(nodes(row).some(node => node.props.className === 'dshsb-backup-metadata'), false)
+    }
+  }
 })
+
+test('verification details disclose skipped contents without turning empty or damaged checks into success', () => {
+  const path = 'session-skipped/backup'
+  const f = fixture(async () => ({}))
+  f.set({ backupVerifications: { [path]: { data: { status: 'limited', verifiedAt: '2026-12-04T00:00:00Z', errors: [], checks: {
+    logs: { status: 'healthy' },
+    generated: { status: 'limited', count: 2, skipped: 1 },
+    artifacts: { status: 'healthy', count: 0, skipped: 2 },
+    attachments: { status: 'invalid', count: 0, skipped: 1, reason: 'Missing payload' },
+  } } } } })
+  const row = f.render('BackupRow')({ backup: { path }, pending: false, t: translate, actions: f.actions })
+  const details = nodes(row).find(node => node.props.className === 'dshsb-verification-details')
+  const line = part => textOf(nodes(details).find(node => node.props.key === part))
+  assert.match(line('generated'), /verification.check.limited.*verification.count.*"count":2.*verification.skipped.*"count":1/)
+  assert.match(line('artifacts'), /verification.check.limited.*verification.count.*"count":0.*verification.skipped.*"count":2/)
+  assert.doesNotMatch(line('artifacts'), /verification.absent|verification.check.healthy/)
+  assert.match(line('attachments'), /verification.invalid.*verification.skipped.*Missing payload/)
+  assert.doesNotMatch(line('attachments'), /verification.absent|verification.check.healthy/)
+  const summary = nodes(row).find(node => node.props.role === 'status')
+  assert.match(textOf(summary), /verification.limited/)
+  assert.doesNotMatch(textOf(summary), /verification.count|verification.skipped/)
+})
+
+test('verification details support old-server zero counts while preserving legacy unknown contents', () => {
+  const path = 'session-legacy/backup'
+  const f = fixture(async () => ({}))
+  f.set({ backupVerifications: { [path]: { data: { status: 'limited', verifiedAt: '2026-12-04T00:00:00Z', errors: [], checks: {
+    logs: { status: 'healthy' },
+    generated: { status: 'healthy', count: 0 },
+    artifacts: { status: 'unverified', legacy: true },
+    attachments: { status: 'healthy' },
+  } } } } })
+  const row = f.render('BackupRow')({ backup: { path }, pending: false, t: translate, actions: f.actions })
+  const details = nodes(row).find(node => node.props.className === 'dshsb-verification-details')
+  const line = part => textOf(nodes(details).find(node => node.props.key === part))
+  assert.match(line('generated'), /verification.absent.*verification.count.*"count":0/)
+  assert.doesNotMatch(line('generated'), /verification.check.healthy/)
+  assert.match(line('artifacts'), /verification.unverified.*verification.legacy/)
+  assert.doesNotMatch(line('artifacts'), /verification.absent|verification.count|verification.check.healthy/)
+  assert.match(line('attachments'), /verification.check.healthy/)
+  assert.doesNotMatch(line('attachments'), /verification.absent|verification.count/)
+})
+
+test('verification and library scan translations limit success to contents actually backed up', () => {
+  const zh = translationFor('zh')
+  const en = translationFor('en')
+  assert.equal(zh('verification.healthy'), '已备份内容校验通过')
+  assert.equal(en('verification.healthy'), 'Backed-up contents passed verification')
+  for (const [t, backedUp] of [[zh, /已备份/], [en, /backed-up/i]]) {
+    assert.match(t('dialog.backups.healthStatus.healthy'), backedUp)
+    assert.match(t('dialog.backups.healthNote'), backedUp)
+    assert.ok(t('verification.absent'))
+    assert.ok(t('verification.check.limited'))
+    assert.ok(t('verification.count', { count: 2 }).includes('2'))
+    assert.ok(t('verification.skipped', { count: 1 }).includes('1'))
+  }
+})
+
 
 test('cleanup layout uses a viewport-bounded wide dialog and one shrinkable scrolling content region', () => {
   const dialog = source.match(/\.dshsb-cleanup-dialog\[role="dialog"\] \{[^}]+\}/)?.[0]
@@ -1914,7 +3184,7 @@ const removalFile = (id, sessionId = 'session-a', source = 'artifacts') => ({
 })
 const removalPlan = (files, scope = 'selected') => ({ token: 'fixture-plan', scope, count: files.length, bytes: files.length * 10, files, expiresAt: Date.now() + 300_000 })
 function selectRemoval(f, files) {
-  f.store.openDialog('backups'); f.store.setBackupView('files')
+  f.store.openDialog('backups'); f.store.setBackupFilesExpanded(true)
   for (const file of files) {
     const group = files.filter(row => row.sessionId === file.sessionId)
     f.store.setCleanupFiles(file.sessionId, group)
@@ -1974,7 +3244,7 @@ test('selected preview sends only stable identifiers; cancel preserves selection
 
 test('all-files preview never derives its scope from loaded rows or automatic-cleanup switches', async () => {
   const f = fixture(async () => ({ plan: removalPlan([removalFile('unexpanded')], 'all') }))
-  f.store.openDialog('backups'); f.store.setBackupView('files')
+  f.store.openDialog('backups'); f.store.setBackupFilesExpanded(true)
   f.set({ cleanupSettings: { cleanupOnDelete: false, cleanupAttachmentsOnDelete: false } })
   await f.actions.previewCleanupRemoval('all')
   assert.deepEqual(f.requests, [{ action: 'cleanup-remove-preview', body: { scope: 'all' } }])
@@ -1982,125 +3252,127 @@ test('all-files preview never derives its scope from loaded rows or automatic-cl
   assert.deepEqual(f.state().cleanupLoadedFiles, {})
 })
 
-test('confirmation requires acknowledgement, blocks repeats, and refreshes only after the confirmed result', async () => {
-  const files = [removalFile('one')]
-  const f = fixture(async action => action === 'cleanup-remove'
-    ? { result: { removed: 1, bytes: 10, retained: 0, failed: [] } }
-    : { settings: { cleanupOnDelete: false, cleanupAttachmentsOnDelete: false, pending: [], attachmentPending: [] } })
-  selectRemoval(f, files)
-  f.set({ cleanupRemovalPlan: removalPlan(files) })
-  assert.equal(await f.actions.confirmCleanupRemoval(), null)
-  assert.equal(f.requests.length, 0)
-  const render = f.render('CleanupRemovalDialog', true)
-  const props = { open: true, t: key => key, actions: f.actions }
-  let dialog = render(props)
-  let confirm = nodes(dialog.props.footer).find(node => node.props.children === 'cleanup.removeConfirm')
-  assert.equal(confirm.props.disabled, true)
-  confirm.props.onClick()
-  assert.equal(f.requests.length, 0)
-  nodes(dialog.props.children).find(node => node.type === 'input').props.onChange({ target: { checked: true } })
-  dialog = render(props)
-  confirm = nodes(dialog.props.footer).find(node => node.props.children === 'cleanup.removeConfirm')
-  assert.equal(confirm.props.disabled, false)
-  confirm.props.onClick()
-  assert.equal(f.state().cleanupRemovalBusy, true)
-  await f.actions.confirmCleanupRemoval(true)
-  await flush()
-  assert.deepEqual(f.requests, [
-    { action: 'cleanup-remove', body: { token: 'fixture-plan', confirmed: true } },
-    { action: 'cleanup-settings', body: undefined },
-  ])
-  assert.equal(f.state().cleanupRemovalPlan, null)
-  assert.deepEqual(f.state().cleanupSelection, [])
-  assert.equal(f.state().cleanupFileRevision, 1)
-  assert.equal(f.state().cleanupRemovalResult.removed, 1)
-})
 
-test('view switches invalidate removal previews and file deletion is available only in the files view', async () => {
+test('folding inline file management invalidates previews and blocks stale file deletion', async () => {
   const files = [removalFile('one')]
   const f = fixture(async action => action === 'cleanup-remove' ? { result: { removed: 1 } } : { plan: removalPlan(files) })
   selectRemoval(f, files)
-  f.set({ cleanupRemovalPlan: removalPlan(files), cleanupRemovalError: 'old preview failure', removePending: 'backup-a', removeScope: 'all' })
+  f.set({ cleanupRemovalPlan: removalPlan(files), cleanupRemovalError: 'old preview failure' })
   const revision = f.state().cleanupDialogRevision
   const oldDialog = f.render('CleanupRemovalDialog')({ open: f.context.cleanupFileViewActive(f.state()), t: translate, actions: f.actions })
   assert.equal(oldDialog?.props?.open, true)
-  f.store.setBackupView('backups')
+  f.store.setBackupFilesExpanded(false)
   assert.equal(f.state().backupView, 'backups')
+  assert.equal(f.state().backupFilesExpanded, false)
   assert.equal(f.state().cleanupDialogRevision, revision + 1)
   assert.equal(f.state().cleanupRemovalPlan, null)
   assert.equal(f.state().cleanupRemovalError, null)
-  assert.equal(f.state().removePending, null)
-  assert.equal(f.state().removeScope, 'session')
   assert.equal(f.render('CleanupRemovalDialog')({ open: f.context.cleanupFileViewActive(f.state()), t: translate, actions: f.actions }), null)
-  assert.equal(await f.actions.confirmCleanupRemoval(true), null, 'a stale confirmation cannot delete after leaving files')
+  assert.equal(await f.actions.confirmCleanupRemoval(true), null, 'a stale confirmation cannot delete after folding file management')
   await f.actions.previewCleanupRemoval('selected')
-  assert.deepEqual(f.requests, [], 'preview and confirmation are both gated outside the files view')
+  assert.deepEqual(f.requests, [], 'preview and confirmation are gated while file management is folded')
 
   f.set({ cleanupRemovalPlan: removalPlan(files) })
-  assert.equal(await f.actions.confirmCleanupRemoval(true), null, 'even a stale/forged plan cannot confirm outside files')
+  assert.equal(await f.actions.confirmCleanupRemoval(true), null, 'even a stale plan cannot confirm while the file controls are hidden')
   assert.deepEqual(f.requests, [])
-  f.store.setBackupView('files')
+  f.store.setBackupFilesExpanded(true)
   await f.actions.previewCleanupRemoval('selected')
   assert.deepEqual(f.requests, [{ action: 'cleanup-remove-preview', body: { scope: 'selected', items: files.map(({ sessionId, source, id }) => ({ sessionId, source, id })) } }])
+  const planRevision = f.state().cleanupDialogRevision
+  f.store.setBackupView('operations')
+  assert.equal(f.state().cleanupDialogRevision, planRevision + 1)
+  assert.equal(f.state().cleanupRemovalPlan, null)
+  assert.equal(await f.actions.confirmCleanupRemoval(true), null, 'leaving for operation history also retires the plan')
 })
 
-test('busy file preview cannot be closed or switched, is not repeated, and later view changes clear its plan', async () => {
+test('backup removal and same-page source-file management cannot reuse each other\'s pending confirmation', () => {
+  const files = [removalFile('one')]
+  const backup = { path: 'session-a/backup', title: 'Backup' }
+  const f = fixture(async () => { assert.fail('changing the displayed confirmation must not delete anything') })
+  selectRemoval(f, files)
+  f.set({ cleanupRemovalPlan: removalPlan(files) })
+  f.store.setRemovePending(backup.path)
+  assert.equal(f.state().backupFilesExpanded, false)
+  assert.equal(f.state().cleanupRemovalPlan, null)
+  assert.equal(f.state().removePending, backup.path)
+  f.store.setRemoveScope('all')
+  f.store.setBackupFilesExpanded(true)
+  assert.equal(f.state().removePending, null)
+  assert.equal(f.state().removeScope, 'session')
+  f.set({ cleanupRemovalPlan: removalPlan(files) })
+  f.store.setBackupRemovalPending([backup])
+  assert.equal(f.state().backupFilesExpanded, false)
+  assert.equal(f.state().cleanupRemovalPlan, null)
+  f.store.setBackupFilesExpanded(true)
+  assert.equal(f.state().backupRemovalPending, null)
+  assert.deepEqual(f.state().cleanupSelection.length, 1, 'changing panels preserves the deliberate source-file selection')
+  assert.deepEqual(f.requests, [])
+})
+
+test('busy file preview cannot be folded, closed or switched, and a later fold clears its plan', async () => {
   let resolvePreview
   const f = fixture(() => new Promise(resolve => { resolvePreview = resolve }))
-  f.store.openDialog('backups'); f.store.setBackupView('files')
+  f.store.openDialog('backups'); f.store.setBackupFilesExpanded(true)
   const revision = f.state().cleanupDialogRevision
   const pending = f.actions.previewCleanupRemoval('all')
   await f.actions.previewCleanupRemoval('all')
   assert.equal(f.requests.length, 1)
   assert.equal(f.state().cleanupRemovalBusy, true)
-  f.store.setBackupView('backups')
+  f.store.setBackupFilesExpanded(false)
+  f.store.setBackupView('operations')
   f.store.closeDialog()
   assert.equal(f.state().dialog, 'backups')
-  assert.equal(f.state().backupView, 'files')
+  assert.equal(f.state().backupView, 'backups')
+  assert.equal(f.state().backupFilesExpanded, true)
   assert.equal(f.state().cleanupDialogRevision, revision)
   resolvePreview({ plan: removalPlan([removalFile('late')], 'all') })
   await pending
   assert.equal(f.state().cleanupRemovalPlan.count, 1)
   assert.equal(f.state().cleanupRemovalBusy, false)
-  f.store.setBackupView('backups')
+  f.store.setBackupFilesExpanded(false)
   assert.equal(f.state().cleanupRemovalPlan, null)
   assert.equal(f.state().cleanupDialogRevision, revision + 1)
 })
 
-test('every backup-manager busy operation disables view switching and closing', () => {
-  for (const flag of ['removeBusy', 'restoreBusy', 'cleanupSaving', 'cleanupRemovalBusy']) {
-    const f = fixture(async () => ({}))
-    f.store.openDialog('backups')
-    f.store.setBackupView('files')
-    f.set({ [flag]: true })
-    const before = f.state()
-    const dialog = f.render('BackupsDialog')({ open: true, t: translate, actions: f.actions })
-    const buttons = nodes(dialog.props.children).filter(node => node.props.className === 'dshsb-cleanup-view')
-    assert.equal(buttons.length, 3)
-    assert.ok(buttons.every(button => button.props.disabled), flag)
-    assert.equal(dialog.props.footer.props.disabled, true, flag)
-    buttons.find(button => button.props.key === 'backups').props.onClick()
-    dialog.props.onClose()
-    f.store.openDialog('confirmDelete')
-    assert.equal(f.state().dialog, 'backups', flag)
-    assert.equal(f.state().backupView, 'files', flag)
-    assert.equal(f.state().cleanupDialogRevision, before.cleanupDialogRevision, flag)
-    assert.deepEqual(f.requests, [])
-  }
+test('invalidated file previews release their own lock but cannot release or replace a newer preview', async () => {
+  let resolveOld, resolveNew
+  let requests = 0
+  const f = fixture(() => new Promise(resolve => { if (++requests === 1) resolveOld = resolve; else resolveNew = resolve }))
+  f.store.openDialog('backups'); f.store.setBackupFilesExpanded(true)
+  const oldPreview = f.actions.previewCleanupRemoval('all')
+  f.set({ cleanupDialogRevision: f.state().cleanupDialogRevision + 1 })
+  resolveOld({ plan: removalPlan([removalFile('old')], 'all') })
+  await oldPreview
+  assert.equal(f.state().cleanupRemovalBusy, false, 'invalidated requests must not strand their lock')
+  assert.equal(f.state().cleanupRemovalPlan, null)
+
+  requests = 0
+  const retired = f.actions.previewCleanupRemoval('all')
+  f.set({ cleanupDialogRevision: f.state().cleanupDialogRevision + 1, cleanupRemovalBusy: false })
+  const current = f.actions.previewCleanupRemoval('all')
+  resolveOld({ plan: removalPlan([removalFile('retired')], 'all') })
+  await retired
+  assert.equal(f.state().cleanupRemovalBusy, true, 'the older finally cannot release the current request lock')
+  assert.equal(f.state().cleanupRemovalPlan, null)
+  resolveNew({ plan: { ...removalPlan([removalFile('current')], 'all'), token: 'current-plan' } })
+  await current
+  assert.equal(f.state().cleanupRemovalBusy, false)
+  assert.equal(f.state().cleanupRemovalPlan.token, 'current-plan')
 })
 
+
 test('late file previews cannot repopulate a parent replaced by an external lifecycle change', async () => {
-  for (const dialog of [null, 'confirmDelete']) {
+  for (const patch of [{ dialog: null }, { dialog: 'confirmDelete' }, { backupFilesExpanded: false }, { backupView: 'operations' }]) {
     let resolvePreview
     const f = fixture(() => new Promise(resolve => { resolvePreview = resolve }))
     f.store.openDialog('backups')
-    f.store.setBackupView('files')
+    f.store.setBackupFilesExpanded(true)
     const pending = f.actions.previewCleanupRemoval('all')
     // Simulate external teardown; ordinary user close/switch is covered by the busy guards.
-    f.set({ dialog, cleanupDialogRevision: f.state().cleanupDialogRevision + 1, cleanupRemovalBusy: false, cleanupRemovalPlan: null })
+    f.set({ ...patch, cleanupDialogRevision: f.state().cleanupDialogRevision + 1, cleanupRemovalBusy: false, cleanupRemovalPlan: null })
     resolvePreview({ plan: removalPlan([removalFile('late')], 'all') })
     assert.equal(await pending, null)
-    assert.equal(f.state().dialog, dialog)
+    for (const [key, value] of Object.entries(patch)) assert.equal(f.state()[key], value)
     assert.equal(f.state().cleanupRemovalPlan, null)
     assert.equal(f.state().cleanupRemovalBusy, false)
     assert.equal(f.state().cleanupRemovalError, null)
@@ -2158,11 +3430,55 @@ test('per-session select-all includes rows beyond the fifty rendered records and
   assert.equal(Object.keys(f.state().cleanupLoadedFiles).length, 1)
 })
 
+test('session file groups page independently and same-name selections retain their source and path', async () => {
+  const uploads = Array.from({ length: 55 }, (_, i) => ({ ...removalFile(`file-${i}`, 'session-a', 'attachments'), kind: 'artifact' }))
+  const generated = Array.from({ length: 61 }, (_, i) => ({ ...removalFile(`file-${i}`, 'session-a', 'generated'), kind: 'image' }))
+  const files = [...generated, ...uploads, removalFile('registered'), removalFile('delivered', 'session-a', 'delivered'),
+    { ...removalFile('future', 'session-a', 'future-source'), readOnly: true }]
+  const f = fixture(async action => { assert.equal(action, 'cleanup-files'); return { files, errors: [], fingerprint: 'groups-v1' } })
+  const render = f.render('CleanupSessionFiles', true)
+  const props = { group: { sessionId: 'session-a', title: 'Session', count: files.length, bytes: files.length * 10, fingerprint: 'groups-v1' }, t: translationFor('zh'), actions: f.actions }
+  nodes(render(props)).find(node => node.props.className === 'dshsb-session-toggle').props.onClick()
+  render(props); await flush()
+  let tree = render(props)
+  const groups = () => nodes(tree).filter(node => node.props['data-file-group'])
+  const group = category => groups().find(node => node.props['data-file-group'] === category)
+  const rows = category => nodes(group(category)).filter(node => node.props.className === 'dshsb-file-record')
+  assert.deepEqual(groups().map(node => node.props['data-file-group']), ['attachments', 'generated', 'other'])
+  assert.deepEqual(groups().map(node => textOf(nodes(node).find(child => child.type === 'h4'))), ['上传文件 · 55', '生成文件 · 63', '其他文件 · 1'])
+  assert.deepEqual(['attachments', 'generated', 'other'].map(category => rows(category).length), [50, 50, 1])
+  const firstCheckbox = category => nodes(rows(category)[0]).find(node => node.type === 'input')
+  firstCheckbox('attachments').props.onChange()
+  tree = render(props)
+  assert.equal(firstCheckbox('attachments').props.checked, true)
+  assert.equal(firstCheckbox('generated').props.checked, false, 'same name and ID in another source must not share selection')
+  firstCheckbox('generated').props.onChange()
+  tree = render(props)
+  assert.deepEqual(f.state().cleanupSelection.map(key => f.state().cleanupLoadedFiles[key].source).sort(), ['attachments', 'generated'])
+  for (const category of ['attachments', 'generated']) {
+    const path = nodes(rows(category)[0]).find(node => node.type === 'CleanupFilePath')
+    assert.equal(path.props.file.source, category)
+    assert.equal(path.props.file.id, 'file-0')
+    assert.equal(path.props.path, '/fixture/file-0.txt')
+  }
+  nodes(group('attachments')).find(node => node.type === 'button').props.onClick()
+  tree = render(props)
+  assert.deepEqual(['attachments', 'generated', 'other'].map(category => rows(category).length), [55, 50, 1])
+  nodes(tree).find(node => node.props.className === 'dshsb-file-select-session').props.onChange()
+  tree = render(props)
+  assert.equal(f.state().cleanupSelection.length, files.length - 1, 'session selection includes later pages and respects read-only files')
+  assert.equal(nodes(tree).find(node => node.props.className === 'dshsb-file-select-session').props.checked, true)
+  nodes(group('generated')).find(node => node.type === 'button').props.onClick()
+  tree = render(props)
+  assert.deepEqual(['attachments', 'generated', 'other'].map(category => rows(category).length), [55, 63, 1])
+  assert.equal(f.requests.length, 1, 'pagination and selection reuse the loaded file list')
+})
+
 test('confirmation list has bounded rendering, exposes remaining items and resets acknowledgement for a new plan', () => {
   const files = Array.from({ length: 61 }, (_, i) => removalFile(`file-${i}`))
   const f = fixture(async () => ({}))
   f.store.openDialog('backups')
-  f.store.setBackupView('files')
+  f.store.setBackupFilesExpanded(true)
   f.set({ cleanupRemovalPlan: removalPlan(files) })
   const render = f.render('CleanupRemovalDialog', true)
   const props = { open: f.context.cleanupFileViewActive(f.state()), t: key => key, actions: f.actions }
@@ -2238,7 +3554,8 @@ test('file rows show new backup states, allow backed-up delivered selection, and
     assert.ok(nodes(tree).some(node => node.type === 'CleanupFilePath' && node.props.file.id === file.id && node.props.path === file.paths[0]))
   }
   assert.equal(f.state().cleanupSelection.length, 1)
-  assert.match(textOf(tree), /cleanup.fileKind.delivered.*cleanup.fileStatus.backed-up/)
+  assert.match(textOf(tree), /cleanup.fileStatus.backed-up/)
+  assert.doesNotMatch(textOf(tree), /cleanup.fileKind\.|cleanup.deliveredHint/)
   assert.doesNotMatch(textOf(tree), /cleanup.fileStatus.unknown/)
   assert.equal(nodes(tree).filter(node => node.type === 'CleanupFilePath' && node.props.file.id === backedUp.id).length, 2)
   nodes(tree).find(node => node.props.className === 'dshsb-file-select-session').props.onChange()
@@ -2263,7 +3580,7 @@ test('selected preview includes backed-up delivered sources but filters injected
   }))
   const readOnlyCopy = { ...removalFile('protected'), readOnly: true }
   const f = fixture(async () => ({ plan: removalPlan(selectable) }))
-  f.store.openDialog('backups'); f.store.setBackupView('files')
+  f.store.openDialog('backups'); f.store.setBackupFilesExpanded(true)
   f.store.setCleanupFiles('session-a', [...selectable, ...readOnlyFiles, readOnlyCopy])
   f.set({ cleanupSelection: Object.keys(f.state().cleanupLoadedFiles) })
   const plan = await f.actions.previewCleanupRemoval('selected')
@@ -2283,7 +3600,7 @@ test('selected preview includes backed-up delivered sources but filters injected
 test('all-files preview accepts backed-up delivered source rows without requiring loaded file details', async () => {
   const backedUp = { ...removalFile('backed-up', 'session-a', 'delivered'), kind: 'delivered', readOnly: false, status: 'backed-up' }
   const f = fixture(async () => ({ plan: removalPlan([backedUp], 'all') }))
-  f.store.openDialog('backups'); f.store.setBackupView('files')
+  f.store.openDialog('backups'); f.store.setBackupFilesExpanded(true)
   await f.actions.previewCleanupRemoval('all')
   assert.deepEqual(f.requests, [{ action: 'cleanup-remove-preview', body: { scope: 'all' } }])
   assert.equal(f.state().cleanupRemovalPlan.files[0].source, 'delivered')
@@ -2320,75 +3637,68 @@ test('read-only delivered originals and backup copies retain explicit open and r
   }
 })
 
-test('delete-all counts only removable sources with legacy source-count fallback and preserves inventory error protection', async () => {
-  const cases = [
-    { group: { count: 3, artifacts: 0, attachments: 0, delivered: 3, removable: 1 }, disabled: false },
-    { group: { count: 3, artifacts: 1, attachments: 1, delivered: 1, removable: 0 }, disabled: true },
-    { group: { count: 3, artifacts: 0, attachments: 0, delivered: 3 }, disabled: true },
-    { group: { count: 4, artifacts: 1, attachments: 0, delivered: 3 }, disabled: false },
-    { group: { count: 4, attachments: 1, delivered: 3 }, disabled: false },
-    { group: { count: 1 }, disabled: true },
-    { group: { count: 0 }, disabled: true },
-    { groups: [{ count: 3, artifacts: 3, attachments: 0, removable: 0 }, { count: 2, delivered: 2, removable: 1 }], disabled: false },
-    { groups: [{ count: 3, artifacts: 3, attachments: 0, removable: 0 }, { count: 2, delivered: 2, removable: 0 }], disabled: true },
-    ...['delivered', 'deliveries', 'artifacts', 'attachments'].map(source => ({
-      group: { count: 2, artifacts: 0, attachments: 1, delivered: 1, removable: 1 },
-      errors: [{ source, sessionId: 'session-a', reason: `${source} unavailable` }], disabled: ['artifacts', 'attachments'].includes(source),
-    })),
-  ]
-  for (const item of cases) {
-    const groups = (item.groups ?? [item.group]).map((group, index) => ({ sessionId: `session-${index}`, bytes: 30, ...group }))
-    const f = fixture(async () => ({ groups, errors: item.errors ?? [] }))
-    const render = f.render('CleanupFileInventory', true)
-    const props = { revision: 0, t: translate, actions: f.actions }
-    render(props); await flush()
-    const tree = render(props)
-    const removeAll = nodes(tree).find(node => node.type === 'button' && textOf(node).startsWith('cleanup.removeAll '))
-    assert.equal(removeAll.props.disabled, item.disabled, JSON.stringify(item))
-    if (item.errors?.[0].source.startsWith('deliver')) {
-      assert.match(textOf(tree), /cleanup.deliveredErrors/)
-      assert.match(textOf(tree), new RegExp(item.errors[0].reason))
-    }
-  }
-  for (const field of ['pendingErrors', 'attachmentPendingErrors']) {
-    const f = fixture(async () => ({ groups: [{ sessionId: 'session-a', count: 1, artifacts: 1, attachments: 0 }], errors: [] }))
-    f.set({ cleanupSettings: { [field]: [{ sessionId: 'session-a', reason: 'registered inventory unavailable' }] } })
-    const render = f.render('CleanupFileInventory', true)
-    const props = { revision: 0, t: key => key, actions: f.actions }
-    render(props); await flush()
-    assert.equal(nodes(render(props)).find(node => node.type === 'button' && textOf(node) === 'cleanup.removeAll').props.disabled, true)
-  }
-})
 
-test('backup removal reports artifact reclamation, normal retention, attachment results, and warnings in the existing result flow', async () => {
-  const backup = { path: 'session-a/backup', title: 'Backup' }
-  const f = fixture(async action => action === 'remove' ? { removed: {
-    cleanup: { removed: 2, bytes: 1024, retained: 1, failed: [{ id: 'artifact-bad', reason: 'artifact changed' }] },
-    attachments: { removed: 1, bytes: 20, retained: 2, deferred: 0, failed: [] },
-    warnings: ['cache unavailable', 'cache unavailable', ''],
+
+for (const [code, key] of [['shared-reference', 'status.artifactsShared'], ['user-input-reference', 'status.artifactsInput']]) {
+  test(`confirmed ${code} cleanup shows a normal notice with file and reference identity`, async () => {
+    const backup = { path: 'session-a/backup' }
+    const detail = { id: 'generated-shared', path: '/fixture/plan.md', code, sessionId: 'child-session', reason: 'verified reference' }
+    const f = fixture(async (action, body) => action === 'remove' ? { removed: { path: body.path,
+      cleanup: { removed: 0, bytes: 0, retained: 1, failed: [], retainedDetails: [detail] },
+    } } : { backups: [] })
+    seedBackupContents(f, [backup])
+    await f.actions.removeOne(backup, 'generated')
+    assert.deepEqual(f.state().status.details, [{ key, params: { count: 1, message: '/fixture/plan.md (child-session)' } }])
+    const footer = f.render('FooterActions')({ t: translate, actions: f.actions })
+    assert.equal(nodes(footer).some(node => node.props.role === 'alert' || node.props.className === 'dshsb-error'), false)
+    for (const locale of ['zh', 'en']) {
+      const text = textOf(f.render('FooterActions')({ t: translationFor(locale), actions: f.actions }))
+      assert.match(text, /\/fixture\/plan\.md/)
+      assert.match(text, /child-session/)
+      assert.doesNotMatch(text, /未确认|失败|unconfirmed|failed/i)
+    }
+    f.set({ cleanupRemovalResult: { removed: 0, bytes: 0, retained: 1, failed: [], retainedDetails: [detail], results: [] } })
+    const inventory = f.render('CleanupFileInventory')({ revision: 0, t: translate, actions: f.actions })
+    assert.match(textOf(inventory), new RegExp(key.replaceAll('.', '\\.')))
+    assert.match(textOf(inventory), /\/fixture\/plan\.md.*child-session/)
+    assert.doesNotMatch(textOf(inventory), /cleanup.removeResultRetained|cleanup.removeResultFailed|cleanup.removeResultRetry/)
+    assert.ok(nodes(inventory).some(node => node.props.role === 'status' && textOf(node).includes(key)))
+  })
+}
+
+test('confirmed retention does not hide real cleanup failures or double-count retained items', async () => {
+  const backup = { path: 'session-a/backup' }
+  const f = fixture(async (action, body) => action === 'remove' ? { removed: { path: body.path,
+    cleanup: { removed: 0, bytes: 0, retained: 2,
+      retainedDetails: [{ id: 'shared', path: '/fixture/shared.txt', code: 'shared-reference', sessionId: 'other', reason: 'shared' }],
+      failed: [{ id: 'unknown', reason: 'References cannot be verified' }],
+    },
   } } : { backups: [] })
   seedBackupContents(f, [backup])
-  f.set({ backups: [backup, { path: 'session-b/backup' }], removePending: backup.path })
-  await f.actions.removeOne(backup)
-  assert.deepEqual(f.requests, [
-    { action: 'remove', body: { path: backup.path, deletionScope: 'session' } }, { action: 'list', body: undefined },
+  await f.actions.removeOne(backup, 'generated')
+  assert.deepEqual(f.state().status.details.map(item => [item.key, item.params.count]), [
+    ['status.artifactsRetained', 1], ['status.artifactsShared', 1], ['status.artifactsFailed', 1],
   ])
-  assert.equal(f.state().removePending, null)
-  assert.equal(f.state().error, null)
+  const footer = f.render('FooterActions')({ t: translate, actions: f.actions })
+  assert.equal(nodes(footer).filter(node => node.props.role === 'alert').length, 1)
+  assert.match(textOf(footer), /References cannot be verified/)
+})
+
+test('backup preview results distinguish actual reclaimed bytes and an unknown remaining count', async () => {
+  const backup = { path: 'session-preview/backup', title: 'Preview result' }
+  const f = fixture(async (action, body) => action === 'remove' ? { removed: { path: body.path,
+    previews: { removed: 2, bytes: 100, retained: null, failed: [{ path: '/private/fixture/previews', reason: 'preview store is unreadable' }] },
+  } } : { backups: [] })
+  seedBackupContents(f, [backup])
+  await f.actions.removeOne(backup)
   assert.deepEqual(withoutOperationId(f.state().status), { key: 'status.backupRemoved', params: {}, details: [
-    { key: 'status.artifactsCleaned', params: { count: 2, bytes: '1.0 KB' } },
-    { key: 'status.artifactsRetained', params: { count: 1 } },
-    { key: 'status.artifactsFailed', params: { count: 1, message: 'artifact changed' } },
-    { key: 'status.attachmentsCleaned', params: { count: 1, bytes: '20 B' } },
-    { key: 'status.attachmentsRetained', params: { count: 2 } },
-    { key: 'status.backupCleanupWarning', params: { message: 'cache unavailable' } },
+    { key: 'status.previewsCleaned', params: { count: 2, bytes: '100 B' } },
+    { key: 'status.previewsUnknown', params: {} },
+    { key: 'status.previewsFailed', params: { count: 1, message: '/private/fixture/previews: preview store is unreadable' } },
   ] })
   const footer = f.render('FooterActions')({ t: translate, actions: f.actions })
-  assert.match(textOf(footer), /status.artifactsCleaned.*status.artifactsRetained.*artifact changed.*cache unavailable/)
-  assert.equal(nodes(footer).filter(node => node.props.role === 'alert').length, 2)
-  f.set({ cleanupSettings: { cleanupOnDelete: true, editable: true } })
-  const settings = f.render('CleanupSettings')({ open: true, t: translate, actions: f.actions })
-  assert.doesNotMatch(textOf(settings), /status.artifactsCleaned|status.artifactsRetained|artifact changed|cache unavailable/)
+  assert.ok(nodes(footer).some(node => node.props.role === 'alert' && /preview store is unreadable/.test(textOf(node))))
+  assert.doesNotMatch(textOf(footer), /status.previewsRetained/)
 })
 
 test('backup cleanup protection shows its exact source as a normal notice without claiming empty files were retained', async () => {
@@ -2397,7 +3707,7 @@ test('backup cleanup protection shows its exact source as a normal notice withou
     { skipped: { code: 'retained-backup' }, key: 'status.backupCleanupSkipped.backup' },
   ]
   for (const { skipped, key } of cases) {
-    const f = fixture(async action => action === 'remove' ? { removed: {
+    const f = fixture(async (action, body) => action === 'remove' ? { removed: { path: body.path,
       cleanupSkipped: skipped,
       cleanup: { removed: 0, retained: 0, failed: [] },
       attachments: { removed: 0, retained: 0, deferred: 0, failed: [] },
@@ -2413,7 +3723,7 @@ test('backup cleanup protection shows its exact source as a normal notice withou
 
 test('backup results distinguish confirmed missing objects from unverified objects without claiming either was retained', async () => {
   for (const failed of [[], [{ id: 'unverified-object', reason: 'Registered file was modified or replaced' }]]) {
-    const f = fixture(async action => action === 'remove' ? { removed: {
+    const f = fixture(async (action, body) => action === 'remove' ? { removed: { path: body.path,
       cleanupSkipped: { code: 'session-exists', source: 'persistence' },
       cleanup: { removed: 0, retained: failed.length > 0 ? null : 0, missing: failed.length > 0 ? 0 : 1, failed },
     } } : { backups: [] })
@@ -2431,9 +3741,9 @@ test('backup results distinguish confirmed missing objects from unverified objec
 
 test('backup refresh failures preserve artifact retention and cleanup warnings, and older Hosts still report removal', async () => {
   const backup = { path: 'session-a/backup' }
-  const f = fixture(async action => {
+  const f = fixture(async (action, body) => {
     if (action === 'list') throw new Error('list unavailable')
-    return { removed: { cleanup: { removed: 0, retained: 3, failed: [] }, warnings: ['cleanup setting is off'] } }
+    return { removed: { path: body.path, cleanup: { removed: 0, retained: 3, failed: [] }, warnings: ['cleanup setting is off'] } }
   })
   seedBackupContents(f, [backup])
   f.set({ backups: [backup] })
@@ -2445,7 +3755,7 @@ test('backup refresh failures preserve artifact retention and cleanup warnings, 
     { key: 'status.backupCleanupWarning', params: { message: 'cleanup setting is off' } },
     { key: 'status.backupRemoveRefreshFailed', params: { message: 'list unavailable' } },
   ])
-  const legacy = fixture(async action => action === 'remove' ? { removed: { removed: true } } : { backups: [] })
+  const legacy = fixture(async (action, body) => action === 'remove' ? { removed: { path: body.path, removed: true } } : { backups: [] })
   seedBackupContents(legacy, [backup])
   await legacy.actions.removeOne(backup)
   assert.deepEqual(withoutOperationId(legacy.state().status), { key: 'status.backupRemoved', params: {} })
@@ -2472,15 +3782,15 @@ test('restore busy state disables every backup row and closing, labels progress,
   const manager = f.render('BackupsDialog')({ open: true, t: translate, actions: f.actions })
   assert.equal(manager.props.footer.props.disabled, true)
   const viewButtons = nodes(manager.props.children).filter(node => node.props.className === 'dshsb-cleanup-view')
-  assert.equal(viewButtons.length, 3)
+  assert.equal(viewButtons.length, 2)
   assert.ok(viewButtons.every(button => button.props.disabled))
-  viewButtons.find(button => button.props.key === 'files').props.onClick()
+  viewButtons.find(button => button.props.key === 'operations').props.onClick()
   manager.props.onClose()
   manager.props.footer.props.onClick()
   nodes(busy).find(node => node.props.key === 'remove').props.onClick()
   assert.equal(f.state().dialog, 'backups')
   assert.equal(f.state().removePending, null)
-  assert.deepEqual(f.requests, [{ action: 'restore', body: { path: backup.path, keepBackup: false } }])
+  assert.deepEqual(f.requests, [{ action: 'restore', body: { path: backup.path } }])
   resolveRestore({ restored: { title: 'Recovered', backupConsumed: true } })
   await flush()
   assert.equal(f.state().restoreBusy, false)
@@ -2506,7 +3816,7 @@ test('Backup modal shows actual restore counts and legacy limits, while sidebar 
   assert.match(body, /status.restoreAttachments.existing.*"count":3/)
   assert.match(body, /status.restoreAttachmentsLegacy.*cleanup marker retained/)
   assert.doesNotMatch(body, /status.restoreArtifacts|status.restoreAttachments.restored/)
-  assert.match(body, /dialog.backups.payloadUnchecked/)
+  assert.doesNotMatch(body, /dialog.backups.payloadUnchecked/)
   assert.equal(nodes(dialog.props.children).filter(node => node.props.role === 'status').length, 2, 'backup feedback and scan announcements use separate status regions')
   const footer = f.render('FooterActions')({ t: translate, actions: f.actions })
   assert.doesNotMatch(textOf(footer), /status.restoreGenerated.restored/)
@@ -2521,10 +3831,10 @@ test('Backup modal shows actual restore counts and legacy limits, while sidebar 
 test('Backup modal contains deletion retention reasons and warnings, and a failed retry stays in that modal', async () => {
   let removals = 0
   const backup = { path: 'session-a/backup', title: 'Backup' }
-  const f = fixture(async action => {
+  const f = fixture(async (action, body) => {
     if (action === 'remove') {
       if (++removals > 1) throw new Error('attachment payload in use')
-      return { removed: { cleanup: { retained: 2, failed: [{ reason: 'generated file changed' }] },
+      return { removed: { path: body.path, cleanup: { retained: 2, failed: [{ reason: 'generated file changed' }] },
         attachments: { retained: 3, failed: [] }, warnings: ['cleanup setting is off'] } }
     }
     throw new Error('list unavailable')
@@ -2541,7 +3851,9 @@ test('Backup modal contains deletion retention reasons and warnings, and a faile
   assert.equal(nodes(dialog.props.children).filter(node => node.props.role === 'alert').length, 0)
   const footer = f.render('FooterActions')({ t: translate, actions: f.actions })
   assert.equal(nodes(footer).some(node => ['status', 'alert'].includes(node.props.role)), false)
-  await f.actions.removeOne({ path: 'session-b/backup' })
+  const other = { path: 'session-b/backup' }
+  f.set({ backups: [other] })
+  await f.actions.removeOne(other)
   dialog = f.render('BackupsDialog')({ open: true, t: translate, actions: f.actions })
   assert.match(textOf(dialog.props.children), /attachment payload in use/)
   assert.doesNotMatch(textOf(dialog.props.children), /status.backupRemoved|generated file changed/)
@@ -2550,41 +3862,38 @@ test('Backup modal contains deletion retention reasons and warnings, and a faile
   assert.equal(f.state().removeBusy, false)
 })
 
-test('backup version and payload capability come only from the list DTO and never imply completed validation', () => {
+test('backup rows show session information and actions without internal format or manifest declarations', () => {
   const f = fixture(async () => ({}))
   const render = f.render('BackupRow')
-  const row = backup => render({ backup: { path: 'session-a/backup', ...backup }, pending: false, t: translate, actions: f.actions })
-  const v4 = textOf(row({ version: 4, payloads: { generated: true, artifacts: true, attachments: true } }))
-  assert.match(v4, /dialog.backups.version.*"version":4/)
-  assert.match(v4, /generatedPayload.*artifactPayload.*attachmentPayload/)
-  assert.doesNotMatch(v4, /attachmentReferences|noPayload|payloadUnknown/)
-  const v3 = textOf(row({ version: 3, payloads: { generated: true, artifacts: true, attachments: false } }))
-  assert.match(v3, /attachmentReferences/)
-  assert.doesNotMatch(v3, /attachmentPayload/)
-  const old = textOf(row({ version: 1, payloads: { generated: false, artifacts: false, attachments: false } }))
-  assert.match(old, /noPayload/)
-  assert.doesNotMatch(old, /attachmentPayload|generatedPayload|artifactPayload/)
-  const unknown = textOf(row({}))
-  assert.match(unknown, /versionUnknown.*payloadUnknown/)
-  assert.doesNotMatch(unknown, /noPayload|attachmentPayload|attachmentReferences/)
-  const missing = textOf(row({ version: 4, payloads: { generated: true, artifacts: true, attachments: false } }))
-  assert.match(missing, /attachmentMissing/)
-  assert.doesNotMatch(missing, /attachmentPayload|attachmentReferences/)
+  const variants = [
+    { version: 4, payloads: { generated: true, artifacts: true, attachments: true } },
+    { version: 3, payloads: { generated: true, artifacts: true, attachments: false } },
+    { version: 1, payloads: { generated: false, artifacts: false, attachments: false } },
+    {},
+    { version: 4, payloads: { generated: true, artifacts: true, attachments: false } },
+  ]
+  for (const variant of variants) {
+    const row = render({ backup: { path: 'session-a/backup', title: 'Session backup', bytes: 1024, ...variant }, pending: false, t: translate, actions: f.actions })
+    const body = textOf(row)
+    assert.match(body, /Session backup/)
+    assert.match(body, /1\.0 KB/)
+    assert.doesNotMatch(body, /dialog\.backups\.(?:metadata|version|generatedPayload|artifactPayload|attachmentPayload|attachmentMissing|attachmentReferences|noPayload|payloadUnknown)/)
+    assert.equal(nodes(row).some(node => node.props.className === 'dshsb-backup-metadata'), false)
+    assert.deepEqual(nodes(row).filter(node => node.type === 'Button').map(node => node.props.key), ['restore', 'verify', 'remove'])
+  }
   const dialog = f.render('BackupsDialog')({ open: true, t: translate, actions: f.actions })
-  assert.match(textOf(dialog.props.children), /payloadUnchecked/)
+  assert.doesNotMatch(textOf(dialog.props.children), /payloadUnchecked/)
 })
 
-test('both locales explain manifest declarations and render every restore metric without inventing missing counts', () => {
+test('both locales render every restore metric without inventing missing counts', () => {
   const locales = ['zh', 'en'].map(locale => {
     const match = source.match(new RegExp(`^const ${locale} = \\{[\\s\\S]*?^\\}`, 'm'))
     assert.ok(match)
     return new Script(`${match[0]}\n${locale}`).runInNewContext()
   })
   for (const locale of locales) {
-    for (const key of ['version', 'versionUnknown', 'restoring', 'generatedPayload', 'artifactPayload', 'attachmentPayload', 'attachmentMissing', 'attachmentReferences', 'noPayload', 'payloadUnknown', 'payloadUnchecked']) {
-      assert.ok(locale[`dialog.backups.${key}`])
-    }
-    for (const key of ['title', 'loading', 'loadFailed', 'retry', 'unavailable', 'partial', 'group.generated', 'group.artifacts', 'group.attachments', 'tryClean', 'retain', 'notIncluded', 'unknown', 'empty', 'truncated', 'categoryTruncated']) {
+    assert.ok(locale['dialog.backups.restoring'])
+    for (const key of ['title', 'loading', 'loadFailed', 'retry', 'unavailable', 'partial', 'group.generated', 'group.attachments', 'group.other', 'uploadHint', 'tryClean', 'retain', 'notIncluded', 'unknown', 'empty', 'truncated', 'categoryTruncated']) {
       assert.ok(locale[`backupFiles.${key}`], `backupFiles.${key}`)
     }
     for (const group of ['Generated', 'Artifacts', 'Attachments']) for (const metric of ['restored', 'existing']) {
@@ -2592,8 +3901,44 @@ test('both locales explain manifest declarations and render every restore metric
     }
     assert.ok(locale['status.restoreAttachmentsLegacy'])
   }
-  assert.match(locales[0]['dialog.backups.payloadUnchecked'], /清单声明.*尚未完整验证.*恢复时/)
-  assert.match(locales[1]['dialog.backups.payloadUnchecked'], /manifest declarations, not full file validation.*during restore/)
+})
+
+test('manual removal reports missing and protected upload subsets without repeating total removal or retention counts', () => {
+  const result = { removed: 2, bytes: 20, retained: 4, failed: [], results: [
+    { source: 'artifacts', removed: 1, missing: 2, retained: 0, failed: [] },
+    { source: 'attachments', removed: 1, missing: 1, retained: 4, deferred: 3, restartRequired: 2, failed: [] },
+  ] }
+  for (const locale of ['zh', 'en']) {
+    const f = fixture(async () => ({ groups: [], errors: [] }))
+    f.set({ cleanupRemovalResult: result })
+    const tree = f.render('CleanupFileInventory')({ revision: 0, t: translate, actions: f.actions })
+    const text = textOf(tree)
+    assert.match(text, /cleanup.removeResultRemoved.*"count":2/)
+    assert.match(text, /cleanup.removeResultRetained.*"count":4/)
+    assert.match(text, /cleanup.removeResultMissing.*"count":3/)
+    assert.match(text, /status.attachmentsDeferred.*"count":1/)
+    assert.match(text, /status.attachmentsRestartRequired.*"count":2/)
+    assert.equal((text.match(/cleanup\.removeResultRemoved/g) ?? []).length, 1)
+    assert.doesNotMatch(text, /status.artifactsCleaned|status.attachmentsCleaned|status.attachmentsRetained|cleanup.removeResultEmpty/)
+    const localized = textOf(f.render('CleanupFileInventory')({ revision: 0, t: translationFor(locale), actions: f.actions }))
+    assert.doesNotMatch(localized, /cleanup\.removeResultMissing|status\.attachments(?:Deferred|RestartRequired)/)
+  }
+  const missing = fixture(async () => ({}))
+  missing.set({ cleanupRemovalResult: { removed: 0, bytes: 0, retained: 0, failed: [], results: [{ missing: 1 }] } })
+  const tree = missing.render('CleanupFileInventory')({ revision: 0, t: translate, actions: missing.actions })
+  assert.match(textOf(tree), /cleanup.removeResultMissing.*"count":1/)
+  assert.doesNotMatch(textOf(tree), /cleanup.removeResultEmpty/)
+})
+
+test('unavailable backup roots have a translated explanation in both locales', () => {
+  const health = { status: 'unavailable', rootStatus: 'unavailable', scannedAt: '2026-12-01T00:00:00Z',
+    summary: { discovered: 0, healthy: 0, limited: 0, invalid: 0, unreadable: 0, pending: 0, issues: 0 }, backups: [], issues: [] }
+  for (const locale of ['zh', 'en']) {
+    const f = fixture(async () => ({}))
+    f.set({ backupHealthScan: health })
+    const tree = f.render('BackupHealthPanel')({ t: translationFor(locale) })
+    assert.doesNotMatch(textOf(tree), /dialog\.backups\.healthRoot/)
+  }
 })
 
 test('Backup success live region is mounted empty before results and remains separate from error alerts', async () => {
@@ -2627,7 +3972,9 @@ test('Backup success live region is mounted empty before results and remains sep
   assert.equal(success.type, initial.type)
   assert.equal(success.props.key, initial.props.key)
   assert.match(textOf(success), /status.restoredDone.*Recovered/)
-  await f.actions.removeOne({ path: 'session-b/backup' })
+  const other = { path: 'session-b/backup' }
+  f.set({ backups: [other] })
+  await f.actions.removeOne(other)
   const failed = dialog()
   assert.equal(textOf(statusOf(failed)), '', 'errors clear only the status content, not its container')
   const alerts = nodes(failed.props.children).filter(node => node.props.role === 'alert')

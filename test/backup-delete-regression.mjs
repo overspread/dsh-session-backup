@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { apply, backupRoot, createBackup, listBackups, removeBackup, restoreBackup } from '../index.js'
+import { fixtureTrash, fixtureTrashItem } from './fixtures/trash.mjs'
 
 const eventLine = value => `${JSON.stringify({ type: 'fixture', data: value })}\n`
 const cases = []
@@ -21,7 +22,7 @@ async function fixture(run) {
   const initialLog = `${JSON.stringify({ type: 'session', id })}\n${eventLine('original')}`
   await writeFile(log, initialLog)
   const routes = new Map()
-  const options = { home }
+  const options = { home, trashBackup: fixtureTrash, trashItem: fixtureTrashItem }
   const ctx = {
     get(name) {
       if (name === 'sessionPersistence') return {
@@ -37,7 +38,7 @@ async function fixture(run) {
     connection: { fetch: { register(route) { routes.set(route.path, route); return () => routes.delete(route.path) } } },
     effect: runEffect => runEffect(),
   }
-  apply(ctx, options)
+  apply(ctx, options, { trashBackup: fixtureTrash, trashItem: fixtureTrashItem })
   const postRaw = async (action, body) => {
     const response = await routes.get(`/api/session.backup.${action}`).fetch(new Request('http://localhost/', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
@@ -94,6 +95,7 @@ test('v1 backups without inventory are refreshed and keep their original path', 
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
   manifest.version = 1
   delete manifest.inventory
+  delete manifest.logInventoryPolicy
   await writeFile(manifestPath, JSON.stringify(manifest))
   await appendFile(f.log, eventLine('latest'))
   const updated = await createBackup(f.ctx, f.id, { ...f.options, beforeDelete: true })
@@ -114,7 +116,8 @@ test('full delete route captures stop-time events in one backup, which restores 
   await f.post('create', { sessionId: f.id })
   await appendFile(f.log, eventLine('new message'))
   f.ctx.parallel = async () => { await appendFile(f.log, eventLine('stop completed')) }
-  await f.post('delete', { sessionId: f.id, stopActivity: true })
+  const { deleted } = await f.post('delete', { sessionId: f.id, stopActivity: true })
+  assert.deepEqual(deleted.backup, { updated: true, reused: false })
   const copies = await f.backups()
   assert.equal(copies.length, 1)
   const expected = f.initialLog + eventLine('new message') + eventLine('stop completed')
@@ -122,6 +125,14 @@ test('full delete route captures stop-time events in one backup, which restores 
   await restoreBackup(copies[0].path, f.options)
   assert.equal(await readFile(f.log, 'utf8'), expected)
   assert.equal((await f.backups()).length, 0, 'successful restore still consumes the backup')
+}))
+
+for (const scenario of ['new', 'identical', 'changed']) test(`delete reports ${scenario} across both snapshots`, () => fixture(async f => {
+  if (scenario !== 'new') await f.post('create', { sessionId: f.id })
+  if (scenario === 'changed') await appendFile(f.log, eventLine('after manual backup'))
+  const { deleted } = await f.post('delete', { sessionId: f.id })
+  assert.deepEqual(deleted.backup, { updated: scenario === 'changed', reused: scenario === 'identical' })
+  assert.equal((await f.backups()).length, 1)
 }))
 
 test('cached-client preflight followed by deletion still produces one latest backup', () => fixture(async f => {
@@ -200,9 +211,16 @@ test('remove and restore cannot consume a final backup while deletion is saving 
   const barrier = new Promise(resolve => { resume = resolve })
   const ready = new Promise(resolve => { entered = resolve })
   const baseGet = f.ctx.get
+  const session = { id: f.id, seq: 0 }
+  let live = true
+  const entry = { session, announcement: 'complete', appending: false, detachRequested: false,
+    detach() { live = false } }
+  const sessions = { get: () => live ? session : undefined,
+    store: { get: () => live ? entry : undefined }, flush: async () => { entered(); await barrier } }
+  const agent = { session, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, runMaintenance: run => run() }
   f.ctx.get = name => name === 'sessions'
-    ? { get: () => ({}), flush: async () => { entered(); await barrier } }
-    : baseGet(name)
+    ? sessions
+    : name === 'agents' ? { get: () => agent } : baseGet(name)
   const deletion = f.post('delete', { sessionId: f.id })
   try {
     await ready
@@ -236,15 +254,19 @@ test('half-deleted residue (log gone, projection cache left) is cleaned, not 404
 test('half-deleted residue with a live in-memory Session is detached and cleaned', () => fixture(async f => {
   const persistence = f.ctx.get('sessionPersistence')
   let detached = 0
-  const entry = { detach: () => { detached += 1 } }
+  let live = true
+  const session = { id: f.id, seq: 0 }
+  const entry = { session, announcement: 'complete', appending: false, detachRequested: false,
+    detach() { detached += 1; live = false } }
   const sessions = {
-    get: (id) => (id === f.id ? { id } : undefined),
-    store: { get: (id) => (id === f.id ? entry : undefined) },
+    get: id => id === f.id && live ? session : undefined,
+    store: { get: id => id === f.id && live ? entry : undefined },
   }
+  const agent = { session, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, runMaintenance: run => run() }
   f.ctx.get = (name) =>
     name === 'sessionPersistence' ? persistence
       : name === 'sessions' ? sessions
-        : undefined
+        : name === 'agents' ? { get: () => agent } : undefined
   await rm(f.dir, { recursive: true, force: true })
   const events = []
   f.ctx.emit = (name, id) => events.push({ name, id })
@@ -416,22 +438,24 @@ test('a changing preflight source can be stopped, but the final backup must cont
   const original = await readFile(new URL('../index.js', import.meta.url), 'utf8')
   const artifactsUrl = new URL('../artifacts.js', import.meta.url).href
   const attachmentsUrl = new URL('../attachments.js', import.meta.url).href
-  const deletionPreviewUrl = new URL('../deletion-preview.js', import.meta.url).href
   const attachmentPayloadUrl = new URL('../attachment-payload.js', import.meta.url).href
   const deliveredFilesUrl = new URL('../delivered-files.js', import.meta.url).href
   const generatedFilesUrl = new URL('../generated-files.js', import.meta.url).href
   const generatedObserverUrl = new URL('../generated-observer.js', import.meta.url).href
   const operationsUrl = new URL('../operations.js', import.meta.url).href
+  const backupPreviewsUrl = new URL('../backup-previews.js', import.meta.url).href
+  const backupTrashUrl = new URL('../backup-trash.js', import.meta.url).href
   const source = original
     .replace('readdir, readFile, realpath', 'readdir, readFile as nativeReadFile, realpath')
     .replace("from './artifacts.js'", `from ${JSON.stringify(artifactsUrl)}`)
     .replace("from './attachments.js'", `from ${JSON.stringify(attachmentsUrl)}`)
-    .replace("from './deletion-preview.js'", `from ${JSON.stringify(deletionPreviewUrl)}`)
     .replace("from './attachment-payload.js'", `from ${JSON.stringify(attachmentPayloadUrl)}`)
     .replace("from './generated-files.js'", `from ${JSON.stringify(generatedFilesUrl)}`)
     .replace("from './generated-observer.js'", `from ${JSON.stringify(generatedObserverUrl)}`)
     .replace("from './delivered-files.js'", `from ${JSON.stringify(deliveredFilesUrl)}`)
-    .replace("from './operations.js'", `from ${JSON.stringify(operationsUrl)}`) + `
+    .replace("from './operations.js'", `from ${JSON.stringify(operationsUrl)}`)
+    .replace("from './backup-previews.js'", `from ${JSON.stringify(backupPreviewsUrl)}`)
+    .replace("from './backup-trash.js'", `from ${JSON.stringify(backupTrashUrl)}`) + `
 let appendedDuringCopy = false
 async function readFile(path, ...args) {
   const data = await nativeReadFile(path, ...args)
@@ -443,7 +467,7 @@ async function readFile(path, ...args) {
 }
 `
   const isolated = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
-  isolated.apply(f.ctx, { home: f.home })
+  isolated.apply(f.ctx, { home: f.home }, { trashBackup: fixtureTrash, trashItem: fixtureTrashItem })
   let stopped = false
   f.ctx.parallel = async () => { stopped = true; await appendFile(f.log, eventLine('stopped')) }
   await f.post('delete', { sessionId: f.id, stopActivity: true })
@@ -479,7 +503,7 @@ for (const linkedRoot of ['backups', 'sessions']) {
     assert.ok(root.startsWith(`${f.home}/`))
     await rename(root, outside)
     await symlink(outside, root)
-    const options = { home: alternateHome, backupRoot: backupRoot(f.home), sessionsRoot: join(f.home, 'sessions') }
+    const options = { home: alternateHome, backupRoot: backupRoot(f.home), sessionsRoot: join(f.home, 'sessions'), trashBackup: fixtureTrash, trashItem: fixtureTrashItem }
     await assert.rejects(restoreBackup(backup.path, options), { code: 'session-backup/unsafe-path' })
     if (linkedRoot === 'backups') {
       await assert.rejects(removeBackup(backup.path, options), { code: 'session-backup/unsafe-path' })

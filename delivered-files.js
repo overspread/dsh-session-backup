@@ -68,6 +68,12 @@ function cwdOf(header, sessionId) {
   return header?.id === sessionId && absolute(header.cwd) ? resolve(header.cwd) : undefined
 }
 
+function eventCwd(event, cwd) {
+  return event?.type === 'workspace-root/change'
+    ? absolute(event.data?.cwd) ? resolve(event.data.cwd) : undefined
+    : cwd
+}
+
 function collectEvent(event, cwd, refs, issues) {
   if (event?.type !== 'deliverables/presented' || !Array.isArray(event.data?.files)) return
   for (const file of event.data.files) {
@@ -119,6 +125,7 @@ async function scanLog(path, sessionId) {
           }
         }
         // Ordinary chat/tool records and nested lookalike objects are deliberately ignored.
+        cwd = eventCwd(event, cwd)
         collectEvent(event, cwd, refs, issues)
       }
       if (pending.length > MAX_LINE) throw fail('Session log record is too large', 'DELIVERED_FILES_INVALID_LOG')
@@ -204,7 +211,7 @@ export class DeliveredFileStore {
           let issues
           try {
             if (handle.header?.id !== id) throw fail('Session read handle belongs to a different session', 'DELIVERED_FILES_INVALID_SOURCE')
-            const cwd = cwdOf(handle.header, id)
+            let cwd = cwdOf(handle.header, id)
             refs = new Map()
             issues = []
             let offset = 0
@@ -212,7 +219,10 @@ export class DeliveredFileStore {
               const result = await handle.read(offset, BATCH)
               if (!Array.isArray(result?.events) || result.events.length > BATCH) throw fail('Session reader returned an invalid event batch', 'DELIVERED_FILES_INVALID_SOURCE')
               if (result.events.length === 0) break
-              for (const event of result.events) collectEvent(event, cwd, refs, issues)
+              for (const event of result.events) {
+                cwd = eventCwd(event, cwd)
+                collectEvent(event, cwd, refs, issues)
+              }
               offset += result.events.length
               if (!Number.isSafeInteger(offset)) throw fail('Session log offset exceeds a safe integer', 'DELIVERED_FILES_SIZE_OVERFLOW')
             }

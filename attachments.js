@@ -1,12 +1,13 @@
 /** Reference-aware collection of explicitly queued local upload objects. */
-import { constants, unlinkSync } from 'node:fs'
-import { lstat, mkdir, open, readdir, realpath, rename, unlink } from 'node:fs/promises'
+import { constants, lstatSync, unlinkSync } from 'node:fs'
+import { access, lstat, mkdir, open, readdir, realpath, rename, unlink } from 'node:fs/promises'
 import { createHash, randomBytes } from 'node:crypto'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { pipeline } from 'node:stream/promises'
 import { StringDecoder } from 'node:string_decoder'
 import * as zlib from 'node:zlib'
+import { ATTACHMENT_BACKUP_DIRECTORY, validateAttachmentPayload } from './attachment-payload.js'
 
 const HASH = /^[a-f0-9]{64}$/
 const SESSION = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
@@ -23,10 +24,25 @@ const missing = error => error?.code === 'ENOENT'
 const keyOf = entry => `${entry.kind}:${entry.sha256}`
 const empty = () => ({ removed: 0, bytes: 0, retained: 0, deferred: 0, failed: [] })
 const fail = (message, code = 'ATTACHMENTS_UNSAFE') => Object.assign(new Error(message), { code })
+const referencesChanged = () => fail('Session or backup references changed; retry cleanup when idle', 'ATTACHMENTS_REFERENCES_CHANGED')
+const PAYLOAD_DIRECTORIES = new Set([ATTACHMENT_BACKUP_DIRECTORY, '.generated-files', '.artifact-files'])
 
 function sessionOf(id) {
   if (typeof id !== 'string' || !SESSION.test(id) || id.endsWith('.')) throw fail('Invalid attachment-cleanup session id')
   return id
+}
+
+function selectionOf(ids, options) {
+  if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !/^(?:image|file):[a-f0-9]{64}$/.test(id)) || new Set(ids).size !== ids.length) {
+    throw fail('Attachment ids must be unique registered object identities', 'ATTACHMENTS_INVALID')
+  }
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) throw fail('Attachment removal options must be an object', 'ATTACHMENTS_INVALID')
+  return new Set(ids)
+}
+
+function stamp(stamps, path, value) {
+  if (stamps.has(path) && stamps.get(path) !== value) throw referencesChanged()
+  stamps.set(path, value)
 }
 
 function inside(root, target) {
@@ -97,7 +113,7 @@ export async function withAttachmentReferences(home, run) {
 }
 
 /** Collect complete durable refs, including nested historical/request/tool records. */
-export function attachmentRefs(value, target = new Map()) {
+export function attachmentRefs(value, target = new Map(), coverage) {
   const pending = [value]
   const seen = new Set()
   while (pending.length > 0) {
@@ -113,6 +129,12 @@ export function attachmentRefs(value, target = new Map()) {
       if (image || typeof item.name === 'string') {
         const entry = { kind: image ? 'image' : 'file', sha256: digest, bytes: item.bytes }
         target.set(keyOf(entry), entry)
+        if (coverage !== undefined) {
+          const details = coverage.get(keyOf(entry)) ?? { bytes: new Set(), names: new Set() }
+          details.bytes.add(entry.bytes)
+          if (!image) details.names.add(item.name)
+          coverage.set(keyOf(entry), details)
+        }
       }
     }
     for (const child of Object.values(item)) if (child && typeof child === 'object') pending.push(child)
@@ -184,7 +206,7 @@ export function observeAttachmentUse(ctx, home, { webPending = false } = {}) {
   return guard
 }
 
-async function scanLog(path, refs, stamps) {
+async function scanLog(path, refs, stamps, coverage) {
   const before = await lstat(path, { bigint: true })
   if (!before.isFile() || before.isSymbolicLink()) throw fail(`Unsafe session log: ${path}`)
   const handle = await open(path, constants.O_RDONLY | NOFOLLOW)
@@ -199,7 +221,7 @@ async function scanLog(path, refs, stamps) {
         const line = pending.slice(0, cut)
         pending = pending.slice(cut + 1)
         if (line.length > MAX_LINE) throw fail('Session log record is too large to prove attachment references')
-        if (line.trim() !== '') attachmentRefs(JSON.parse(line), refs)
+        if (line.trim() !== '') attachmentRefs(JSON.parse(line), refs, coverage)
       }
       if (pending.length > MAX_LINE) throw fail('Session log record is too large to prove attachment references')
     }
@@ -211,34 +233,176 @@ async function scanLog(path, refs, stamps) {
     } else await pipeline(source, sink)
     if (pending.trim() !== '') throw fail(`Incomplete session log retained: ${path}`)
     if (identity(before) !== identity(await handle.stat({ bigint: true }))) throw fail('Session log changed while reading')
-    stamps.set(path, identity(before))
+    stamp(stamps, path, identity(before))
   } finally { await handle.close() }
 }
 
-async function scanTree(home, root, refs, stamps, { optional = true } = {}) {
+async function scanTree(home, root, refs, stamps, { optional = true, backupCandidates, independentStamps, coverage, budget = { count: 0 } } = {}) {
   if (!(await checkedPath(home, root, optional))) return
   const pending = [root]
-  let count = 0
   while (pending.length > 0) {
-    if (++count > 250000) throw fail('Reference tree is too large to inspect safely')
+    if (++budget.count > 250000) throw fail('Reference tree is too large to inspect safely')
     const path = pending.pop()
+    const parts = relative(root, path).split(sep)
+    // Only published <session>/<snapshot> entries can prove independence.
+    // Staging, foreign layouts, and all live logs retain their original refs.
+    if (backupCandidates !== undefined && parts.length === 2 && SESSION.test(parts[0]) && !parts[0].endsWith('.')) {
+      await scanBackupEntry(home, path, parts[0], refs, stamps, backupCandidates, independentStamps, budget)
+      continue
+    }
     const info = await directory(path)
     const entries = await readdir(path, { withFileTypes: true })
-    stamps.set(path, identity(info))
+    stamp(stamps, path, identity(info))
     for (const entry of entries) {
       const child = inside(home, join(path, entry.name))
       if (entry.isSymbolicLink()) throw fail(`Linked reference tree retained: ${child}`)
       if (entry.isDirectory()) pending.push(child)
-      else if (LOG.test(entry.name)) await scanLog(child, refs, stamps)
+      else if (LOG.test(entry.name)) await scanLog(child, refs, stamps, coverage)
       else if (/^session.*\.jsonl(?:\.|$)/i.test(entry.name)) throw fail(`Unsupported session log encoding or generation retained: ${child}`)
     }
+  }
+}
+
+async function attachmentManifest(path, sessionId, stamps) {
+  const manifestPath = join(path, 'backup.json')
+  const before = await infoOf(manifestPath)
+  if (before === null) return undefined
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size > BigInt(MAX_LEDGER)
+      || (typeof process.getuid === 'function' && before.uid !== BigInt(process.getuid()))) return undefined
+  const handle = await open(manifestPath, constants.O_RDONLY | NOFOLLOW)
+  try {
+    if (identity(before) !== identity(await handle.stat({ bigint: true }))) throw referencesChanged()
+    const text = await handle.readFile('utf8')
+    if (identity(before) !== identity(await handle.stat({ bigint: true }))) throw referencesChanged()
+    stamp(stamps, manifestPath, identity(before))
+    let value
+    try { value = JSON.parse(text) } catch { return undefined }
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+    return {
+      sessionId: value.sessionId,
+      payload: value.attachmentFiles,
+      supported: value.version === 4 && value.sessionId === sessionId && value.dirName === basename(path)
+        && typeof value.createdAt === 'string' && value.createdAt !== '' && value.consistent === true,
+    }
+  } finally { await handle.close() }
+}
+
+/** Published backup groups only; staging and the attachment object store are not sources. */
+async function backupSessions(home, root) {
+  if (!(await checkedPath(home, root, true))) return []
+  const before = await directory(root)
+  const entries = await readdir(root, { withFileTypes: true })
+  await unchanged(new Map([[root, identity(before)]]))
+  return entries.filter(entry => entry.isDirectory() && SESSION.test(entry.name) && !entry.name.endsWith('.'))
+    .map(entry => entry.name)
+}
+
+/** Read declarations without validating payload bytes or creating cleanup authorization. */
+async function backupEntries(home, root, sessionId) {
+  const refs = new Map()
+  const stamps = new Map()
+  if (!(await checkedPath(home, root, true))) return { entries: [], stamps }
+  stamp(stamps, root, identity(await directory(root)))
+  const group = inside(root, join(root, sessionOf(sessionId)))
+  if (await checkedPath(home, group, true)) {
+    stamp(stamps, group, identity(await directory(group)))
+    const budget = { count: 0 }
+    for (const entry of await readdir(group, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+      const path = inside(group, join(group, entry.name))
+      await scanTree(home, path, refs, stamps, { optional: false, budget })
+      const manifest = await attachmentManifest(path, sessionId, stamps)
+      // Damaged or legacy declarations can add candidates, but cannot waive
+      // their reference protection in the destructive independent-backup proof.
+      for (const item of Array.isArray(manifest?.payload?.entries) ? manifest.payload.entries : []) {
+        if (!['image', 'file'].includes(item?.kind) || typeof item.sha256 !== 'string' || !HASH.test(item.sha256)
+            || !Number.isSafeInteger(item.bytes) || item.bytes < 0 || item.id !== keyOf(item)) continue
+        if (!refs.has(item.id)) refs.set(item.id, { kind: item.kind, sha256: item.sha256, bytes: item.bytes })
+      }
+    }
+  }
+  await unchanged(stamps)
+  return { entries: [...refs.values()], stamps }
+}
+
+/** Capture proof identities before hashing; a later stat must never bless changed bytes. */
+async function attachmentProofStamps(home, path, stamps, budget) {
+  let current = home
+  stamp(stamps, current, identity(await directory(current)))
+  for (const part of relative(home, path).split(sep).filter(Boolean)) {
+    current = join(current, part)
+    stamp(stamps, current, identity(await directory(current)))
+  }
+  const payload = join(path, ATTACHMENT_BACKUP_DIRECTORY)
+  const info = await infoOf(payload)
+  if (info === null) return
+  stamp(stamps, payload, identity(await directory(payload)))
+  for (const member of await readdir(payload, { withFileTypes: true })) {
+    if (++budget.count > 250000) throw fail('Attachment proof is too large to inspect safely')
+    if (!member.isFile() || member.isSymbolicLink()) throw fail('Unsafe attachment backup payload member')
+    const target = inside(payload, join(payload, member.name))
+    stamp(stamps, target, identity(await lstat(target, { bigint: true })))
+  }
+}
+
+async function scanBackupEntry(home, path, sessionId, refs, stamps, candidates, independentStamps, budget) {
+  const localRefs = new Map()
+  const localStamps = new Map()
+  const coverage = new Map()
+  await scanTree(home, path, localRefs, localStamps, { optional: false, coverage, budget })
+  let independent = false
+  const proof = new Map(localStamps)
+  const declared = new Map()
+  // Hash only backups which actually protect a selected object. Validation
+  // still covers that backup's entire attachment manifest and all its aliases.
+  try {
+    const manifest = await attachmentManifest(path, sessionId, proof)
+    // Declarations can only add protection. In particular a missing log must
+    // not conceal a selected id still recorded in a damaged backup manifest.
+    for (const entry of Array.isArray(manifest?.payload?.entries) ? manifest.payload.entries : []) {
+      if (entry !== null && typeof entry === 'object' && candidates.has(entry.id)) declared.set(entry.id, entry)
+    }
+    if (manifest?.supported && manifest.payload !== undefined
+        && (declared.size > 0 || [...localRefs.keys()].some(key => candidates.has(key)))) {
+      await attachmentProofStamps(home, path, proof, budget)
+      const checked = await validateAttachmentPayload(path, manifest.payload, { home })
+      const entries = new Map(checked.entries.map(entry => [entry.id, entry]))
+      const complete = !checked.legacy && entries.size === localRefs.size
+        && [...coverage].every(([key, details]) => {
+          const entry = entries.get(key)
+          return entry !== undefined && details.bytes.size === 1 && details.bytes.has(entry.bytes)
+            && details.names.size === entry.aliases.length && entry.aliases.every(alias => details.names.has(alias.name))
+        })
+      // The payload validator deliberately excludes internal payload trees.
+      // Unexpected logs there must not acquire an exemption through an equal id.
+      const hiddenLogs = [...localStamps.keys()].some(target => LOG.test(basename(target))
+        && relative(path, target).split(sep).slice(0, -1).some(part => PAYLOAD_DIRECTORIES.has(part)))
+      if (complete && !hiddenLogs) {
+        await unchanged(proof)
+        independent = true
+      }
+    }
+  } catch { /* An old, unknown, incomplete, or damaged backup still needs the originals. */ }
+  for (const [target, value] of proof) {
+    stamp(stamps, target, value)
+    if (independent) stamp(independentStamps, target, value)
+  }
+  if (!independent) {
+    for (const [key, entry] of localRefs) refs.set(key, entry)
+    for (const [key, entry] of declared) refs.set(key, entry)
   }
 }
 
 async function unchanged(stamps) {
   for (const [path, expected] of stamps) {
     const info = await lstat(path, { bigint: true })
-    if (identity(info) !== expected) throw fail('Session or backup references changed; retry cleanup when idle', 'ATTACHMENTS_REFERENCES_CHANGED')
+    if (identity(info) !== expected) throw referencesChanged()
+  }
+}
+
+function independentUnchanged(stamps) {
+  for (const [path, expected] of stamps) {
+    if (identity(lstatSync(path, { bigint: true })) !== expected) throw referencesChanged()
   }
 }
 
@@ -289,6 +453,7 @@ async function referenceMetadata(home, roots) {
         if (entry.isDirectory()) pending.push(child)
         else if (LOG.test(entry.name)) await metadataPath(home, child, stamps, 'file')
         else if (/^session.*\.jsonl(?:\.|$)/i.test(entry.name)) throw fail(`Unsupported session log encoding or generation retained: ${child}`)
+        else if (entry.name === 'backup.json' || basename(path) === ATTACHMENT_BACKUP_DIRECTORY) await metadataPath(home, child, stamps, 'file')
       }
     }
   }
@@ -361,7 +526,7 @@ async function writeLedger(home, registry, value, expected) {
   await syncDirectory(registry)
 }
 
-async function verifiedObject(home, root, path, entry, canonical) {
+async function verifiedObject(home, path, entry, canonical) {
   await checkedPath(home, dirname(path), true)
   const info = await infoOf(path)
   if (info === null) return null
@@ -383,14 +548,14 @@ async function objectFiles(home, entry) {
   const digest = entry.sha256
   const base = join(root, entry.kind === 'image' ? 'objects' : 'file-objects', digest.slice(0, 2))
   const baseExists = await checkedPath(home, base, true)
-  const main = baseExists ? await verifiedObject(home, root, join(base, digest), entry, true) : null
+  const main = baseExists ? await verifiedObject(home, join(base, digest), entry, true) : null
   const files = main ? [main] : []
   if (entry.kind === 'file') {
     const aliases = join(root, 'files', digest.slice(0, 2), digest)
     if (await checkedPath(home, aliases, true)) {
       for (const name of await readdir(aliases)) {
         const path = inside(aliases, join(aliases, name))
-        const alias = await verifiedObject(home, root, path, entry, false)
+        const alias = await verifiedObject(home, path, entry, false)
         if (alias) files.push(alias)
       }
     }
@@ -413,7 +578,7 @@ async function inspectedObjectFiles(home, entry) {
   const errors = []
   const inspectFile = async (path, isCanonical) => {
     try {
-      const file = await verifiedObject(home, root, path, entry, isCanonical)
+      const file = await verifiedObject(home, path, entry, isCanonical)
       if (file === null) return
       // Match cleanup's final path/identity check without doing any unlink.
       await checkedPath(home, dirname(path))
@@ -444,41 +609,14 @@ async function inspectedObjectFiles(home, entry) {
   return { canonical, files, errors }
 }
 
-/** Inspect one live log's already referenced upload objects without creating a cleanup journal. */
-export async function previewAttachmentFiles(home, source) {
-  const root = resolve(home)
-  return withAttachmentReferences(root, async () => {
-    const refs = new Map()
-    const stamps = new Map()
-    await scanTree(root, source, refs, stamps, { optional: false })
-    await unchanged(stamps)
-    const result = []
-    for (const entry of [...refs.values()].sort((a, b) => keyOf(a).localeCompare(keyOf(b)))) {
-      const inspected = await inspectedObjectFiles(root, entry)
-      const available = inspected.files.length > 0 && inspected.errors.length === 0
-      result.push({
-        id: keyOf(entry), name: '', kind: entry.kind, bytes: entry.bytes, sha256: entry.sha256,
-        paths: inspected.files.length > 0 ? inspected.files.map(file => file.path) : [inspected.canonical],
-        available, status: available ? 'referenced' : inspected.errors.length > 0 ? 'unsafe' : 'missing',
-        readOnly: true, disposition: inspected.errors.length > 0 ? 'unknown' : available ? 'retained' : 'missing',
-        reasonCode: inspected.errors.length > 0 ? 'upload-unverified' : available ? 'final-backup-reference' : 'original-missing',
-        reason: inspected.errors.length > 0
-          ? [...new Set(inspected.errors.map(error => String(error?.message ?? error)))].join('; ')
-          : available ? 'Deleting the session retains a final backup which still references this upload; immediate space release is not promised'
-            : 'Referenced upload object is missing',
-      })
-    }
-    await unchanged(stamps)
-    return result
-  })
-}
-
-/** Candidates come only from a log explicitly being deleted, never a store-wide sweep. */
+/** Explicit cleanup ledgers and read-only published backups supply candidates; never sweep stored objects. */
 export class AttachmentCleanupStore {
   constructor(home, paths = {}) {
     this.home = resolve(home)
     this.sessions = paths.sessionsRoot ?? join(this.home, 'sessions')
     this.backups = paths.backupRoot ?? join(this.home, 'backups', 'sessions')
+    this.referenceCopies = paths.referenceCopies ?? []
+    this.trashItem = paths.trashItem
   }
 
   async registry(create = false) {
@@ -486,21 +624,16 @@ export class AttachmentCleanupStore {
     catch (error) { if (!create && missing(error)) return null; throw error }
   }
 
-  async capture(sessionId, source) {
-    sessionOf(sessionId)
-    return await withAttachmentReferences(this.home, async () => {
-      const refs = new Map()
-      const stamps = new Map()
-      await scanTree(this.home, source, refs, stamps, { optional: false })
-      await unchanged(stamps)
-      if (refs.size === 0) return 0
-      const registry = await this.registry(true)
-      const ledger = await readLedger(this.home, registry, sessionId)
-      const entries = new Map((ledger?.value.entries ?? []).map(entry => [keyOf(entry), entry]))
-      for (const [key, entry] of refs) entries.set(key, entry)
-      await writeLedger(this.home, registry, { version: 1, sessionId, entries: [...entries.values()] }, ledger?.stamp ?? null)
-      return entries.size
-    })
+  async #candidates(sessionId, ledger, includeBackups) {
+    const entries = new Map((ledger?.value.entries ?? []).map(entry => [keyOf(entry), entry]))
+    const backup = includeBackups ? await backupEntries(this.home, this.backups, sessionId) : { entries: [], stamps: new Map() }
+    let backupDerived = false
+    for (const entry of backup.entries) {
+      if (entries.has(keyOf(entry))) continue
+      entries.set(keyOf(entry), entry)
+      backupDerived = true
+    }
+    return { entries: [...entries.values()], stamps: backup.stamps, backupDerived }
   }
 
   /** A narrower delete choice revokes queued cleanup without touching uploads. */
@@ -515,50 +648,42 @@ export class AttachmentCleanupStore {
     })
   }
 
-  async pending({ onError } = {}) {
-    return await withAttachmentReferences(this.home, async () => {
-      const registry = await this.registry()
-      if (registry === null) return []
-      const result = []
-      for (const name of (await readdir(registry)).sort()) {
-        if (!name.endsWith('.json') || !SESSION.test(name.slice(0, -5))) continue
-        const sessionId = name.slice(0, -5)
-        try {
-          const ledger = await readLedger(this.home, registry, sessionId)
-          if (ledger?.value.entries.length > 0) result.push({ sessionId, count: ledger.value.entries.length })
-        } catch (error) { onError?.({ sessionId, code: error.code ?? 'ATTACHMENTS_INVALID', reason: String(error.message ?? error) }) }
-      }
-      return result
-    })
-  }
-
-  /** Logical journal totals, not a store sweep or an estimate of reclaimable space. */
-  async inventory({ onError, includeFingerprint = false, guard } = {}) {
+  /** Logical declared totals, not a store sweep or an estimate of reclaimable space. */
+  async inventory({ onError, includeFingerprint = false, includeBackups = false, guard } = {}) {
     if (onError !== undefined && typeof onError !== 'function') throw fail('onError must be a function', 'ATTACHMENTS_INVALID')
     if (typeof includeFingerprint !== 'boolean') throw fail('includeFingerprint must be a boolean', 'ATTACHMENTS_INVALID')
+    if (typeof includeBackups !== 'boolean') throw fail('includeBackups must be a boolean', 'ATTACHMENTS_INVALID')
     return await withAttachmentReferences(this.home, async () => {
       const registry = await this.registry()
-      if (registry === null) return []
+      const sessionIds = new Set()
+      for (const name of registry === null ? [] : await readdir(registry)) {
+        if (!name.endsWith('.json')) continue
+        const sessionId = name.slice(0, -5)
+        try { sessionOf(sessionId); sessionIds.add(sessionId) } catch { /* Not a cleanup ledger. */ }
+      }
+      const hasLedgers = sessionIds.size > 0
+      if (includeBackups) for (const sessionId of await backupSessions(this.home, this.backups)) sessionIds.add(sessionId)
+      if (sessionIds.size === 0) return []
       let references = null
-      if (includeFingerprint) {
+      // Backup-only candidates cannot receive a reusable fingerprint. Avoid
+      // walking unrelated reference trees when no ledger can use the result.
+      if (includeFingerprint && hasLedgers) {
         try { references = await referenceMetadata(this.home, [this.sessions, this.backups]) }
         catch { /* An uncertain reference tree disables cache reuse, not inventory. */ }
       }
       const referenceVersion = references === null ? null : sortedMetadata(references)
       const result = []
-      for (const name of (await readdir(registry)).sort()) {
-        if (!name.endsWith('.json')) continue
-        const sessionId = name.slice(0, -5)
-        try { sessionOf(sessionId) } catch { continue }
+      for (const sessionId of [...sessionIds].sort()) {
         try {
-          const ledger = await readLedger(this.home, registry, sessionId)
-          if (ledger === null) continue
-          const bytes = ledger.value.entries.reduce((total, entry) => total + entry.bytes, 0)
+          const ledger = registry === null ? null : await readLedger(this.home, registry, sessionId)
+          const candidates = await this.#candidates(sessionId, ledger, includeBackups)
+          if (ledger === null && candidates.entries.length === 0) continue
+          const bytes = candidates.entries.reduce((total, entry) => total + entry.bytes, 0)
           if (!Number.isSafeInteger(bytes)) throw fail('Attachment inventory byte total is too large', 'ATTACHMENTS_INVALID')
-          const row = { sessionId, pending: true, count: ledger.value.entries.length, bytes }
+          const row = { sessionId, pending: includeBackups ? Boolean(ledger?.value.entries.length) : true, count: candidates.entries.length, bytes }
           if (includeFingerprint) {
             row.fingerprint = null
-            if (referenceVersion !== null) {
+            if (referenceVersion !== null && !candidates.backupDerived) {
               try { row.fingerprint = await ledgerFingerprint(this.home, registry, sessionId, ledger, referenceVersion, guard) }
               catch { /* Missing/unsafe/changing metadata must not become a trusted version. */ }
             }
@@ -578,8 +703,9 @@ export class AttachmentCleanupStore {
   }
 
   /** A lightweight display version; null means callers must re-read the details. */
-  async fingerprint(sessionId, { guard } = {}) {
+  async fingerprint(sessionId, { guard, includeBackups = false } = {}) {
     sessionOf(sessionId)
+    if (typeof includeBackups !== 'boolean') throw fail('includeBackups must be a boolean', 'ATTACHMENTS_INVALID')
     return await withAttachmentReferences(this.home, async () => {
       try {
         const registry = await this.registry()
@@ -587,25 +713,29 @@ export class AttachmentCleanupStore {
         const ledger = await readLedger(this.home, registry, sessionId)
         if (ledger === null) return null
         const references = await referenceMetadata(this.home, [this.sessions, this.backups])
+        const candidates = includeBackups ? await this.#candidates(sessionId, ledger, true) : undefined
+        if (candidates?.backupDerived) return null
         const version = await ledgerFingerprint(this.home, registry, sessionId, ledger, sortedMetadata(references), guard)
         await metadataUnchanged(references)
+        if (candidates) await unchanged(candidates.stamps)
         return version
       } catch { return null }
     })
   }
 
-  /** The ledger stores no upload name; empty name means unknown, not a fabricated original. */
-  async files(sessionId, { id, guard, assessReferences = false } = {}) {
+  /** Declarations store no original upload name; empty name means unknown. */
+  async files(sessionId, { id, guard, assessReferences = false, includeBackups = false } = {}) {
     sessionOf(sessionId)
     if (id !== undefined && typeof id !== 'string') throw fail('Attachment id must be a string', 'ATTACHMENTS_INVALID')
     if (typeof assessReferences !== 'boolean') throw fail('assessReferences must be a boolean', 'ATTACHMENTS_INVALID')
+    if (typeof includeBackups !== 'boolean') throw fail('includeBackups must be a boolean', 'ATTACHMENTS_INVALID')
     return await withAttachmentReferences(this.home, async () => {
       const registry = await this.registry()
-      if (registry === null) return []
-      const ledger = await readLedger(this.home, registry, sessionId)
-      if (ledger === null) return []
+      const ledger = registry === null ? null : await readLedger(this.home, registry, sessionId)
+      const candidates = await this.#candidates(sessionId, ledger, includeBackups)
+      const queued = new Set((ledger?.value.entries ?? []).map(keyOf))
       const result = []
-      for (const entry of ledger.value.entries) {
+      for (const entry of candidates.entries) {
         if (id !== undefined && keyOf(entry) !== id) continue
         const inspected = await inspectedObjectFiles(this.home, entry)
         const available = inspected.files.length > 0 && inspected.errors.length === 0
@@ -614,7 +744,7 @@ export class AttachmentCleanupStore {
           id: keyOf(entry), name: '', kind: entry.kind, bytes: entry.bytes,
           sha256: entry.sha256,
           paths: inspected.files.length > 0 ? inspected.files.map(file => file.path) : [inspected.canonical],
-          available, status: available ? 'pending' : unsafe ? 'unsafe' : 'missing',
+          available, status: available ? queued.has(keyOf(entry)) ? 'pending' : 'backed-up' : unsafe ? 'unsafe' : 'missing',
         }
         if (!available) item.reason = inspected.errors.length > 0
           ? [...new Set(inspected.errors.map(error => String(error?.message ?? error)))].join('; ')
@@ -628,7 +758,9 @@ export class AttachmentCleanupStore {
         try {
           // Exactly the existing cleanup reference roots; no new historical source.
           await scanTree(this.home, this.sessions, refs, stamps)
-          await scanTree(this.home, this.backups, refs, stamps)
+          await scanTree(this.home, this.backups, refs, stamps, {
+            backupCandidates: new Set(result.filter(item => item.available).map(item => item.id)), independentStamps: new Map(),
+          })
           await unchanged(stamps)
         } catch (error) { referenceError = String(error?.message ?? error) }
         for (const item of result) {
@@ -663,6 +795,7 @@ export class AttachmentCleanupStore {
         }
       }
       // These statuses are a read-only observation, never a promise to unlink.
+      await unchanged(candidates.stamps)
       return result
     })
   }
@@ -670,86 +803,33 @@ export class AttachmentCleanupStore {
   /** A manual selection changes only those candidates; all reference/use checks still apply. */
   async removeSelected(sessionId, ids, options = {}) {
     sessionOf(sessionId)
-    if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !/^(?:image|file):[a-f0-9]{64}$/.test(id)) || new Set(ids).size !== ids.length) {
-      throw fail('Attachment ids must be unique registered object identities', 'ATTACHMENTS_INVALID')
-    }
-    if (options === null || typeof options !== 'object' || Array.isArray(options)) {
-      throw fail('Attachment removal options must be an object', 'ATTACHMENTS_INVALID')
-    }
-    return await this.collect(sessionId, options.guard, options.prepareLive, new Set(ids))
+    const selection = selectionOf(ids, options)
+    const includeBackups = options.includeBackups === undefined ? false : options.includeBackups
+    if (typeof includeBackups !== 'boolean') throw fail('includeBackups must be a boolean', 'ATTACHMENTS_INVALID')
+    const preflight = options.preflight ?? false
+    if (typeof preflight !== 'boolean') throw fail('preflight must be a boolean', 'ATTACHMENTS_INVALID')
+    return await this.collect(sessionId, options.guard, options.prepareLive, selection, includeBackups, preflight, options.verifyBackup)
   }
 
-  async cleanup(sessionId, guard, prepareLive) {
-    return await this.collect(sessionId, guard, prepareLive)
-  }
-
-  /** Shared collector: an absent selection is exactly the historical automatic behavior. */
-  async collect(sessionId, guard, prepareLive, selection) {
+  async collect(sessionId, guard, prepareLive, selection, includeBackups = false, preflight = false, verifyBackup) {
     sessionOf(sessionId)
     return await withAttachmentReferences(this.home, async () => {
-      const result = selection === undefined ? empty() : { ...empty(), missing: 0 }
+      const result = { ...empty(), missing: 0 }
       const registry = await this.registry()
-      if (registry === null) return result
-      const ledger = await readLedger(this.home, registry, sessionId)
-      if (!ledger?.value.entries.length) return result
-      const selected = selection === undefined ? ledger.value.entries : ledger.value.entries.filter(entry => selection.has(keyOf(entry)))
-      if (selection !== undefined) {
-        const known = new Set(selected.map(keyOf))
-        for (const id of selection) if (!known.has(id)) result.failed.push({ id, code: 'ATTACHMENTS_NOT_REGISTERED', reason: 'Selected attachment is no longer registered' })
-        if (selected.length === 0) return result
-      }
-      const retained = []
-      const refs = new Map()
-      const stamps = new Map()
-      let checkLive = () => {}
-      try {
-        if (prepareLive) checkLive = await prepareLive()
-        await scanTree(this.home, this.sessions, refs, stamps)
-        await scanTree(this.home, this.backups, refs, stamps)
-        await unchanged(stamps)
-      } catch (error) {
-        const failures = selection === undefined ? [{ id: sessionId, code: error.code ?? 'ATTACHMENTS_REFERENCES_UNREADABLE', reason: String(error.message ?? error) }]
-          : selected.map(entry => ({ id: keyOf(entry), code: error.code ?? 'ATTACHMENTS_REFERENCES_UNREADABLE', reason: String(error.message ?? error) }))
-        return { ...result, retained: selected.length, failed: [...result.failed, ...failures] }
-      }
-      for (const entry of ledger.value.entries) {
-        const key = keyOf(entry)
-        if (selection !== undefined && !selection.has(key)) { retained.push(entry); continue }
-        if (refs.has(key)) { retained.push(entry); continue }
-        if (!guard || guard.blocked(entry)) {
-          retained.push(entry)
-          if (guard?.early === false) {
-            // A hot first activation is expected protection, not a failed unlink.
-            // Keep this as a subset of deferred for older result consumers.
-            result.deferred += 1
-            result.restartRequired = (result.restartRequired ?? 0) + 1
-          } else if (guard?.reason) {
-            result.failed.push({ id: key, code: 'ATTACHMENTS_OBSERVER_UNAVAILABLE', reason: guard.reason })
-          } else result.deferred += 1
-          continue
-        }
-        try {
-          const files = await objectFiles(this.home, entry)
-          await unchanged(stamps)
-          for (const file of files) {
-            await checkedPath(this.home, dirname(file.path))
-            if (file.stamp !== identity(await lstat(file.path, { bigint: true }))) throw fail('Attachment changed before collection')
-          }
-          // No await between the final in-flight/pin check and unlinking this
-          // entire hard-link family. An admission starts synchronously and pins
-          // before completing, so it cannot fall into this critical section.
-          checkLive()
-          if (guard.blocked(entry)) { retained.push(entry); result.deferred += 1; continue }
-          for (const file of files.slice().reverse()) unlinkSync(file.path)
-          if (files.length > 0) { result.removed += 1; result.bytes += entry.bytes }
-          else if (selection !== undefined) result.missing += 1
-          for (const parent of new Set(files.map(file => dirname(file.path)))) await syncDirectory(parent)
-        } catch (error) {
-          retained.push(entry)
-          result.failed.push({ id: key, code: error.code ?? 'ATTACHMENTS_CLEANUP_FAILED', reason: String(error.message ?? error) })
-        }
-      }
-      result.retained = selection === undefined ? retained.length : retained.filter(entry => selection.has(keyOf(entry))).length
+      const ledger = registry === null ? null : await readLedger(this.home, registry, sessionId)
+      // Only an explicit selection can consult backups.
+      const fromBackups = includeBackups
+      if (!fromBackups && !ledger?.value.entries.length) return result
+      const candidates = await this.#candidates(sessionId, ledger, fromBackups)
+      const outcome = await this.#collectCandidates(sessionId, candidates.entries, guard, prepareLive, selection, candidates.stamps, preflight, verifyBackup)
+      if (preflight || !outcome.persist) return outcome.result
+      const collected = outcome.result
+      if (ledger === null) return collected
+      const remaining = new Set(outcome.retained.map(keyOf))
+      const retained = fromBackups ? ledger.value.entries.filter(entry => remaining.has(keyOf(entry))) : outcome.retained
+      // Read-only backup declarations never become pending, and a manual
+      // backup-only operation does not rewrite an unrelated or empty ledger.
+      if (fromBackups && retained.length === ledger.value.entries.length) return collected
       try {
         if (retained.length > 0) {
           await writeLedger(this.home, registry, { ...ledger.value, entries: retained }, ledger.stamp)
@@ -763,9 +843,103 @@ export class AttachmentCleanupStore {
       } catch (error) {
         // Unlinks already happened. A ledger/durability error must not erase the
         // actual reclaimed count; any older candidates are safe to retry.
-        result.failed.push({ id: sessionId, code: error.code ?? 'ATTACHMENTS_LEDGER_UPDATE_FAILED', reason: String(error.message ?? error) })
+        collected.failed.push({ id: sessionId, code: error.code ?? 'ATTACHMENTS_LEDGER_UPDATE_FAILED', reason: String(error.message ?? error) })
       }
-      return result
+      return collected
     })
+  }
+
+  async #collectCandidates(sessionId, entries, guard, prepareLive, selection, candidateStamps, preflight, verifyBackup) {
+    const result = { ...empty(), missing: 0 }
+    const selected = entries.filter(entry => selection.has(keyOf(entry)))
+    const known = new Set(selected.map(keyOf))
+    for (const id of selection) if (!known.has(id)) result.failed.push({ id, code: 'ATTACHMENTS_NOT_REGISTERED', reason: 'Selected attachment is not present in the authorized references' })
+    if (selected.length === 0) return { result, retained: entries, persist: false }
+    const retained = []
+    const refs = new Map()
+    const stamps = new Map(candidateStamps)
+    const independentStamps = new Map(candidateStamps)
+    let checkLive = () => {}
+    try {
+      if (prepareLive) checkLive = await prepareLive()
+      await scanTree(this.home, this.sessions, refs, stamps)
+      await scanTree(this.home, this.backups, refs, stamps, {
+        backupCandidates: new Set(selected.map(keyOf)), independentStamps,
+      })
+      for (const copy of this.referenceCopies) {
+        const current = await directory(copy.path)
+        if (copy.trashTarget?.path !== copy.path || copy.trashTarget.dev !== String(current.dev)
+            || copy.trashTarget.ino !== String(current.ino)) throw fail('A retained recycled backup reference cannot be verified')
+        await scanBackupEntry(copy.path, copy.path, copy.sessionId, refs, stamps,
+          new Set(selected.map(keyOf)), independentStamps, { count: 0 })
+      }
+      await unchanged(stamps)
+    } catch (error) {
+      const failures = selected.map(entry => ({ id: keyOf(entry), code: error.code ?? 'ATTACHMENTS_REFERENCES_UNREADABLE', reason: String(error.message ?? error) }))
+      return { result: { ...result, retained: selected.length, failed: [...result.failed, ...failures] }, retained: entries, persist: false }
+    }
+    for (const entry of entries) {
+      const key = keyOf(entry)
+      if (!selection.has(key)) { retained.push(entry); continue }
+      if (refs.has(key)) {
+        retained.push(entry)
+        ;(result.retainedDetails ??= []).push({
+          id: key, kind: entry.kind, code: 'shared-reference',
+          reason: 'This upload is still referenced by another session or retained backup',
+        })
+        continue
+      }
+      if (!guard || guard.blocked(entry)) {
+        retained.push(entry)
+        if (guard?.early === false) {
+          // A hot first activation is expected protection, not a failed unlink.
+          // Keep this as a subset of deferred for older result consumers.
+          result.deferred += 1
+          result.restartRequired = (result.restartRequired ?? 0) + 1
+        } else if (guard?.reason) {
+          result.failed.push({ id: key, code: 'ATTACHMENTS_OBSERVER_UNAVAILABLE', reason: guard.reason })
+        } else result.deferred += 1
+        continue
+      }
+      const removedPaths = []
+      let familyComplete = false
+      try {
+        const files = await objectFiles(this.home, entry)
+        await unchanged(stamps)
+        for (const file of files) {
+          await checkedPath(this.home, dirname(file.path))
+          if (preflight) await access(dirname(file.path), constants.W_OK | constants.X_OK)
+          if (file.stamp !== identity(await lstat(file.path, { bigint: true }))) throw fail('Attachment changed before collection')
+        }
+        // No await between the final live/use checks, rechecking the independent
+        // backup proof, and unlinking this entire hard-link family.
+        checkLive()
+        if (guard.blocked(entry)) { retained.push(entry); result.deferred += 1; continue }
+        independentUnchanged(independentStamps)
+        verifyBackup?.()
+        if (preflight) {
+          if (files.length === 0) result.missing += 1
+          else result.ready = (result.ready ?? 0) + 1
+          continue
+        }
+        for (const file of files.slice().reverse()) {
+          if (typeof this.trashItem === 'function') await this.trashItem(file.path, { expected: file.info })
+          else unlinkSync(file.path)
+          removedPaths.push(file.path)
+        }
+        familyComplete = true
+        if (files.length > 0) { result.removed += 1; result.bytes += entry.bytes }
+        else result.missing += 1
+        for (const parent of new Set(files.map(file => dirname(file.path)))) await syncDirectory(parent)
+      } catch (error) {
+        retained.push(entry)
+        const partial = !familyComplete && removedPaths.length > 0
+        result.failed.push({ id: key, code: error.code ?? 'ATTACHMENTS_CLEANUP_FAILED',
+          reason: `${String(error.message ?? error)}${partial ? `; ${removedPaths.length} upload path(s) were already removed before this family failed` : ''}`,
+          ...(partial ? { pathsRemoved: removedPaths.length, removedPaths } : {}) })
+      }
+    }
+    result.retained = retained.filter(entry => selection.has(keyOf(entry))).length
+    return { result, retained, persist: true }
   }
 }

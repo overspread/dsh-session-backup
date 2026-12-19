@@ -246,6 +246,44 @@ test('live and backup references deduplicate per normalized path within each ses
   assert.equal((await store.files('other'))[0].id, hash(path))
 }))
 
+test('live and copied logs resolve presentations after every work-root switch, including across read pages', () => fixture(async f => {
+  const first = await f.file('first.txt')
+  const worktree = join(f.root, 'worktree')
+  await mkdir(await f.owned(worktree))
+  const second = join(worktree, 'second.txt')
+  await writeFile(await f.owned(second), 'worktree content', { mode: 0o600 })
+  const events = [
+    presented('first.txt'), { type: 'workspace-root/change', data: { cwd: worktree } },
+    presented('second.txt', second), { type: 'workspace-root/change', data: { cwd: f.workspace } },
+    presented('first.txt', first),
+  ]
+  const live = record('switching', f.workspace, events)
+  live.pageSize = 1
+  const backup = await f.log('switching', [header('switching', f.workspace), ...events])
+  const source = memory([live])
+  const store = new DeliveredFileStore(context(source), { backupRoot: f.backupRoot }, {
+    listBackups: async () => [{ sessionId: 'switching', path: backup.directory }],
+  })
+  const issues = []
+  assert.deepEqual((await store.files('switching', { onError: issue => issues.push(issue) })).map(row => row.paths[0]).sort(), [first, second].sort())
+  assert.deepEqual(issues, [])
+  source.state.records.clear()
+  assert.deepEqual((await store.files('switching')).map(row => row.paths[0]).sort(), [first, second].sort())
+}))
+
+test('invalid work-root changes invalidate relative path resolution until the next reliable root', () => fixture(async f => {
+  const path = await f.file('report.txt')
+  const events = [
+    { type: 'workspace-root/change', data: { cwd: 'remote://unreliable' } }, presented('wrong.txt'),
+    { type: 'workspace-root/change', data: { cwd: f.workspace } }, presented('report.txt'),
+  ]
+  const source = memory([record('invalid-switch', f.workspace, events)])
+  const issues = []
+  const store = new DeliveredFileStore(context(source), {})
+  assert.deepEqual((await store.files('invalid-switch', { onError: issue => issues.push(issue) })).map(row => row.paths[0]), [path])
+  assert.equal(issues[0].code, 'DELIVERED_FILES_NO_CWD')
+}))
+
 test('relative paths without a reliable cwd and malformed explicit paths are ignored, not inferred', () => fixture(async f => {
   const path = await f.file('valid.txt', 'valid')
   const events = [presented(path, 'valid.txt', '', ' ', null, 5, 'nul\u0000name', 'file:///tmp/nope', 'https://example.invalid/x', 'C:\\private\\file')]

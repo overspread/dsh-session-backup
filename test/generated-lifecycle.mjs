@@ -2,10 +2,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { randomUUID } from 'node:crypto'
-import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, rmdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { apply } from '../index.js'
+import { fixtureTrash, fixtureTrashItem } from './fixtures/trash.mjs'
 
 const PREFIX = 'dsh-generated-lifecycle-'
 const exists = path => lstat(path).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error })
@@ -77,7 +78,7 @@ async function fixture(run, cleanupOnDelete = true) {
     on(name, listener) { listeners.set(name, listener); return () => listeners.delete(name) },
     connection: { fetch: { register(route) { routes.set(route.path, route); return () => routes.delete(route.path) } } },
   }
-  apply(ctx, { home, cleanupOnDelete })
+  apply(ctx, { home, cleanupOnDelete }, { trashBackup: fixtureTrash, trashItem: fixtureTrashItem })
   const request = async (action, body) => {
     const path = `/api/session.backup.${action}`
     const method = body === undefined ? 'GET' : 'POST'
@@ -118,7 +119,7 @@ async function fixture(run, cleanupOnDelete = true) {
     await writeFile(session.log, [session.header, ...session.events].map(JSON.stringify).join('\n') + '\n', { mode: 0o600 })
     return result
   }
-  try { await run({ root, home, workspace, sessions, services, add, request, success, file, remove, nativeWrite }) }
+  try { await run({ root, home, workspace, sessions, services, add, request, success, file, remove, removeDirectory: async path => rmdir(await owned(path)), nativeWrite }) }
   finally {
     for (const dispose of effects.reverse()) dispose?.()
     assert.equal(await realpath(root), root)
@@ -128,20 +129,28 @@ async function fixture(run, cleanupOnDelete = true) {
   }
 }
 
-test('delete backs up output bytes, removes both source families, and restore recovers original paths and IDs', () => fixture(async f => {
+test('delete preserves both source families until manual confirmation and restore recovers original paths and IDs', () => fixture(async f => {
   const output = await f.file('report.txt')
   const session = await f.add([output])
   const artifact = await f.services.get('sessionArtifacts').save(session.id, 'registered.txt', 'registered fixture contents')
   const { deleted } = await f.success('delete', { sessionId: session.id, deletionScope: 'generated' })
-  assert.equal(deleted.cleanup.removed, 2)
-  assert.equal(await exists(output), false)
-  assert.equal(await exists(artifact.path), false)
+  assert.equal(deleted.deletionScope, 'session')
+  assert.equal(deleted.cleanup, undefined)
+  assert.equal(deleted.attachments, undefined)
+  assert.equal(await readFile(output, 'utf8'), 'generated fixture contents')
+  assert.equal(await readFile(artifact.path, 'utf8'), 'registered fixture contents')
   assert.equal(await exists(session.log), false)
   const [backup] = (await f.success('list')).backups
   const manifest = JSON.parse(await readFile(join(backup.path, 'backup.json'), 'utf8'))
   assert.equal(manifest.version, 4)
   assert.equal(await readFile(join(backup.path, manifest.generatedFiles.entries[0].payload), 'utf8'), 'generated fixture contents')
   assert.equal(await readFile(join(backup.path, manifest.artifactFiles.entries[0].payload), 'utf8'), 'registered fixture contents')
+  const { plan } = await f.success('cleanup-remove-preview', { scope: 'all' })
+  assert.equal(plan.count, 2)
+  assert.equal((await f.success('cleanup-remove', { token: plan.token, confirmed: true })).result.removed, 2)
+  assert.equal(await exists(output), false)
+  assert.equal(await exists(artifact.path), false)
+  assert.equal(await exists(backup.path), true)
   const inventory = await f.success('cleanup-inventory')
   const group = inventory.groups.find(row => row.sessionId === session.id)
   assert.equal(group.delivered, 1)
@@ -197,27 +206,8 @@ test('file changes refresh an otherwise identical backup; manual removal freezes
   assert.equal(failure.status, 409)
 }))
 
-test('another live session or backup reference protects the shared source until its last reference disappears', () => fixture(async f => {
-  const output = await f.file('shared.txt')
-  const first = await f.add([output])
-  const second = await f.add([output])
-  const deleted = (await f.success('delete', { sessionId: first.id, deletionScope: 'generated' })).deleted
-  assert.equal(deleted.cleanup.removed, 0)
-  assert.equal(deleted.cleanup.retained, 1)
-  assert.equal(await exists(output), true)
-  const secondDeletion = (await f.success('delete', { sessionId: second.id, deletionScope: 'generated' })).deleted
-  assert.equal(secondDeletion.cleanup.removed, 0, 'The other retained backup still references the shared file')
-  assert.equal(await exists(output), true)
-  const backups = (await f.success('list')).backups
-  const firstBackup = backups.find(row => row.sessionId === first.id)
-  await f.success('remove', { path: firstBackup.path })
-  assert.equal(await exists(output), true)
-  const retry = await f.success('cleanup-retry', {})
-  assert.equal(retry.results.find(row => row.sessionId === second.id).removed, 1)
-  assert.equal(await exists(output), false)
-}))
 
-test('another live session protects an unpresented write/create file reference during generated deletion', () => fixture(async f => {
+test('another live session protects an unpresented write/create file reference during confirmed cleanup', () => fixture(async f => {
   const output = await f.file('unpresented-shared.txt')
   const producer = await f.add([output])
   const callId = 'fixture-unpresented-create'
@@ -227,8 +217,7 @@ test('another live session protects an unpresented write/create file reference d
   ])
   const consumerLog = await readFile(consumer.log, 'utf8')
   const { deleted } = await f.success('delete', { sessionId: producer.id, deletionScope: 'generated' })
-  assert.equal(deleted.cleanup.removed, 0)
-  assert.equal(deleted.cleanup.retained, 1)
+  assert.equal(deleted.cleanup, undefined)
   assert.equal(await readFile(output, 'utf8'), 'generated fixture contents')
   assert.equal(await readFile(consumer.log, 'utf8'), consumerLog)
   const [backup] = (await f.success('list')).backups
@@ -236,6 +225,12 @@ test('another live session protects an unpresented write/create file reference d
   const entry = manifest.generatedFiles.entries.find(row => row.path === output)
   assert.ok(entry, 'The producer still receives a verified payload before source cleanup is refused')
   assert.equal(await readFile(join(backup.path, entry.payload), 'utf8'), 'generated fixture contents')
+  const { plan } = await f.success('cleanup-remove-preview', { scope: 'all' })
+  const { result } = await f.success('cleanup-remove', { token: plan.token, confirmed: true })
+  assert.equal(result.removed, 0)
+  assert.equal(result.retained, 1)
+  assert.equal(await readFile(output, 'utf8'), 'generated fixture contents')
+  assert.equal(await readFile(consumer.log, 'utf8'), consumerLog)
 }))
 
 test('restore conflict refuses before writing other outputs or consuming the backup', () => fixture(async f => {
@@ -243,7 +238,13 @@ test('restore conflict refuses before writing other outputs or consuming the bac
   const two = await f.file('two.txt', 'two')
   const session = await f.add([one, two])
   await f.success('delete', { sessionId: session.id, deletionScope: 'generated' })
+  assert.equal(await readFile(one, 'utf8'), 'one')
+  assert.equal(await readFile(two, 'utf8'), 'two')
   const [backup] = (await f.success('list')).backups
+  const { plan } = await f.success('cleanup-remove-preview', { scope: 'all' })
+  assert.equal(plan.count, 2)
+  assert.equal((await f.success('cleanup-remove', { token: plan.token, confirmed: true })).result.removed, 2)
+  assert.equal(await exists(backup.path), true)
   await writeFile(two, 'user replacement', { mode: 0o600 })
   const result = await f.request('restore', { path: backup.path })
   assert.ok(result.status >= 400)
@@ -274,7 +275,7 @@ test('user upload original presented as a deliverable remains unowned and untouc
   const original = await f.file('user-upload.txt', 'user original')
   const session = await f.add([original], [{ type: 'user/message', data: { content: [{ type: 'file', path: original, name: basename(original) }] } }])
   const deleted = (await f.success('delete', { sessionId: session.id, deletionScope: 'generated' })).deleted
-  assert.equal(deleted.cleanup.removed, 0)
+  assert.equal(deleted.cleanup, undefined)
   assert.equal(await readFile(original, 'utf8'), 'user original')
   const [backup] = (await f.success('list')).backups
   const manifest = JSON.parse(await readFile(join(backup.path, 'backup.json'), 'utf8'))
@@ -286,23 +287,24 @@ test('user upload original presented as a deliverable remains unowned and untouc
   assert.equal(await readFile(original, 'utf8'), 'user original')
 }))
 
-test('a deleted session backup still protects files that it received as user input', () => fixture(async f => {
-  const output = await f.file('shared-input.txt')
-  const producer = await f.add([output])
-  const consumer = await f.add([], [{ type: 'user/message', data: { content: [{ type: 'file', path: output, name: basename(output) }] } }])
-  await f.success('delete', { sessionId: consumer.id, deletionScope: 'generated' })
-  const deleted = (await f.success('delete', { sessionId: producer.id, deletionScope: 'generated' })).deleted
-  assert.equal(deleted.cleanup.removed, 0)
-  assert.equal(deleted.cleanup.retained, 1)
-  assert.equal(await exists(output), true)
-  const backups = (await f.success('list')).backups
-  const consumerBackup = backups.find(row => row.sessionId === consumer.id)
-  await f.success('remove', { path: consumerBackup.path })
-  assert.equal(await exists(output), true)
-  const retry = await f.success('cleanup-retry', {})
-  assert.equal(retry.results.find(row => row.sessionId === producer.id).removed, 1)
-  assert.equal(await exists(output), false)
-}))
+
+for (const retainedBackup of [false, true]) {
+  test(`a filename-only ${retainedBackup ? 'backup' : 'session'} input match remains unverified`, () => fixture(async f => {
+    const output = await f.file('same-name.txt')
+    const producer = await f.add([output])
+    const consumer = await f.add([], [{ type: 'user/message', data: { content: [{ type: 'file', name: basename(output) }] } }])
+    if (retainedBackup) await f.success('delete', { sessionId: consumer.id })
+    await f.success('delete', { sessionId: producer.id })
+    const row = (await f.success('cleanup-files', { sessionId: producer.id })).files.find(item => item.source === 'delivered')
+    const { plan } = await f.success('cleanup-remove-preview', { scope: 'selected', items: [{ source: 'delivered', sessionId: producer.id, id: row.id }] })
+    const { result } = await f.success('cleanup-remove', { token: plan.token, confirmed: true })
+    assert.equal(result.removed, 0)
+    assert.equal(result.retained, 1)
+    assert.equal(result.retainedDetails, undefined)
+    assert.match(result.failed[0].reason, /same filename.*source path cannot be verified/)
+    assert.equal(await exists(output), true)
+  }))
+}
 
 test('an unverifiable backup reference retains a generated source', () => fixture(async f => {
   const output = await f.file('protected-reference.txt')
@@ -313,9 +315,14 @@ test('an unverifiable backup reference retains a generated source', () => fixtur
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
   await writeFile(manifestPath, JSON.stringify({ ...manifest, sessionId: producer.id }), { mode: 0o600 })
   const deleted = (await f.success('delete', { sessionId: producer.id, deletionScope: 'generated' })).deleted
-  assert.equal(deleted.cleanup.removed, 0)
-  assert.equal(deleted.cleanup.retained, 1)
-  assert.match(deleted.cleanup.failed[0].reason, /references cannot be verified/i)
+  assert.equal(deleted.cleanup, undefined)
+  assert.equal(await exists(output), true)
+  const row = (await f.success('cleanup-files', { sessionId: producer.id })).files.find(row => row.source === 'delivered')
+  const { plan } = await f.success('cleanup-remove-preview', { scope: 'selected', items: [{ source: 'delivered', sessionId: producer.id, id: row.id }] })
+  const { result } = await f.success('cleanup-remove', { token: plan.token, confirmed: true })
+  assert.equal(result.removed, 0)
+  assert.equal(result.retained, 1)
+  assert.match(result.failed[0].reason, /references cannot be verified/i)
   assert.equal(await exists(output), true)
 }))
 
@@ -339,9 +346,13 @@ for (const refused of [false, true]) {
       },
     })
     const deleted = (await f.success('delete', { sessionId: producer.id, deletionScope: 'generated' })).deleted
+    assert.equal(deleted.cleanup, undefined)
+    assert.equal(await exists(output), true)
+    const { plan } = await f.success('cleanup-remove-preview', { scope: 'all' })
+    const { result } = await f.success('cleanup-remove', { token: plan.token, confirmed: true })
     assert.equal(flushed, true)
-    assert.equal(deleted.cleanup.removed, 0)
-    assert.equal(deleted.cleanup.retained, 1)
+    assert.equal(result.removed, 0)
+    assert.equal(result.retained, 1)
     assert.equal(await exists(output), true)
   }))
 }
@@ -352,7 +363,13 @@ for (const key of ['generatedFiles', 'artifactFiles']) {
     const session = await f.add([output])
     const artifact = await f.services.get('sessionArtifacts').save(session.id, 'registered.txt', 'registered fixture contents')
     await f.success('delete', { sessionId: session.id, deletionScope: 'generated' })
+    assert.equal(await readFile(output, 'utf8'), 'generated fixture contents')
+    assert.equal(await readFile(artifact.path, 'utf8'), 'registered fixture contents')
     const [backup] = (await f.success('list')).backups
+    const { plan } = await f.success('cleanup-remove-preview', { scope: 'all' })
+    assert.equal(plan.count, 2)
+    assert.equal((await f.success('cleanup-remove', { token: plan.token, confirmed: true })).result.removed, 2)
+    assert.equal(await exists(backup.path), true)
     const manifestPath = join(backup.path, 'backup.json')
     const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
     const payloadPath = join(backup.path, manifest[key].entries[0].payload)
@@ -393,7 +410,7 @@ for (const key of ['generatedFiles', 'artifactFiles']) {
   }
 }
 
-test('observed native creates remove owned empty folders and retain ownership across restore and rebackup', () => fixture(async f => {
+test('confirmed file cleanup and backup removal retain generated ownership across restore and rebackup', () => fixture(async f => {
   const session = await f.add()
   const project = join(f.workspace, 'owned-project')
   const nested = join(project, 'output')
@@ -403,27 +420,46 @@ test('observed native creates remove owned empty folders and retain ownership ac
   assert.deepEqual(result.meta.sessionBackupCreatedDirectories.map(row => row.path), [project, nested])
   const originalLog = await readFile(session.log, 'utf8')
   const firstDelete = (await f.success('delete', { sessionId: session.id, deletionScope: 'generated' })).deleted
-  assert.deepEqual(firstDelete.cleanup.failed, [])
-  assert.equal(await exists(project), false)
+  assert.equal(firstDelete.cleanup, undefined)
+  assert.equal(await readFile(output, 'utf8'), 'native generated contents')
+  assert.equal(await exists(project), true)
   const [backup] = (await f.success('list')).backups
   const manifest = JSON.parse(await readFile(join(backup.path, 'backup.json'), 'utf8'))
   assert.equal(manifest.generatedFiles.version, 2)
   assert.deepEqual(manifest.generatedFiles.directories.map(row => row.path).sort(), [project, nested].sort())
+  assert.equal(await readFile(join(backup.path, manifest.generatedFiles.entries[0].payload), 'utf8'), 'native generated contents')
+  const { plan: firstPlan } = await f.success('cleanup-remove-preview', { scope: 'all' })
+  assert.equal(firstPlan.count, 1, 'Directory provenance is read-only in the file selection')
+  assert.equal((await f.success('cleanup-remove', { token: firstPlan.token, confirmed: true })).result.removed, 1)
+  // Simulate missing empty folders only after validating their backup provenance and cleaning the selected source.
+  await f.removeDirectory(nested)
+  await f.removeDirectory(project)
   const { restored } = await f.success('restore', { path: backup.path })
   assert.equal(restored.backupConsumed, true)
   assert.equal(await readFile(output, 'utf8'), 'native generated contents')
   assert.equal(await readFile(session.log, 'utf8'), originalLog, 'Restoration never rewrites historical tool events')
   assert.equal(await exists(join(session.dir, '.session-backup-generated-restore.jsonl')), true)
   const secondDelete = (await f.success('delete', { sessionId: session.id, deletionScope: 'generated' })).deleted
-  assert.deepEqual(secondDelete.cleanup.failed, [])
-  assert.equal(await exists(project), false)
+  assert.equal(secondDelete.cleanup, undefined)
+  assert.equal(await readFile(output, 'utf8'), 'native generated contents')
   const [secondBackup] = (await f.success('list')).backups
   const secondManifest = JSON.parse(await readFile(join(secondBackup.path, 'backup.json'), 'utf8'))
   assert.deepEqual(secondManifest.generatedFiles.directories.map(row => row.path).sort(), [project, nested].sort())
+  assert.equal(await readFile(join(secondBackup.path, secondManifest.generatedFiles.entries[0].payload), 'utf8'), 'native generated contents')
+  const { plan: secondPlan } = await f.success('cleanup-remove-preview', { scope: 'all' })
+  assert.equal((await f.success('cleanup-remove', { token: secondPlan.token, confirmed: true })).result.removed, 1)
+  await f.removeDirectory(nested)
+  await f.removeDirectory(project)
   await f.success('restore', { path: secondBackup.path })
   assert.equal(await readFile(session.log, 'utf8'), originalLog)
   const thirdDelete = (await f.success('delete', { sessionId: session.id, deletionScope: 'generated' })).deleted
-  assert.deepEqual(thirdDelete.cleanup.failed, [])
+  assert.equal(thirdDelete.cleanup, undefined)
+  assert.equal(await readFile(output, 'utf8'), 'native generated contents')
+  const [thirdBackup] = (await f.success('list')).backups
+  const { removed } = await f.success('remove', { path: thirdBackup.path, deletionScope: 'generated' })
+  assert.deepEqual(removed.cleanup.failed, [])
+  assert.equal(removed.cleanup.removed, 3, 'The total includes the generated file and both owned directories')
+  assert.equal(removed.cleanup.directoriesRemoved, 2)
   assert.equal(await exists(project), false)
 }))
 
@@ -438,15 +474,26 @@ test('generated cleanup keeps pre-existing folders and nonempty owned folders wi
   const unrelated = join(owned, 'user-note.txt')
   await writeFile(unrelated, 'keep unrelated bytes', { mode: 0o600 })
   const { deleted } = await f.success('delete', { sessionId: session.id, deletionScope: 'generated' })
-  assert.equal(await exists(output), false)
+  assert.equal(deleted.cleanup, undefined)
+  assert.equal(await readFile(output, 'utf8'), 'native generated contents')
   assert.equal(await exists(existing), true)
   assert.equal(await exists(owned), true)
   assert.equal(await readFile(unrelated, 'utf8'), 'keep unrelated bytes')
-  assert.ok(deleted.cleanup.failed.some(row => row.path === owned), 'Nonempty directory retention is explained')
   const [backup] = (await f.success('list')).backups
   const manifest = JSON.parse(await readFile(join(backup.path, 'backup.json'), 'utf8'))
   assert.deepEqual(manifest.generatedFiles.directories.map(row => row.path), [owned])
   assert.equal(manifest.generatedFiles.entries.some(row => row.path === unrelated), false)
+  const response = await f.request('remove', { path: backup.path, deletionScope: 'generated' })
+  assert.equal(response.status, 409, JSON.stringify(response.data))
+  const error = response.data.error
+  assert.equal(error.code, 'session-backup/cleanup-incomplete')
+  assert.equal(error.details.backupRetained, true)
+  assert.equal(await exists(backup.path), true)
+  assert.equal(await exists(output), true, 'A nonempty owned directory is detected before any source unlink')
+  assert.equal(await exists(existing), true)
+  assert.equal(await exists(owned), true)
+  assert.equal(await readFile(unrelated, 'utf8'), 'keep unrelated bytes')
+  assert.ok(error.details.cleanup.failed.some(row => row.path === owned), 'Nonempty directory retention is explained')
 }))
 
 test('failed receipt append rolls back restored files and folders and preserves the backup', () => fixture(async f => {
@@ -455,10 +502,20 @@ test('failed receipt append rolls back restored files and folders and preserves 
   const output = join(project, 'report.txt')
   await f.nativeWrite(session, output)
   await f.success('delete', { sessionId: session.id, deletionScope: 'generated' })
+  assert.equal(await readFile(output, 'utf8'), 'native generated contents')
   const [firstBackup] = (await f.success('list')).backups
+  const firstManifest = JSON.parse(await readFile(join(firstBackup.path, 'backup.json'), 'utf8'))
+  assert.equal(await readFile(join(firstBackup.path, firstManifest.generatedFiles.entries[0].payload), 'utf8'), 'native generated contents')
+  const { plan: firstPlan } = await f.success('cleanup-remove-preview', { scope: 'all' })
+  assert.equal((await f.success('cleanup-remove', { token: firstPlan.token, confirmed: true })).result.removed, 1)
+  await f.removeDirectory(project)
   await f.success('restore', { path: firstBackup.path })
   await f.success('delete', { sessionId: session.id, deletionScope: 'generated' })
+  assert.equal(await readFile(output, 'utf8'), 'native generated contents')
   const [backup] = (await f.success('list')).backups
+  const { plan: secondPlan } = await f.success('cleanup-remove-preview', { scope: 'all' })
+  assert.equal((await f.success('cleanup-remove', { token: secondPlan.token, confirmed: true })).result.removed, 1)
+  await f.removeDirectory(project)
   const receiptPath = join(backup.path, '.session-backup-generated-restore.jsonl')
   const receiptBefore = await readFile(receiptPath, 'utf8')
   await chmod(receiptPath, 0o400)
@@ -473,34 +530,48 @@ test('failed receipt append rolls back restored files and folders and preserves 
   assert.equal(await readFile(output, 'utf8'), 'native generated contents')
 }))
 
-test('shared generated project remains until the other session reference is removed', () => fixture(async f => {
-  const session = await f.add()
-  const project = join(f.workspace, 'shared-generated-project')
-  const output = join(project, 'report.txt')
-  await f.nativeWrite(session, output)
-  const other = await f.add([output])
-  const { deleted } = await f.success('delete', { sessionId: session.id, deletionScope: 'generated' })
-  assert.equal(await readFile(output, 'utf8'), 'native generated contents')
-  assert.equal(await exists(project), true)
-  assert.ok(deleted.cleanup.failed.some(row => row.path === output))
-  assert.ok(deleted.cleanup.failed.some(row => row.path === project))
-  await f.remove(other.dir, { recursive: true })
-  const retry = await f.success('cleanup-retry', {})
-  assert.ok(retry.results.some(row => row.sessionId === session.id))
-  assert.equal(await exists(project), false)
+
+
+test('multiple work-root presentations survive backup, confirmed cleanup, restore and rebackup routes', () => fixture(async f => {
+  const first = await f.file('root-report.txt')
+  const worktree = join(f.root, 'worktree')
+  await mkdir(worktree, { mode: 0o700 })
+  const second = join(worktree, 'worktree-report.txt')
+  await writeFile(second, 'worktree generated contents', { mode: 0o600 })
+  const session = await f.add([], [
+    presented('root-report.txt'), { type: 'workspace-root/change', data: { cwd: worktree } },
+    presented('worktree-report.txt'), presented(second),
+    { type: 'workspace-root/change', data: { cwd: f.workspace } }, presented(first),
+  ])
+  const backup = (await f.success('create', { sessionId: session.id })).backup
+  assert.equal(backup.generatedFiles.version, 3)
+  assert.deepEqual(backup.generatedFiles.roots, [f.workspace, worktree].sort())
+  assert.deepEqual(backup.generatedFiles.entries.map(entry => entry.path).sort(), [first, second].sort())
+  const rows = (await f.success('cleanup-files', { sessionId: session.id })).files
+  assert.equal(rows.filter(row => row.source === 'delivered').length, 2, 'relative and absolute events deduplicate after switches')
+  const { plan } = await f.success('cleanup-remove-preview', { scope: 'all' })
+  assert.equal(plan.count, 2)
+  assert.equal((await f.success('cleanup-remove', { token: plan.token, confirmed: true })).result.removed, 2)
+  await f.success('delete', { sessionId: session.id })
+  const [retained] = (await f.success('list')).backups
+  const manifest = JSON.parse(await readFile(join(retained.path, 'backup.json'), 'utf8'))
+  assert.equal(manifest.generatedFiles.entries.length, 2, 'rebackup reuses both missing work-root payloads')
+  const { restored } = await f.success('restore', { path: retained.path })
+  assert.equal(restored.generatedFiles.restored, 2)
+  assert.equal(await readFile(first, 'utf8'), 'generated fixture contents')
+  assert.equal(await readFile(second, 'utf8'), 'worktree generated contents')
 }))
 
-test('session-only leaves observed generated project files and folders intact', () => fixture(async f => {
-  const session = await f.add()
-  const project = join(f.workspace, 'session-only-project')
-  const output = join(project, 'report.txt')
-  await f.nativeWrite(session, output)
-  const { deleted } = await f.success('delete', { sessionId: session.id })
-  assert.equal(deleted.deletionScope, 'session')
-  assert.equal(deleted.cleanup, undefined)
-  assert.equal(await readFile(output, 'utf8'), 'native generated contents')
-  const retry = await f.success('cleanup-retry', {})
-  assert.deepEqual(retry.results, [])
-  assert.equal(await exists(project), true)
-  assert.equal(await readFile(output, 'utf8'), 'native generated contents')
+test('quoted and annotated local inputs stay unowned through public backup and cleanup inventory', () => fixture(async f => {
+  const spellings = [path => `@${path}`, path => `@"${path}"`, path => '`' + path + '`', path => `[input](<${path}>)`]
+  for (const [index, spelling] of spellings.entries()) {
+    const path = await f.file(index === 0 ? 'plain-input.txt' : `user original ${index}.txt`, 'user input contents')
+    const session = await f.add([path], [{ type: 'user/message', data: { content: [{ type: 'text', text: spelling(path) }] } }])
+    const backup = (await f.success('create', { sessionId: session.id })).backup
+    assert.equal(backup.generatedFiles.entries.length, 0)
+    const rows = (await f.success('cleanup-files', { sessionId: session.id })).files
+    assert.ok(rows.every(row => row.readOnly))
+    await f.success('delete', { sessionId: session.id })
+    assert.equal(await readFile(path, 'utf8'), 'user input contents')
+  }
 }))

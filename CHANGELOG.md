@@ -14,19 +14,37 @@ Starting with this preview release, each release preserves its entries under the
 
 ### 新增功能 / Added
 
+- 每条备份的文件明细新增直接“打开”：重新定位并校验该备份中的文件，使用主机默认应用直接打开实际归档路径，与文件管理器定位指向同一文件，不生成预览缓存。仅实际归档文件提供入口，重复提交与过期条目受保护；编辑保存会修改该份备份。
+- Add direct Open actions to each backup's file list: re-resolve and verify the archived file, then open its actual path with the host's default application. Open and file-manager reveal target the same file without creating preview caches. Only archived files offer the action; duplicate submissions and stale references are guarded. Saving edits changes that backup.
 - 备份记录支持逐项勾选、全选、取消选择与批量删除；按备份路径独立选择，逐份执行并保留失败项、逐项结果及操作编号。
 - Add individual selection, Select all, Clear selection, and batch deletion to backup history. Selection uses backup paths; deletion runs sequentially and retains failed items, individual results, and operation IDs.
 - 新增本地持久化操作回执与操作记录视图，记录备份、恢复、会话删除及备份删除的阶段和原始授权；中断后只读核对，不自动重放，并仅对仍安全的剩余步骤开放受限重试。
 - Add locally persisted operation receipts and an Operation history view for backup, restore, session deletion, and backup removal, including stages and original authorization. After interruption, status checks are read-only; work is never replayed automatically, and limited retries are offered only for remaining safe steps.
-- 新增备份内容验证，可核对日志指纹及生成文件、登记对象和上传 payload 的清单、大小与 SHA-256；恢复时可选择保留备份，默认仍消费备份。
-- Add backup-content verification for log fingerprints and the manifests, sizes, and SHA-256 digests of generated files, registered objects, and upload payloads. Restore can optionally retain the backup; it is still consumed by default.
+- 新增备份内容验证，可核对日志指纹及生成文件、登记对象和上传 payload 的清单、大小与 SHA-256。
+- Add backup-content verification for log fingerprints and the manifests, sizes, and SHA-256 digests of generated files, registered objects, and upload payloads.
 - 新增 `POST /api/session.backup.health`，只读扫描整个备份库，区分空库、健康、有限核验、异常与不可用状态，并列出逐份核验、暂存项和安全问题；扫描不会修复、移动或删除文件。
 - Add `POST /api/session.backup.health` for a read-only whole-library scan that distinguishes empty, healthy, limited, invalid, and unavailable states, and reports per-backup verification, staged entries, and safety findings. Scanning never repairs, moves, or deletes files.
 - 新增 `test/backup-library-health.mjs`，覆盖只读性、空库与不可用根目录，以及健康、旧版、损坏备份、不安全条目和暂存项。
 - Add `test/backup-library-health.mjs` for read-only behavior, empty and unavailable roots, and healthy, legacy, corrupt, unsafe, and staged entries.
+- 删除备份时勾选清理的生成文件、生成目录、登记对象、上传副本及其别名改为移入 macOS 系统废纸篓；新增全量共享引用汇总和确认后保留共享项、继续清理其余项并移走备份的流程，客户端显示完整共享列表，恢复成功后也会将备份移入废纸篓。
+- Source cleanup selected during backup removal now moves generated files, generated directories, registered objects, upload copies and aliases to the macOS system Trash. Add full shared-reference aggregation and confirmation to keep shared files while cleaning the remaining items and moving the backup; the client lists all shared files, and successful restores also move the backup to Trash.
+- 新增共享确认、原件废纸篓适配器和恢复后备份移入废纸篓的专项回归；现有附件保护测试同时验证共享保留明细。
+- Add targeted regressions for shared confirmation, the original-file Trash adapter, and post-restore backup recycling; existing attachment-protection tests now verify shared-retention details.
 
 ### 功能调整 / Changed
 
+- 后续手动单个/批量删除备份仅在默认 `session` 范围直接将完整备份移入 macOS Host 系统废纸篓；勾选生成内容或附件时，先预检所选全部类别并完成原位置清理，成功后才移动。任何引用/使用保护保留、检查失败或删除失败均保留完整备份，并报告原因和实际部分清理量。成功回执含 `trashed: true` 与绝对路径 `trashPath`，`path` 保留原备份库路径，客户端仅凭明确回执提示移入成功，兼容旧 Host 的删除提示及已移入后才失败的结果。移入失败不回退永久删除，其他系统明确报错。获授权的原位置清理可能永久删除文件；恢复成功后的备份消费仍为永久清除，`backupConsumed` 语义不变。
+- Future manual single/batch backup deletion moves a complete backup directly to the macOS Host system Trash only under the default `session` scope. Selecting generated contents or uploads checks all selected categories and completes original-location cleanup first; the backup moves only after success. Any reference/use protection, failed check, or failed deletion keeps the complete backup and reports the reason and actual partial cleanup. Successful receipts include `trashed: true` and an absolute `trashPath`, with `path` keeping the original library path. The client claims a move only from an explicit receipt, retaining legacy deletion wording and correctly showing older post-move failures. Failed moves never fall back to permanent deletion; unsupported systems return an error. Authorized source cleanup may permanently delete files. Successful-restore consumption remains a permanent prune with unchanged `backupConsumed` semantics.
+- 备份删除的附件清理限定为该份清单中的精确候选，先撤销旧广泛待清理意图，不新增 registry 候选或跨重启清理任务；清理失败后须重新确认，不自动排队重试。两个既有开关仍只控制已有明确待清理记录。
+- Backup-delete upload cleanup uses exact manifest candidates, first revokes old broad pending intents, and creates no registry candidates or cross-restart cleanup tasks. Failed cleanup requires fresh confirmation rather than automatically queuing retries. The two existing settings still control existing explicit pending records only.
+- 中英文说明补充从系统废纸篓手动将完整备份目录放回备份库后再恢复的步骤；清空废纸篓可能无法找回，不保证 Finder“放回原处”可用，不新增撤销按钮或设置，也不找回本变更前已永久删除的备份。
+- Document manual recovery by moving the complete folder from system Trash back to the backup library before restoring. Emptying Trash may prevent recovery; Finder Put Back is not guaranteed. No undo button or setting is added, and earlier permanently deleted backups are not recovered.
+- 会话单删与批删统一为“自动备份后仅删除会话”，保留生成内容、登记对象与上传副本；文件清理统一在备份管理的单/批删范围确认或关联文件管理的二次确认中授权。Host 兼容旧合法 `deletionScope` 与 `previewToken`，但实际范围始终为 `session`，响应不返回 `deleted.cleanup` / `deleted.attachments`。本项替代下方预览版本中的会话删除复选框及 token 清理设计。
+- Single and batch session deletion now automatically back up and delete only the session, retaining generated contents, registered objects, and upload copies. File cleanup is authorized when confirming single/batch backup-removal scopes or through the second confirmation in associated-file management. The Host accepts legacy valid `deletionScope` and `previewToken` fields but always applies `session` and returns neither `deleted.cleanup` nor `deleted.attachments`. This supersedes the session-delete checkboxes and token-cleanup design recorded in older preview entries below.
+- 会话删除不创建、重建或执行文件清理意图，并撤销该会话已有的旧待清理意图；两个既有全局开关仅控制已有待清理记录的重试。备份删除、手动清理的内容/身份/路径/引用/使用保护，以及备份预览归属回收继续保留。
+- Session deletion creates, recreates, and executes no file-cleanup intent and revokes that session's old pending intents. The two existing global settings control retries of existing pending records only. Backup removal and manual cleanup retain content, identity, path, reference, and use protection, together with ownership-based backup-preview cleanup.
+- 文件明细直接放在每条备份下方，按需展开该份备份的文件名称、类型、大小和收录状态；备份未变化时复用清单。移除独立文件明细标签，全部会话的关联文件打开、勾选及清理移至备份页下方的折叠管理区。
+- Show file details beneath each backup, loading that backup's filenames, types, sizes, and inclusion status on expansion and reusing unchanged lists. Remove the separate File details view and move session-wide file opening, selection, and cleanup into a collapsible area on the backup page.
 - 精简备份删除确认，只在清单确认有实际归档文件时显示对应清理选项；空类别与旧备份未知类别不显示复选框，关联文件明细默认折叠。保留可选的单份验证，删除前无需手动验证。
 - Simplify backup-deletion confirmation: show cleanup options only for categories with confirmed archived contents, hide empty or unknown legacy categories, and collapse associated-file details by default. Keep optional single-backup verification; manual verification is not required before deletion.
 - 同步中英文文件打开说明与 API：保留文件管理器定位、默认应用打开和复制路径，不再描述应用列表或指定应用参数。
@@ -34,11 +52,79 @@ Starting with this preview release, each release preserves its entries under the
 
 ### 移除功能 / Removed
 
+- 移除生产预览副本创建、复制、图片后缀推断和重复打开缓存复用代码；保留旧版已登记预览的归属与内容核验回收，历史夹具构造仅留在测试中。
+- Remove production preview creation, copying, image-extension inference, and cached-copy reuse. Keep verified ownership-based cleanup for previously registered previews; legacy fixture construction exists only in tests.
+- 移除会话单删/批删中的上传副本与生成内容复选框、文件影响预览、`POST /api/session.backup.delete-preview` 及专用 token 清理流程；备份删除的四种范围和手动清理的五分钟单次确认凭据继续保留。
+- Remove upload-copy and generated-content checkboxes, file-impact previews, `POST /api/session.backup.delete-preview`, and the dedicated token-cleanup flow from single/batch session deletion. The four backup-removal scopes and the manual-cleanup five-minute, one-use confirmation credential remain available.
+- 移除“恢复后保留备份”选项及对应前后端分支；恢复成功后自动删除本次备份，恢复失败保留。备份删除失败时保留已恢复会话并显示简短提示；旧 `keepBackup: true` 请求在恢复前拒绝。
+- Remove the restore-retention option and its client/server branches. Successful restoration automatically removes its backup; failed restoration preserves it. Failed backup removal leaves the restored session intact and shows a short notice. Legacy `keepBackup: true` requests are rejected before restoration.
+- 移除备份列表中的格式版本、技术性“备份详情”及快照清单声明，清理对应固定说明和无用样式；保留会话信息、操作入口及实际异常提示。
+- Remove format versions, technical backup metadata, manifest declarations, and their static caveat and unused styles from backup rows; retain session information, actions, and actual warnings.
 - 文件清理中的“所选应用打开”入口、应用列表查询及指定应用参数已移除；其他文件操作保留。
 - Remove the file-cleanup selected-application action, application-list queries, and explicit application parameters; retain the other file actions.
 
 ### Bug 修复 / Fixed
 
+- 封闭生成文件与登记对象在异步准备后新增共享引用的删除窗口：最终引用、备份证明、文件身份与同步移除在同一 Host 执行段核验；引用变化保留原件，不宣称跨进程锁。
+- Close the shared-reference window after asynchronous preparation for generated files and registered objects: final reference, backup-proof, identity, and synchronous removal checks run in one Host turn. Changed references retain originals; this is not a cross-process lock.
+- 落盘引用证明覆盖检查后新建会话、未加载会话追加及加载后再次卸载的变化；恢复回滚重新准备引用票据，新引用或无法核验时保留本次重建文件并明确报告，不误报完整回滚。
+- Persisted-reference proofs detect new Sessions, appends to unloaded Sessions, and load/flush/unload changes after scanning. Restore rollback prepares fresh reference tickets and explicitly retains newly restored files on new or unverifiable references without claiming complete rollback.
+- 识别用户输入中的 `@` 绝对路径、引号与反引号路径，避免交付记录把输入原件变成可清理文件；保留正常仅交付文件规则，旧归档恢复与新的清理授权分开核验。
+- Recognize `@` absolute, quoted, and backtick-wrapped input paths so delivery cannot turn an input original into a cleanup candidate. Preserve ordinary delivery-only rules and check legacy restoration separately from current cleanup authorization.
+- 登记对象已移除但账本提交失败时，可从匹配的保留备份独占重建缺失旧项并更新身份；失败恢复原账本且只回滚本次创建文件，冲突不覆盖。
+- Recover a missing old registry entry from a matching retained payload after object removal followed by a ledger-write failure. Recreate exclusively and update identity; failures restore the old ledger and roll back only newly created files without overwriting conflicts.
+- 空闲会话删除使用维护预留及日志、队列和身份复验；预备份期间收到新消息或活动时返回 409 并保留，不未经授权取消或释放 agent。原生存储分离后旧 Session 不再可追加。
+- Reserve idle deletion through maintenance and recheck log, inbox, and identity. New preflight messages or activity return 409 and remain intact without unauthorized agent cancellation or disposal; the detached old Session no longer accepts appends.
+- 初始化尚未发布可预留 Agent 的会话保守返回 409；日志删除失败后保留的空闲 Agent 可通过同一维护、版本与队列检查安全重试。
+- Conservatively return 409 while initialization has not published a reservable Agent. A retained idle Agent after failed log removal can retry under the same maintenance, version, and inbox checks.
+- 按事件有效工作根捕获工作树生成内容；多根使用 generated payload v3 与归属回执 v2，并校验日志证据，旧单根 payload 和回执继续兼容。
+- Capture generated worktree contents using each event's effective root. Multiple roots use generated payload v3 and ownership receipt v2 checked against log evidence, while retaining older single-root payload and receipt compatibility.
+- 损坏历史按元数据、日志和实体类别隔离，保留原目录且不复用或覆盖；健康源可另建快照并显示警告，无法覆盖唯一缺失历史内容时仍拒绝。
+- Isolate damaged metadata, logs, and payload categories without reusing or replacing their directories. Healthy sources can create separate snapshots with warnings; uncovered unique historical contents still refuse the operation.
+- 创建、恢复及单/批删除显示所有嵌套记录保存警告与对应操作编号，业务成功状态保留，不自动重放；历史展示经校验的原路径及当时废纸篓定位，不保证该位置当前存在。
+- Show nested recording warnings and operation IDs for create, restore, and single/batch deletion without changing successful outcomes or automatically replaying work. History exposes validated original and reported Trash paths without claiming the destination still exists.
+- 成功与异常详情共用回执校验；单项坏回执不污染同批其它合法成功，保留标志优先，未知项刷新后仍保留行与选择，兼容合法旧回执。
+- Validate normal and error-detail receipts consistently. A bad item does not invalidate other legitimate batch successes; retention takes precedence, unconfirmed rows and selections survive refresh, and valid legacy receipts remain compatible.
+- 所选文件清理未完成时返回 `session-backup/cleanup-incomplete`，详情保留 `backupRetained: true`、原路径、范围、原因和实际清理量；客户端单/批删明确显示备份仍在，保留行与选择，不误报删除或移入成功，也不自动重放。同步中英文确认和顺序说明，补充客户端保留、部分清理与旧 Host 已移入后失败的回归覆盖。
+- Return `session-backup/cleanup-incomplete` for incomplete selected cleanup, preserving `backupRetained: true`, original path, scope, reason, and actual cleanup counts. Single/batch client results clearly state that the backup remains and keep its row and selection without claiming deletion or a Trash move or replaying work. Align Chinese/English confirmations and ordering documentation, with client regressions for retention, partial cleanup, and legacy post-move failure.
+- 生成内容因已确认的会话、备份或用户输入引用而保留时，记录为正常保留并显示文件及引用会话编号，不再误报“检查或回收失败、结果未确认”；无法核验引用与实际检查异常仍作为失败报告，不改变任何删除保护或授权范围。
+- Report generated items protected by confirmed session, backup, or user-input references as retained, showing their paths and referencing session IDs rather than an unconfirmed cleanup failure. Unverifiable references and actual check errors remain failures; deletion safeguards and authorization scopes are unchanged.
+- 修复 Finder 在备份创建后新增未登记的 `.DS_Store` 导致日志指纹误报不匹配的问题；校验、复用与恢复忽略这些新增文件，原本已收录的同名文件仍严格校验并恢复，备份内容与保存的指纹不改写。
+- Ignore unrecorded `.DS_Store` files added by Finder after backup creation during verification, reuse, and restoration, preventing false log-fingerprint mismatches. Originally captured files with that name remain strictly verified and restored; backup bytes and saved fingerprints are not rewritten.
+- 旧预览兼容回收不因扩展属性更新导致的 ctime 变化误报替换；继续核对同一 inode、修改时间、权限和 SHA-256，读取期间及删除前使用当次完整身份检测变化，归属记录不改写。打开现有归档文件不再读取旧预览。
+- Legacy preview cleanup tolerates ctime-only extended-attribute changes while still verifying the inode, modification time, permissions, and SHA-256. In-flight reads and pre-unlink checks use the current full identity without rewriting ownership records. Opening archived files no longer reads old previews.
+- 删除最后一份备份时，在实体副本仍在的阶段核验并仅处理该快照清单中的生成文件与登记对象；较晚新增的登记对象、缺少实体或损坏的旧备份原件保留。单/批删撤销旧的广泛生成内容待清理意图，不把本次快照范围转为后续会话级清理授权。
+- Before removing the final backup, verify its payloads and limit original-location cleanup to that snapshot's generated files and registered objects. Later registrations and originals lacking valid payloads remain. Single and batch removal cancel old broad generated-content intents without turning a snapshot scope into later session-wide cleanup authority.
+- 登记对象清理复用生成文件的共享引用保护，覆盖备份单/批删、手动确认和既有重试；其他会话或备份仍引用、或无法核验引用时保留。没有保留备份的登记对象仍保留既有手动冻结选择授权。
+- Apply shared-reference protection to registered-object cleanup for single/batch backup removal, manual confirmation, and existing retries. References from other sessions or backups, and unverifiable reference state, retain originals. Registered objects with no retained backups keep their existing frozen manual-selection authorization.
+- 批删备份后的缓存核验或收尾异常明确写入警告，操作核对保留受限重试入口；恢复日志已完整但缺少工作区挂接证据时可安全重试挂接，且不重新复制文件或消费备份。复用快照的核对使用已发布路径，避免误判未完成。
+- Preserve cache-verification and finalization errors after batch backup removal as warnings so operation checks can offer bounded retries. A complete restored log lacking workspace-registration evidence can retry registration without copying files or consuming its backup. Reused snapshots are checked at their published path instead of an unused planned destination.
+- 手动单个与批量备份补齐同步忙碌锁和进度，与删除、恢复及文件清理互斥；文件清理预览失效后仍释放自己持有的锁，旧请求不会解锁较新的请求。
+- Add a synchronous busy lock and progress to single and batch manual backups, excluding conflicting delete, restore, and file-cleanup actions. Invalidated cleanup previews release only their own lock, never a newer request's.
+- 备份窗口关闭或切换后，旧列表请求失败不再弹出全局错误覆盖当前确认；清理设置使用请求序号，防止旧读取结果覆盖较新的读取或成功保存。单删成功清除目标的多选状态，其他选择与失败项保留。
+- Ignore obsolete backup-list failures after leaving their dialog context. Sequence cleanup-setting requests so old reads cannot overwrite newer reads or successful saves. Successful single deletion clears only its target from multi-selection; other selections and failed targets remain.
+- 手动清理结果补齐确认缺失、使用延后和观察器重启保护，避免只显示“没有删除”；补充备份库不可用状态的中英文翻译。
+- Show confirmed absence, use deferral, and observer restart protection in manual-cleanup results instead of only saying nothing was deleted. Add Chinese and English text for an unavailable backup-library root.
+- 仅从备份补充上传候选且没有清理账本时，跳过无法产生可复用指纹的全库元数据遍历；实际文件清理的引用、内容与使用核验保持不变。
+- Skip the unused whole-library metadata walk when upload candidates come only from backups and no cleanup ledger exists. Actual file cleanup retains its reference, content, and use checks.
+- 删除会话后，关联文件管理从该会话保留备份中只读补充上传副本，即使旧待清理意图已撤销，仍可单独勾选并二次确认清理；查看和手动选择不会为未选文件登记重试任务。
+- Associated-file management reads upload candidates from retained session backups after session deletion, preserving individual selection and second confirmation after old cleanup intents are revoked. Viewing and manual selection create no retry task for unselected files.
+- 单个与批量会话删除期间显示处理状态并阻止重复提交；正确展示嵌套的操作记录保存警告，已完成的并发合并或新编号幂等请求可核对为完成。
+- Show progress and block duplicate submissions during single and batch session deletion, expose nested receipt-recording warnings, and correctly reconcile completed joined or newly numbered idempotent requests.
+- 修复获授权的上传副本清理仅返回保留结果的问题：备份删除按本次范围、手动清理按冻结清单尝试实际回收；已验证的独立附件备份不再单独阻止原对象回收，其他会话、旧备份和使用保护保持有效，手动确认不创建后续广泛重试授权。会话删除不执行这一清理。
+- Attempt actual collection for authorized upload cleanup instead of returning retention only: backup removal follows its selected scope, and manual cleanup follows its frozen selection. Verified independent attachment backups alone no longer protect original storage objects; other sessions, legacy backups, and use guards remain effective, and manual confirmation creates no broader retry authority. Session deletion does not perform this cleanup.
+- 保留旧版备份预览的归属与内容身份校验，删除或恢复消费关联备份时联动清理；附件清理仅处理选中对象的旧预览，分别报告实体及旧预览回收数量和失败。
+- Preserve ownership and content verification for legacy backup previews, clean them when deleting or consuming their backup, and restrict upload-preview cleanup to selected objects. Report object and legacy-preview reclamation and failures separately.
+- 修复按文件名排除实际会话文件：新备份保留会话中的 `.DS_Store` 和子目录中的 `session.lock`，仅跳过会话根目录的运行锁；复制、内容变更检测、验证和恢复使用一致规则，旧备份继续兼容。
+- Preserve actual session files in new backups, including `.DS_Store` and nested `session.lock`, while excluding only the session-root runtime lock. Copying, change detection, verification, and restoration share the same rules; existing backups remain compatible.
+- 修复备份库扫描将 `.DS_Store` 等已忽略元数据误报为异常目录或暂存项；重开备份窗口、刷新列表或修改备份后清除旧扫描结果，并拒绝过期扫描响应，不自动重复全库扫描。
+- Fix library scans reporting ignored metadata such as `.DS_Store` as unsafe directories or staged entries. Reopening the backup dialog, refreshing its list, or changing backups retires old scan results and rejects stale responses without automatically rescanning the library.
+- 修复空文件类别仍显示“验证通过”及跳过项目未影响验证结果的问题：仅实际归档内容可通过校验，合法空类别标记为未包含；跳过、未归档项目计入有限核验，缺失清单或已声明副本、内容损坏仍报失败。分项分别返回归档数与跳过数，整体及备份库扫描保留健康、有限、失败的区分。
+- Fix empty file categories being shown as verified and skipped items not affecting verification. Only archived contents can pass; valid empty categories are marked absent. Skipped, unarchived items produce limited verification, while missing required manifests or declared copies and damaged contents still fail. Per-part archived and skipped counts preserve healthy, limited, and invalid results in individual verification and library scans.
+- 修复同路径备份更新后仍复用旧文件清单、验证结果或删除确认；版本不变时继续复用缓存，版本变化后取消旧确认并拒绝旧请求回写。
+- Invalidate stale contents, verification results, and deletion confirmations when a backup is updated at the same path. Unchanged versions retain cached results; changed versions reject stale responses and confirmations.
+- 修复同一会话多份备份批量删除时，清理授权可能被最后一份空备份覆盖的问题；新增按会话分组的批量端点，在各份 payload 仍在时核验其获授权文件，保留逐项结果与实际清理详情。网络中断或异常回执显示“结果未确认”，不计为明确删除失败。
+- Fix lost file-cleanup authorization when deleting multiple backups of one session. A grouped batch endpoint checks authorized files while their payloads remain available and preserves per-item outcomes and actual cleanup details. Network interruptions and invalid receipts are shown as unconfirmed outcomes rather than definite deletion failures.
 - 备份内容接口新增不受展示截断影响的实际归档分类计数，排除跳过项，避免空备份显示附件或生成文件清理选项。刷新移除确认目标时取消整组确认，过期列表响应不再恢复已删除项，删空列表后仍保留操作结果。
 - Add complete archived-content category counts to backup contents, excluding skipped entries even when displayed items are truncated. Empty backups no longer show file-cleanup options. Cancel the whole confirmation if a refreshed list loses a target, ignore stale list responses after deletion, and retain results when the list becomes empty.
 - 修复删除前提醒清理遗漏当前 `catalog` / `edit` 接口导致无提醒会话也无法删除的回归；按任务当前目标筛选会话，校验 `expectedUpdatedAt`、删除回执及清理后状态，并保留旧接口兼容。
@@ -49,6 +135,8 @@ Starting with this preview release, each release preserves its entries under the
 ## 0.4.5-preview.7 — 2026-11-30
 
 本地预览构建；未发布到 npm。 / Local preview build; not published to npm.
+
+以下会话删除复选框、文件影响预览、token 附加清理及会话删除新登记意图均为当时方案，已由“未发布”条目的固定 `session` 行为替代；仅保留历史记录。 / The session-delete checkboxes, file-impact previews, token-based cleanup, and new session-delete cleanup intents below describe the former design, superseded by the fixed `session` behavior under Unreleased; they remain as historical records only.
 
 ### Bug 修复 / Fixed
 

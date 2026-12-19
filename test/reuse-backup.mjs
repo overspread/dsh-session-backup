@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { apply, backupRoot, createBackup, listBackups } from '../index.js'
+import { fixtureTrash, fixtureTrashItem } from './fixtures/trash.mjs'
 import { SessionArtifactStore } from '../artifacts.js'
 
 const SESSION = 'session-reuse-1'
@@ -117,7 +118,7 @@ async function run() {
 
     // 3. the same reuse rule reached through the delete pre-flight route.
     const { ctx, routes } = fakeCtx()
-    apply(ctx, options)
+    apply(ctx, options, { trashBackup: fixtureTrash, trashItem: fixtureTrashItem })
     const preflight = await post(routes, '/api/session.backup.create', { sessionId: SESSION })
     assert.equal(preflight.status, 200)
     const payload = await preflight.json()

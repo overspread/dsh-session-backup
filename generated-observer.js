@@ -217,5 +217,3 @@ export function observeGeneratedWrites(ctx, { home } = {}) {
 export function apply(ctx, options) {
   return observeGeneratedWrites(ctx, options)
 }
-
-export const __test = { inspectBefore, inspectAfter, validWriteEvidence }

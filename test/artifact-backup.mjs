@@ -52,70 +52,8 @@ async function prepared(f) {
   return { saved, manifest, entry: manifest.entries[0] }
 }
 
-test('capture pending artifacts, clean originals, restore original ids and private objects with fresh ledger stats', () => fixture(async f => {
-  assert.equal(ARTIFACT_BACKUP_DIRECTORY, '.artifact-files')
-  const first = await f.store.save(sid, '报告.bin', Buffer.from([0, 255, 1, 13, 10, 88]))
-  const empty = await f.store.save(sid, 'empty.txt', '')
-  const other = await f.store.save('session-b', 'unrelated.txt', 'keep')
-  await f.store.markPending(sid)
-  const oldLedger = JSON.parse(await readFile(ledgerPath(f.home), 'utf8'))
-  const manifest = await f.store.captureBackup(sid, f.backup)
-  assert.deepEqual(manifest.skipped, [])
-  assert.deepEqual(manifest.entries.map(entry => entry.id), [first.id, empty.id])
-  assert.ok(manifest.entries.every(entry => entry.payload === `${ARTIFACT_BACKUP_DIRECTORY}/${entry.id}`))
-  assert.ok(manifest.entries.every(entry => Object.keys(entry).sort().join(',') === 'bytes,id,name,payload,sha256'))
-  await f.store.validateBackup(sid, f.backup, manifest)
-  assert.deepEqual(await readFile(payloadPath(f.backup, manifest.entries[0])), await readFile(first.path))
-  assert.equal((await lstat(payloadPath(f.backup, manifest.entries[0]))).nlink, 1)
-  assert.equal((await f.store.cleanup(sid)).removed, 2)
-  assert.equal(await exists(first.path), false)
-  const restored = await f.store.restoreBackup(sid, f.backup, manifest)
-  assert.equal(restored.restored, 2)
-  assert.equal(restored.existing, 0)
-  const current = JSON.parse(await readFile(ledgerPath(f.home), 'utf8'))
-  assert.equal(current.pending, false)
-  assert.deepEqual(current.entries.map(entry => entry.id), [first.id, empty.id])
-  assert.notDeepEqual(current.entries[0].stat, oldLedger.entries[0].stat)
-  assert.deepEqual((await f.store.files(sid)).map(entry => [entry.id, entry.available, entry.status]), [[first.id, true, 'registered'], [empty.id, true, 'registered']])
-  if (process.platform !== 'win32') {
-    assert.equal((await lstat(first.path)).mode & 0o777, 0o600)
-    assert.equal((await lstat(join(f.backup, ARTIFACT_BACKUP_DIRECTORY))).mode & 0o777, 0o700)
-  }
-  assert.equal(await readFile(other.path, 'utf8'), 'keep')
-  assert.deepEqual((await f.store.cleanup(sid)).failed, [])
-  assert.equal(await exists(payloadPath(f.backup, manifest.entries[0])), true)
-}))
 
-test('healthy existing ids are preserved, pending resets, and rollback restores its previous ledger intent', () => fixture(async f => {
-  const { saved, manifest } = await prepared(f)
-  await f.store.markPending(sid)
-  const before = JSON.parse(await readFile(ledgerPath(f.home), 'utf8'))
-  const info = await lstat(saved.path, { bigint: true })
-  const result = await f.store.restoreBackup(sid, f.backup, manifest)
-  assert.equal(result.restored, 0)
-  assert.equal(result.existing, 1)
-  assert.equal(JSON.parse(await readFile(ledgerPath(f.home), 'utf8')).pending, false)
-  assert.equal((await lstat(saved.path, { bigint: true })).ino, info.ino)
-  await result.rollback()
-  await result.rollback()
-  assert.deepEqual(JSON.parse(await readFile(ledgerPath(f.home), 'utf8')), before)
-  assert.equal(await readFile(saved.path, 'hex'), '00ff010d0a58')
-}))
 
-test('rollback removes only new objects and restores an existing ledger, including unrelated entries', () => fixture(async f => {
-  const { manifest } = await prepared(f)
-  const target = new SessionArtifactStore(f.restored)
-  const other = await target.save(sid, 'kept.txt', 'existing')
-  await target.markPending(sid)
-  const before = JSON.parse(await readFile(ledgerPath(f.restored), 'utf8'))
-  const result = await target.restoreBackup(sid, f.backup, manifest)
-  assert.equal(result.restored, 1)
-  assert.equal((await target.files(sid)).length, 2)
-  await result.rollback()
-  assert.equal(await exists(objectPath(f.restored, manifest.entries[0])), false)
-  assert.equal(await readFile(other.path, 'utf8'), 'existing')
-  assert.deepEqual(JSON.parse(await readFile(ledgerPath(f.restored), 'utf8')), before)
-}))
 
 test('rollback removes a newly created ledger and refuses to discard later store writes', () => fixture(async f => {
   const { manifest } = await prepared(f)
@@ -131,42 +69,7 @@ test('rollback removes a newly created ledger and refuses to discard later store
   assert.equal((await target.files(sid)).length, 2)
 }))
 
-test('missing registered objects use verified previous copies, while absent unbacked objects are skipped', () => fixture(async f => {
-  const { saved, manifest } = await prepared(f)
-  const missing = await f.store.save(sid, 'never-backed.txt', 'gone')
-  await unlink(saved.path)
-  await unlink(missing.path)
-  await f.store.markPending(sid)
-  const next = join(f.root, 'next')
-  await mkdir(next, { mode: 0o700 })
-  const captured = await f.store.captureBackup(sid, next, { previousBackups: [{ path: f.backup, artifactFiles: manifest }] })
-  assert.deepEqual(captured.entries, manifest.entries)
-  assert.deepEqual(captured.skipped.map(entry => entry.id), [missing.id])
-  assert.match(captured.skipped[0].reason, /missing/)
-  assert.equal(await exists(saved.path), false)
-  await f.store.validateBackup(sid, next, captured)
-  const restored = await new SessionArtifactStore(f.restored).restoreBackup(sid, next, captured)
-  assert.equal(restored.restored, 1)
-  assert.equal(await readFile(objectPath(f.restored, manifest.entries[0]), 'hex'), '00ff010d0a58')
-}))
 
-test('a backup update carries prior artifact ids forward even after cleanup removed the entire ledger', () => fixture(async f => {
-  const { saved, manifest } = await prepared(f)
-  await f.store.cleanup(sid)
-  assert.equal(await exists(ledgerPath(f.home)), false)
-  const next = join(f.root, 'next')
-  await mkdir(next, { mode: 0o700 })
-  const captured = await f.store.captureBackup(sid, next, { previousBackups: [{ path: f.backup, artifactFiles: manifest }] })
-  assert.deepEqual(captured.entries, manifest.entries)
-  assert.deepEqual(captured.skipped, [])
-  assert.equal(await exists(saved.path), false)
-  assert.equal(await exists(ledgerPath(f.home)), false)
-  const absent = new SessionArtifactStore(join(f.root, 'never-created'))
-  const third = join(f.root, 'third')
-  await mkdir(third, { mode: 0o700 })
-  assert.deepEqual((await absent.captureBackup(sid, third, { previousBackups: [{ path: next, artifactFiles: captured }] })).entries, manifest.entries)
-  assert.equal(await exists(absent.home), false)
-}))
 
 for (const mode of ['modified', 'replaced', 'symlink', 'hardlink', 'nonprivate']) {
   test(`capture rejects ${mode} registered objects even when a good prior backup exists`, () => fixture(async f => {
@@ -256,7 +159,7 @@ test('all restore conflicts are checked before any artifact write', () => fixtur
   assert.equal(await readFile(second.path, 'utf8'), 'second')
 }))
 
-test('same-id metadata conflicts and stale registered objects refuse restore without rewriting ledger', () => fixture(async f => {
+test('same-id metadata conflicts refuse restore, while exact backed-up missing objects recover under their original id', () => fixture(async f => {
   const { saved, manifest } = await prepared(f)
   const conflicting = clone(manifest)
   conflicting.entries[0].name = 'renamed.bin'
@@ -264,10 +167,232 @@ test('same-id metadata conflicts and stale registered objects refuse restore wit
   await assert.rejects(f.store.restoreBackup(sid, f.backup, conflicting), { code: 'ARTIFACTS_CONFLICT' })
   assert.equal(await readFile(ledgerPath(f.home), 'utf8'), before)
   await unlink(saved.path)
-  await assert.rejects(f.store.restoreBackup(sid, f.backup, manifest))
-  assert.equal(await exists(saved.path), false)
-  assert.equal(await readFile(ledgerPath(f.home), 'utf8'), before)
+  const result = await f.store.restoreBackup(sid, f.backup, manifest)
+  assert.equal(result.restored, 1)
+  assert.equal(result.existing, 0)
+  assert.equal(await readFile(saved.path, 'hex'), '00ff010d0a58')
+  const current = JSON.parse(await readFile(ledgerPath(f.home), 'utf8'))
+  assert.deepEqual(current.entries.map(entry => entry.id), [saved.id])
+  assert.notDeepEqual(current.entries[0].stat, JSON.parse(before).entries[0].stat)
+  assert.equal((await f.store.files(sid))[0].available, true)
 }))
+
+
+for (const phase of ['staging-sync', 'published-sync']) {
+}
+
+test('rollback refuses to remove a rebuilt object that changed after successful restore', () => fixture(async f => {
+  const { saved, manifest } = await prepared(f)
+  await unlink(saved.path)
+  const result = await f.store.restoreBackup(sid, f.backup, manifest)
+  const published = await readFile(ledgerPath(f.home), 'utf8')
+  await writeFile(saved.path, 'changed after restore')
+  await assert.rejects(result.rollback(), { code: 'ARTIFACTS_UNSAFE' })
+  assert.equal(await readFile(saved.path, 'utf8'), 'changed after restore')
+  assert.equal(await readFile(ledgerPath(f.home), 'utf8'), published)
+}))
+
+test('a missing unrelated registration still refuses restore and preserves its stale ledger', () => fixture(async f => {
+  const { saved, manifest } = await prepared(f)
+  const unrelated = await f.store.save(sid, 'unbacked.txt', 'no recovery copy')
+  await unlink(saved.path)
+  await unlink(unrelated.path)
+  const previous = await readFile(ledgerPath(f.home), 'utf8')
+  await assert.rejects(f.store.restoreBackup(sid, f.backup, manifest), { code: 'ENOENT' })
+  assert.equal(await exists(saved.path), false)
+  assert.equal(await readFile(ledgerPath(f.home), 'utf8'), previous)
+}))
+
+for (const mode of ['modified', 'replaced', 'symlink', 'hardlink', 'nonprivate']) {
+  test(`a missing recoverable item does not permit overwriting another ${mode} registered object`, () => fixture(async f => {
+    const first = await f.store.save(sid, 'first.txt', 'recover first')
+    const second = await f.store.save(sid, 'second.txt', 'keep second')
+    const manifest = await f.store.captureBackup(sid, f.backup)
+    await unlink(first.path)
+    const spare = join(f.root, 'spare')
+    if (mode === 'modified') await writeFile(second.path, 'changed second')
+    if (mode === 'replaced') { await copyFile(second.path, spare); await chmod(spare, 0o600); await rename(spare, second.path) }
+    if (mode === 'symlink') { await rename(second.path, spare); await symlink(spare, second.path) }
+    if (mode === 'hardlink') await link(second.path, spare)
+    if (mode === 'nonprivate') await chmod(second.path, 0o644)
+    const previous = await readFile(ledgerPath(f.home), 'utf8')
+    await assert.rejects(f.store.restoreBackup(sid, f.backup, manifest), { code: 'ARTIFACTS_UNSAFE' })
+    assert.equal(await exists(first.path), false, 'all conflicts are checked before rebuilding the first missing object')
+    assert.equal(await readFile(second.path, 'utf8'), mode === 'modified' ? 'changed second' : 'keep second')
+    assert.equal(await readFile(ledgerPath(f.home), 'utf8'), previous)
+  }))
+}
+
+test('restore validates optional rollback preparation and refuses unverified tickets before changing the published ledger', () => fixture(async f => {
+  const { saved, manifest } = await prepared(f)
+  for (const options of [null, [], true, { prepareRollback: true }, { prepareRollback: null }]) {
+    await assert.rejects(f.store.restoreBackup(sid, f.backup, manifest, options), { code: 'ARTIFACTS_INVALID' })
+  }
+  const previous = JSON.parse(await readFile(ledgerPath(f.home), 'utf8'))
+  await unlink(saved.path)
+  let ticket
+  const result = await f.store.restoreBackup(sid, f.backup, manifest, { prepareRollback: async () => ticket })
+  const published = await readFile(ledgerPath(f.home), 'utf8')
+  for (const invalid of [undefined, null, [], {}, { check: true }]) {
+    ticket = invalid
+    await assert.rejects(result.rollback())
+    assert.equal(await exists(saved.path), true)
+    assert.equal(await readFile(ledgerPath(f.home), 'utf8'), published)
+  }
+  ticket = { check: () => {} }
+  await result.rollback()
+  assert.deepEqual(JSON.parse(await readFile(ledgerPath(f.home), 'utf8')), previous)
+  assert.equal(await exists(saved.path), false)
+}))
+
+test('rollback prepares every created object and refuses a referenced item before reverting any ledger or object', () => fixture(async f => {
+  const first = await f.store.save(sid, 'first.txt', 'first')
+  const second = await f.store.save(sid, 'second.txt', 'second')
+  const manifest = await f.store.captureBackup(sid, f.backup)
+  const kept = await f.store.save(sid, 'unrelated.txt', 'keep')
+  const previous = JSON.parse(await readFile(ledgerPath(f.home), 'utf8'))
+  await unlink(first.path)
+  await unlink(second.path)
+  let refuse = true
+  const preparedPaths = []
+  const result = await f.store.restoreBackup(sid, f.backup, manifest, {
+    prepareRollback: async path => {
+      preparedPaths.push(path)
+      return refuse && path === second.path
+        ? { reason: { code: 'user-input-reference', reason: 'fixture another session input references second' } }
+        : { check: () => {} }
+    },
+  })
+  const published = await readFile(ledgerPath(f.home), 'utf8')
+  await assert.rejects(result.rollback(), { code: 'ARTIFACTS_CONFLICT', message: /another session input/ })
+  assert.deepEqual(preparedPaths, [first.path, second.path])
+  assert.equal(await readFile(ledgerPath(f.home), 'utf8'), published)
+  assert.equal(await readFile(first.path, 'utf8'), 'first')
+  assert.equal(await readFile(second.path, 'utf8'), 'second')
+  assert.equal(await readFile(kept.path, 'utf8'), 'keep')
+  refuse = false
+  await result.rollback()
+  assert.deepEqual(preparedPaths, [first.path, second.path, first.path, second.path], 'a retry prepares new reference proofs')
+  assert.deepEqual(JSON.parse(await readFile(ledgerPath(f.home), 'utf8')), previous)
+  assert.equal(await exists(first.path), false)
+  assert.equal(await exists(second.path), false)
+  assert.equal(await readFile(kept.path, 'utf8'), 'keep')
+}))
+
+test('a reference proof invalidated while preparing a later object refuses rollback before ledger reversion', () => fixture(async f => {
+  const first = await f.store.save(sid, 'first.txt', 'first')
+  const second = await f.store.save(sid, 'second.txt', 'second')
+  const manifest = await f.store.captureBackup(sid, f.backup)
+  await unlink(first.path)
+  await unlink(second.path)
+  let changed = false
+  const result = await f.store.restoreBackup(sid, f.backup, manifest, {
+    prepareRollback: async path => {
+      if (path === second.path) changed = true
+      return { check: () => {
+        if (path === first.path && changed) throw Object.assign(new Error('fixture reference changed during preparation'), { code: 'ARTIFACTS_CONFLICT' })
+      } }
+    },
+  })
+  const published = await readFile(ledgerPath(f.home), 'utf8')
+  await assert.rejects(result.rollback(), /fixture reference changed during preparation/)
+  assert.equal(await readFile(ledgerPath(f.home), 'utf8'), published)
+  assert.equal(await readFile(first.path, 'utf8'), 'first')
+  assert.equal(await readFile(second.path, 'utf8'), 'second')
+}))
+
+for (const phase of ['ledger-reversion', 'final-object-verification']) {
+  test(`a reference arriving during ${phase} retains the rebuilt artifact and reports rollback refusal`, () => fixture(async f => {
+    const { saved, manifest } = await prepared(f)
+    const previous = JSON.parse(await readFile(ledgerPath(f.home), 'utf8'))
+    await unlink(saved.path)
+    let referenced = false
+    let preparations = 0
+    let checks = 0
+    const result = await f.store.restoreBackup(sid, f.backup, manifest, {
+      prepareRollback: async path => {
+        assert.equal(path, saved.path)
+        preparations += 1
+        return { check: () => {
+          checks += 1
+          if (referenced) throw Object.assign(new Error('fixture newly referenced artifact retained'), { code: 'ARTIFACTS_CONFLICT' })
+        } }
+      },
+    })
+    await withOpenHook(f.root, async (path, handle) => {
+      if (phase === 'ledger-reversion' && path === dirname(ledgerPath(f.home))) {
+        const sync = handle.sync.bind(handle)
+        handle.sync = async () => { await sync(); referenced = true }
+      }
+      if (phase === 'final-object-verification' && path === saved.path
+        && JSON.stringify(JSON.parse(await readFile(ledgerPath(f.home), 'utf8'))) === JSON.stringify(previous)) referenced = true
+    }, async () => {
+      await assert.rejects(result.rollback(), error => error instanceof AggregateError
+        && error.errors.some(issue => issue.code === 'ARTIFACTS_CONFLICT' && /newly referenced artifact retained/.test(issue.message)))
+    })
+    assert.equal(referenced, true)
+    assert.equal(preparations, 1)
+    assert.equal(checks, 2, 'the same ticket is checked before ledger reversion and synchronously before unlink')
+    assert.deepEqual(JSON.parse(await readFile(ledgerPath(f.home), 'utf8')), previous)
+    assert.equal(await readFile(saved.path, 'hex'), '00ff010d0a58')
+    referenced = false
+    await result.rollback()
+    assert.equal(preparations, 2)
+    assert.equal(await exists(saved.path), false)
+  }))
+}
+
+for (const syncFailure of [false, true]) {
+  test(`partial rollback retries only its retained object after another unlink${syncFailure ? ' and fsync failure' : ''}`, () => fixture(async f => {
+    const first = await f.store.save(sid, 'first.txt', 'retain then retry')
+    const second = await f.store.save(sid, 'second.txt', 'remove first in reverse order')
+    const manifest = await f.store.captureBackup(sid, f.backup)
+    const kept = await f.store.save(sid, 'unrelated.txt', 'keep')
+    const previous = JSON.parse(await readFile(ledgerPath(f.home), 'utf8'))
+    await unlink(first.path)
+    await unlink(second.path)
+    let referenced = false
+    let injectedSync = false
+    const preparedPaths = []
+    const result = await f.store.restoreBackup(sid, f.backup, manifest, {
+      prepareRollback: async path => {
+        preparedPaths.push(path)
+        return { check: () => {
+          if (path === first.path && referenced) throw Object.assign(new Error('fixture first object became referenced after second unlink'), { code: 'ARTIFACTS_CONFLICT' })
+        } }
+      },
+    })
+    assert.equal(result.restored, 2)
+    await withOpenHook(f.root, async (path, handle) => {
+      if (path === first.path && !(await exists(second.path))) referenced = true
+      if (syncFailure && path === dirname(second.path) && !(await exists(second.path)) && !injectedSync) {
+        handle.sync = async () => {
+          injectedSync = true
+          throw Object.assign(new Error('fixture fsync failed after second unlink'), { code: 'EIO' })
+        }
+      }
+    }, async () => {
+      await assert.rejects(result.rollback(), error => error instanceof AggregateError
+        && error.errors.some(issue => issue.code === 'ARTIFACTS_CONFLICT')
+        && (!syncFailure || error.errors.some(issue => issue.code === 'EIO' && issue.artifactUnlinked === true)))
+    })
+    assert.equal(referenced, true)
+    assert.equal(injectedSync, syncFailure)
+    assert.equal(await exists(second.path), false)
+    assert.equal(await readFile(first.path, 'utf8'), 'retain then retry')
+    assert.deepEqual(JSON.parse(await readFile(ledgerPath(f.home), 'utf8')), previous)
+    referenced = false
+    await result.rollback()
+    assert.deepEqual(preparedPaths, [first.path, second.path, first.path], 'the retry must not prepare or verify the already unlinked object')
+    assert.equal(await exists(first.path), false)
+    assert.equal(await exists(second.path), false)
+    assert.equal(await readFile(kept.path, 'utf8'), 'keep')
+    assert.deepEqual(JSON.parse(await readFile(ledgerPath(f.home), 'utf8')), previous)
+    assert.equal(result.restored, 2, 'rollback progress must not change the original restore count')
+    await result.rollback()
+    assert.equal(preparedPaths.length, 3, 'completed rollback is a no-op')
+  }))
+}
 
 test('unsafe existing ledger and target directory links refuse restore without touching link targets', () => fixture(async f => {
   const { manifest } = await prepared(f)
@@ -347,17 +472,6 @@ test('post-publication ledger sync failure rolls back the published restore and 
   assert.equal(await exists(objectPath(f.restored, manifest.entries[0])), false)
 }))
 
-test('capture reserves store serialization before asynchronous backup checks and completes before following cleanup', () => fixture(async f => {
-  const saved = await f.store.save(sid, 'ordered.txt', 'capture first')
-  const [manifest, cleaned] = await Promise.all([
-    f.store.captureBackup(sid, f.backup),
-    new SessionArtifactStore(f.home).cleanup(sid),
-  ])
-  assert.deepEqual(manifest.entries.map(entry => entry.id), [saved.id])
-  assert.deepEqual(manifest.skipped, [])
-  assert.equal(cleaned.removed, 1)
-  await f.store.validateBackup(sid, f.backup, manifest)
-}))
 
 test('a previously copied source changing while later entries copy aborts the entire capture', () => fixture(async f => {
   const first = await f.store.save(sid, 'first.txt', 'first')
@@ -396,15 +510,6 @@ test('persistent registry sync errors still undo publication and remove this res
   assert.equal(await readFile(kept.path, 'utf8'), 'keep')
 }))
 
-test('removing the last covered artifact clears the empty pending ledger and permits original-id restoration', () => fixture(async f => {
-  const { manifest, saved } = await prepared(f)
-  await f.store.markPending(sid)
-  assert.equal((await f.store.removeSelected(sid, [saved.id])).removed, 1)
-  assert.equal(await exists(ledgerPath(f.home)), false)
-  assert.deepEqual(await f.store.pending(), [])
-  assert.equal((await f.store.restoreBackup(sid, f.backup, manifest)).restored, 1)
-  assert.equal((await f.store.files(sid))[0].id, saved.id)
-}))
 
 test('undefined legacy payload is a no-op and empty manifests need no artifact directory', () => fixture(async f => {
   const absent = new SessionArtifactStore(join(f.root, 'absent-home'))

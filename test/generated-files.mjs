@@ -6,9 +6,13 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import test from 'node:test'
 import {
-  GENERATED_DIRECTORY, captureGeneratedFiles, cleanupGeneratedFiles, describeGeneratedFiles,
+  GENERATED_DIRECTORY, captureGeneratedFiles, cleanupGeneratedFiles as cleanupGeneratedFilesStrict, describeGeneratedFiles,
   inputFileReferences, readGeneratedReferences, restoreGeneratedFiles, validateGeneratedFiles,
 } from '../generated-files.js'
+import { removeFixtureEntry } from './fixtures/fake-trash.mjs'
+
+/** Existing cleanup behavior tests use a synchronous fixture Trash adapter. */
+const cleanupGeneratedFiles = (backupDir, payload, options = {}) => cleanupGeneratedFilesStrict(backupDir, payload, { trashItem: removeFixtureEntry, ...options })
 
 const PREFIX = 'dsh-generated-file-tests-'
 const hash = value => createHash('sha256').update(value).digest('hex')
@@ -111,7 +115,11 @@ for (const changedCheck of [1, 2]) {
     assert.equal(payload.directories.length, 1)
     await rm(await f.owned(output))
     const original = await readFile(new URL('../generated-files.js', import.meta.url), 'utf8')
-    const source = original.replace('import { lstat, mkdir,', 'import { lstat as nativeLstat, mkdir,') + [
+    const fsImport = original.match(/^import \{ ([^}]+) \} from 'node:fs\/promises'$/m)
+    assert.ok(fsImport, 'The isolated ownership fixture must identify the filesystem import')
+    const names = fsImport[1].split(', ')
+    assert.ok(names.includes('lstat'), 'The ownership hook must replace exactly the imported lstat')
+    const source = original.replace(fsImport[0], `import { ${names.map(name => name === 'lstat' ? 'lstat as nativeLstat' : name).join(', ')} } from 'node:fs/promises'`) + [
       '',
       'let observedDirectoryChecks = 0',
       'async function lstat(path, ...args) {',
@@ -186,6 +194,74 @@ test('protects user input paths and attachment names from capture and shares the
   assert.deepEqual(refsFromLog.inputs, refs)
 }))
 
+test('captures native write creates without observer stamps only while content still matches the call', () => fixture(async f => {
+  const output = join(f.cwd, 'native-write.txt')
+  await writeFile(await f.owned(output), 'native write content', { mode: 0o600 })
+  const writeEvents = (path, content, callId) => [
+    { type: 'tool/call', data: { callId, name: 'write', arguments: JSON.stringify({ file_path: path, content }) } },
+    { type: 'tool/result', data: {
+      message: { role: 'tool', toolCallId: callId, source: { kind: 'tool', callId }, content: [] },
+      meta: { path, operation: 'create', diffs: [] },
+    } },
+  ]
+  const good = await f.prepare('native-write-match', writeEvents(output, 'native write content', 'native-match'))
+  const captured = await captureGeneratedFiles(good.session, good.prepared, { home: f.home })
+  assert.equal(captured.entries.length, 1)
+  assert.equal(captured.entries[0].path, output)
+  assert.equal(captured.entries[0].sha256, hash('native write content'))
+
+  const changed = join(f.cwd, 'native-write-changed.txt')
+  await writeFile(await f.owned(changed), 'changed after tool creation', { mode: 0o600 })
+  const bad = await f.prepare('native-write-mismatch', writeEvents(changed, 'content at creation', 'native-changed'))
+  const rejected = await captureGeneratedFiles(bad.session, bad.prepared, { home: f.home })
+  assert.equal(rejected.entries.length, 0)
+  assert.match(rejected.skipped[0].reason, /Write\/create content does not match/)
+}))
+
+test('parses PTC write creates only from matching successful dispatches', () => fixture(async f => {
+  const unmatched = join(f.cwd, 'ptc-unmatched.txt')
+  const failed = join(f.cwd, 'ptc-failed.txt')
+  const update = join(f.cwd, 'ptc-update.txt')
+  const mismatch = join(f.cwd, 'ptc-mismatch.txt')
+  const argumentMismatch = join(f.cwd, 'ptc-argument-mismatch.txt')
+  const unverified = join(f.cwd, 'ptc-unverified.txt')
+  const duplicateStamp = join(f.cwd, 'ptc-duplicate-stamp.txt')
+  const verified = join(f.cwd, 'ptc-verified.txt')
+  await writeFile(await f.owned(verified), 'verified create', { mode: 0o600 })
+  const identity = await lstat(verified, { bigint: true })
+  const stamp = Object.fromEntries(['dev', 'ino', 'mode', 'nlink'].map(key => [key, String(identity[key])]))
+  const start = (subCallId, filePath) => ({ type: 'tool/ptc-dispatch-start', data: {
+    subCallId, name: 'write', arguments: { file_path: filePath, content: 'created' },
+  } })
+  const finish = (subCallId, filePath, { isError = false, operation = 'create', path = filePath, argumentPath = filePath, sessionBackupCreatedFiles } = {}) => ({
+    type: 'tool/ptc-dispatch', data: {
+      subCallId, name: 'write', arguments: { file_path: argumentPath, content: 'created' }, isError,
+      meta: { operation, path, ...(sessionBackupCreatedFiles === undefined ? {} : { sessionBackupCreatedFiles }) },
+    },
+  })
+  const events = [
+    start('unmatched-start', unmatched), finish('unmatched-finish', unmatched),
+    start('failed', failed), finish('failed', failed, { isError: true }),
+    start('update', update), finish('update', update, { operation: 'update' }),
+    start('mismatch', mismatch), finish('mismatch', mismatch, { path: join(f.cwd, 'different-path.txt') }),
+    start('argument-mismatch', argumentMismatch), finish('argument-mismatch', argumentMismatch, { argumentPath: join(f.cwd, 'different-argument-path.txt') }),
+    start('unverified', unverified), finish('unverified', unverified),
+    start('duplicate-stamp', duplicateStamp), finish('duplicate-stamp', duplicateStamp, { sessionBackupCreatedFiles: [
+      { path: duplicateStamp, stamp }, { path: duplicateStamp, stamp },
+    ] }),
+    start('verified', verified), finish('verified', verified, { sessionBackupCreatedFiles: [{ path: verified, stamp }] }),
+  ]
+  const data = await f.prepare('ptc-write-events', events)
+  const refs = await readGeneratedReferences(data.session)
+  assert.deepEqual(refs.paths, [duplicateStamp, unverified, verified].sort())
+  assert.deepEqual(refs.createdFiles, [
+    { path: duplicateStamp, stamp: null, restoredStamp: null },
+    { path: unverified, stamp: null, restoredStamp: null },
+    { path: verified, stamp, restoredStamp: null },
+  ].sort((left, right) => left.path.localeCompare(right.path)))
+  assert.deepEqual(refs.unverifiedCreatedPaths, [duplicateStamp, unverified].sort())
+}))
+
 test('validates copied logs as the authority for cwd, presented paths and input exclusions', () => fixture(async f => {
   const output = join(f.cwd, 'safe.txt')
   const unrelated = join(f.cwd, 'unpresented.txt')
@@ -243,6 +319,43 @@ test('restore preflights all conflicts and preserves identical existing files', 
   const restored = await restoreGeneratedFiles(fixtureData.prepared, payload, { home: f.home })
   assert.deepEqual([restored.restored, restored.existing], [1, 1])
   assert.equal(await readFile(one, 'utf8'), 'one')
+}))
+
+for (const check of [1, 2]) {
+  for (const code of ['shared-reference', 'user-input-reference']) {
+    test(`cleanup reports confirmed ${code} at check ${check} as retained rather than failed`, () => fixture(async f => {
+      const output = join(f.cwd, 'referenced.txt')
+      await writeFile(await f.owned(output), 'keep referenced file', { mode: 0o600 })
+      const data = await f.prepare('referenced', presented(output))
+      const payload = await captureGeneratedFiles(data.session, data.prepared, { home: f.home })
+      let calls = 0
+      const protection = { code, sessionId: 'consumer-session', reason: 'A verified session reference protects this file' }
+      const result = await cleanupGeneratedFiles(data.prepared, payload, {
+        home: f.home, protect: async () => ++calls === check ? protection : undefined,
+      })
+      assert.equal(calls, check)
+      assert.equal(result.removed, 0)
+      assert.equal(result.retained, 1)
+      assert.deepEqual(result.failed, [])
+      assert.deepEqual(result.retainedDetails, [{ id: hash(output), path: output, ...protection }])
+      assert.equal(await readFile(output, 'utf8'), 'keep referenced file')
+    }))
+  }
+}
+
+test('unknown reference checks remain failures and never claim verified retention', () => fixture(async f => {
+  const output = join(f.cwd, 'unknown-reference.txt')
+  await writeFile(await f.owned(output), 'keep on uncertainty', { mode: 0o600 })
+  const data = await f.prepare('unknown-reference', presented(output))
+  const payload = await captureGeneratedFiles(data.session, data.prepared, { home: f.home })
+  for (const protection of ['References cannot be verified', { code: 'verification-failed', sessionId: 'consumer', reason: 'References cannot be verified' }]) {
+    const result = await cleanupGeneratedFiles(data.prepared, payload, { home: f.home, protect: async () => protection })
+    assert.equal(result.removed, 0)
+    assert.equal(result.retained, 1)
+    assert.match(result.failed[0].reason, /cannot be verified/)
+    assert.equal(result.retainedDetails, undefined)
+    assert.equal(await readFile(output, 'utf8'), 'keep on uncertainty')
+  }
 }))
 
 test('cleanup rechecks protect immediately before unlink and skips symlink or hardlink targets', () => fixture(async f => {

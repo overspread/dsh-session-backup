@@ -7,13 +7,24 @@ import { createHash, randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { apply, removeBackup } from '../index.js'
+import { fixtureTrash, fixtureTrashItem } from './fixtures/trash.mjs'
 import { SessionArtifactStore } from '../artifacts.js'
+import { validateAttachmentPayload } from '../attachment-payload.js'
 
 const PREFIX = 'dsh-backup-retention-'
 const API = '/api/session.backup'
 const exists = path => lstat(path).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error })
 const line = value => `${JSON.stringify(value)}\n`
 const artifactRef = (id, artifact) => ({ sessionId: id, source: 'artifacts', id: artifact.id })
+const retained = (error, path, deletionScope) => {
+  assert.equal(error.code, 'session-backup/cleanup-incomplete', JSON.stringify(error))
+  assert.equal(error.details.backupRetained, true)
+  assert.equal(error.details.path, path)
+  assert.equal(error.details.deletionScope, deletionScope)
+  assert.equal(typeof error.details.reason, 'string')
+  assert.ok(error.details.reason.length > 0)
+  return error.details
+}
 const deferred = () => {
   let resolve
   const promise = new Promise(done => { resolve = done })
@@ -57,6 +68,7 @@ async function fixture(run, flags = {}) {
   }
   const records = new Map()
   const live = new Map()
+  const sessionEntries = new WeakMap()
   const members = new Set()
   const services = new Map()
   const routes = new Map()
@@ -121,7 +133,15 @@ async function fixture(run, flags = {}) {
       assert.ok(records.has(session.id))
       await state.beforeFlush?.(session)
     },
-    store: { get: id => live.has(id) ? { detach: () => live.delete(id) } : undefined },
+    store: { get(id) {
+      const session = live.get(id)
+      if (session === undefined) return undefined
+      if (!sessionEntries.has(session)) sessionEntries.set(session, {
+        session, announcement: 'complete', appending: false, detachRequested: false,
+        detach() { this.detachRequested = true; live.delete(id) },
+      })
+      return sessionEntries.get(session)
+    } },
   }
   const workspaceRecord = {
     id: 'fixture-workspace', path: workspace,
@@ -130,6 +150,14 @@ async function fixture(run, flags = {}) {
   }
   services.set('sessionPersistence', persistence)
   services.set('sessions', sessions)
+  const sessionAgents = new Map()
+  services.set('agents', { get(id) {
+    const session = live.get(id)
+    if (session !== undefined && sessionAgents.get(id)?.session !== session) sessionAgents.set(id, {
+      session, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, runMaintenance: run => run(),
+    })
+    return sessionAgents.get(id)
+  } })
   services.set('sessionQuery', { readTitle: async id => records.has(id) ? 'Fixture session' : undefined })
   services.set('workspaceRegistry', {
     list: () => [workspaceRecord],
@@ -179,7 +207,7 @@ async function fixture(run, flags = {}) {
   }
   const remount = () => {
     for (const dispose of effects.splice(0)) dispose?.()
-    apply(ctx, entry.config)
+    apply(ctx, entry.config, { trashBackup: fixtureTrash, trashItem: fixtureTrashItem })
   }
   remount()
   const request = async (action, body, method = 'POST') => {
@@ -214,7 +242,13 @@ async function fixture(run, flags = {}) {
       attach: (item, record = primary) => appendFile(record.log, line({ historical: { request: { content: [item.ref] } } })),
       save: (name = 'generated.txt', data = 'fixture artifact') => services.get('sessionArtifacts').save(primary.id, name, data),
       backups: async () => (await success('list', undefined, 'GET')).backups,
-      settings: async () => (await success('cleanup-settings', undefined, 'GET')).settings,
+      incomplete: async (backup, deletionScope) => {
+        const response = await request('remove', { path: backup.path, deletionScope })
+        assert.equal(response.status, 409, JSON.stringify(response.data))
+        const details = retained(response.data.error, backup.path, deletionScope)
+        assert.equal(await exists(backup.path), true)
+        return details
+      },
     })
   } finally {
     for (const dispose of effects.splice(0)) dispose?.()
@@ -236,14 +270,18 @@ async function assertPayload(f, backup, artifact, data = 'fixture artifact') {
   return path
 }
 
-/** Keep a real source to exercise fail-closed retry paths independently of successful automatic cleanup. */
-async function deleteWithoutCleanup(f) {
-  await f.success('cleanup-settings', { cleanupOnDelete: false })
-  f.remount()
-  await f.success('delete', { sessionId: f.id, deletionScope: 'session' })
-  await f.success('cleanup-settings', { cleanupOnDelete: true })
-  f.remount()
-  await f.store.markPending(f.id)
+async function assertUploadPayload(f, backup, upload, data = 'fixture upload') {
+  const manifest = JSON.parse(await readFile(join(backup.path, 'backup.json'), 'utf8'))
+  assert.equal(manifest.version, 4)
+  const entry = manifest.attachmentFiles.entries.find(entry => entry.id === `image:${upload.ref.attachmentId.slice(7)}`)
+  assert.ok(entry, 'the backup contains the uploaded image independently of its public object')
+  assert.equal(entry.bytes, upload.ref.bytes)
+  assert.equal(entry.sha256, createHash('sha256').update(data).digest('hex'))
+  const checked = await validateAttachmentPayload(backup.path, manifest.attachmentFiles, { home: f.home })
+  assert.equal(checked.legacy, false)
+  const path = join(backup.path, entry.payload)
+  assert.deepEqual(await readFile(path), Buffer.from(data))
+  return path
 }
 
 async function assertCaches(f, retained) {
@@ -269,63 +307,9 @@ async function withUnreadableDirectory(path, run) {
 
 const both = { cleanupOnDelete: true, cleanupAttachmentsOnDelete: true }
 
-test('automatic deletion archives artifacts while retaining uploads and derived caches', () => fixture(async f => {
-  const artifact = await f.save()
-  const upload = await f.upload()
-  await f.attach(upload)
-  const { deleted } = await f.success('delete', { sessionId: f.id, deletionScope: 'all' })
-  assert.equal(await exists(f.log), false)
-  assert.equal(f.members.has(f.id), false, 'Workspace membership is removed immediately')
-  assert.deepEqual(f.cacheCalls.workspace, [f.id])
-  assert.deepEqual(f.cacheCalls.spill, [])
-  assert.deepEqual(f.cacheCalls.projection, [])
-  const [backup] = await f.backups()
-  const payload = await assertPayload(f, backup, artifact)
-  assert.deepEqual(deleted.cleanup, { removed: 1, bytes: artifact.bytes, retained: 0, failed: [] })
-  assert.equal(deleted.attachments.removed, 0)
-  assert.equal(await exists(artifact.path), false)
-  assert.equal(await exists(join(f.home, 'session-artifacts', 'registry', `${f.id}.json`)), false)
-  assert.equal(await exists(upload.path), true)
-  assert.deepEqual((await f.settings()).pending, [])
-  const detail = await f.success('cleanup-files', { sessionId: f.id })
-  const row = detail.files.find(file => file.id === artifact.id)
-  assert.equal(row.status, 'backup-only')
-  assert.equal(row.readOnly, true)
-  assert.equal(row.available, true)
-  assert.deepEqual(row.paths, [payload])
-  assert.equal((await f.request('cleanup-remove-preview', { scope: 'selected', items: [artifactRef(f.id, artifact)] })).status, 409, 'backup-only rows cannot be selected for object removal')
-  await f.success('cleanup-retry', {})
-  await assertPayload(f, backup, artifact)
-  assert.equal(await exists(artifact.path), false)
-  assert.equal(await exists(upload.path), true)
-  await assertCaches(f, true)
-}, both))
 
-test('removing the last backup with all scope reclaims eligible files and derived caches but preserves originals', () => fixture(async f => {
-  const artifact = await f.save()
-  const upload = await f.upload()
-  const unregistered = await f.upload('unregistered original upload')
-  const original = join(f.workspace, 'original.txt')
-  await writeFile(original, 'user original', { mode: 0o600 })
-  await f.attach(upload)
-  await f.success('delete', { sessionId: f.id, deletionScope: 'all' })
-  const [backup] = await f.backups()
-  const payload = await assertPayload(f, backup, artifact)
-  const { removed } = await f.success('remove', { path: backup.path, deletionScope: 'all' })
-  assert.equal(await exists(backup.path), false)
-  assert.equal(await exists(payload), false, 'backup removal discards its archived bytes')
-  assert.equal(removed.cleanup.removed, 0, 'the registered object was already collected after session deletion')
-  assert.equal(removed.attachments.removed, 1)
-  assert.equal(await exists(artifact.path), false)
-  assert.equal(await exists(upload.path), false)
-  assert.equal(await exists(unregistered.path), true)
-  assert.equal(await readFile(original, 'utf8'), 'user original')
-  assert.deepEqual((await f.settings()).pending, [])
-  assert.deepEqual((await f.settings()).attachmentPending, [])
-  await assertCaches(f, false)
-}, both))
 
-test('multiple backups hold independent artifact payloads while uploads and caches wait for the final copy', () => fixture(async f => {
+test('multiple backups hold independent payloads and protect generated sources and caches until final removal', () => fixture(async f => {
   const artifact = await f.save()
   const upload = await f.upload()
   await f.attach(upload)
@@ -335,79 +319,41 @@ test('multiple backups hold independent artifact payloads while uploads and cach
   assert.notEqual(first.path, second.path)
   const firstPayload = await assertPayload(f, first, artifact)
   const secondPayload = await assertPayload(f, second, artifact)
-  await f.success('delete', { sessionId: f.id, deletionScope: 'all' })
+  const firstUploadPayload = await assertUploadPayload(f, first, upload)
+  const secondUploadPayload = await assertUploadPayload(f, second, upload)
+  const { deleted } = await f.success('delete', { sessionId: f.id, deletionScope: 'all' })
+  assert.equal(deleted.cleanup, undefined)
+  assert.equal(deleted.attachments, undefined)
   assert.equal((await f.backups()).length, 2)
-  assert.equal(await exists(artifact.path), false)
-  const { removed: retained } = await f.success('remove', { path: first.path, deletionScope: 'all' })
-  assert.equal(retained.cleanup.removed, 0)
-  assert.equal(retained.cleanup.retained, 0, 'the remaining backup protects caches without retaining an already-collected object')
-  assert.equal(typeof retained.retainedReason, 'string')
-  assert.ok(retained.retainedReason.length > 0)
-  assert.deepEqual(retained.cleanupSkipped, { code: 'retained-backup' })
-  assert.deepEqual(retained.warnings ?? [], [], 'another backup is normal protection, not a failed cleanup')
-  assert.equal(await exists(firstPayload), false)
+  assert.equal(await readFile(artifact.path, 'utf8'), 'fixture artifact')
+  assert.equal(await readFile(upload.path, 'utf8'), 'fixture upload')
+  const details = await f.incomplete(first, 'all')
+  assert.equal(details.cleanup?.removed ?? 0, 0)
+  assert.deepEqual(details.cleanupSkipped, { code: 'retained-backup' })
+  assert.equal(details.attachments?.removed ?? 0, 0, 'Generated protection stops all selected categories before any unlink')
+  assert.equal(await exists(firstPayload), true)
+  assert.equal(await exists(firstUploadPayload), true)
   assert.equal(await exists(secondPayload), true)
+  assert.equal(await exists(secondUploadPayload), true)
   await assertPayload(f, second, artifact)
+  await assertUploadPayload(f, second, upload)
+  assert.equal(await exists(artifact.path), true)
   assert.equal(await exists(upload.path), true)
   await assertCaches(f, true)
+  await f.success('remove', { path: first.path, deletionScope: 'session' })
+  assert.equal(await exists(firstPayload), false)
+  assert.equal(await exists(firstUploadPayload), false)
+  assert.equal(await exists(artifact.path), true)
+  assert.equal(await exists(upload.path), true)
   await f.success('remove', { path: second.path, deletionScope: 'all' })
   assert.equal(await exists(secondPayload), false)
+  assert.equal(await exists(secondUploadPayload), false)
   assert.equal(await exists(artifact.path), false)
   assert.equal(await exists(upload.path), false)
   await assertCaches(f, false)
 }, both))
 
-test('restore consumes the backup and its persisted live session continues to protect files and caches', () => fixture(async f => {
-  const artifact = await f.save()
-  const upload = await f.upload()
-  await f.attach(upload)
-  await f.success('delete', { sessionId: f.id, deletionScope: 'all' })
-  const [backup] = await f.backups()
-  await assertPayload(f, backup, artifact)
-  assert.equal(await exists(artifact.path), false, 'restoration recovers a collected source from its payload')
-  const { restored } = await f.success('restore', { path: backup.path })
-  assert.equal(restored.backupConsumed, true)
-  assert.deepEqual(restored.artifactFiles, { restored: 1, existing: 0 })
-  const [registered] = await f.store.files(f.id)
-  assert.equal(registered.id, artifact.id)
-  assert.deepEqual(registered.paths, [artifact.path])
-  assert.equal(await readFile(artifact.path, 'utf8'), 'fixture artifact')
-  assert.equal(await exists(f.log), true)
-  assert.deepEqual((await f.settings()).pending, [])
-  await f.success('cleanup-retry', {})
-  const fresh = (await f.success('create', { sessionId: f.id })).backup
-  const { removed } = await f.success('remove', { path: fresh.path, deletionScope: 'generated' })
-  assert.equal(removed.cleanup.removed, 0)
-  assert.equal(removed.cleanup.retained, 1, 'a persisted live session reports its protected artifact count')
-  assert.match(removed.retainedReason, /still exists/)
-  assert.deepEqual(removed.cleanupSkipped, { code: 'session-exists', source: 'persistence' })
-  assert.deepEqual(removed.warnings ?? [], [], 'a live session is normal protection, not a failed cleanup')
-  assert.equal((await f.backups()).length, 0)
-  assert.equal(await exists(artifact.path), true)
-  assert.equal(await exists(upload.path), true)
-  await assertCaches(f, true)
-}, both))
 
-test('default-off file settings ignore request overrides while final-backup deletion still clears derived caches', () => fixture(async f => {
-  const artifact = await f.save()
-  const upload = await f.upload()
-  await f.attach(upload)
-  await f.success('delete', { sessionId: f.id, cleanupOnDelete: true, cleanupAttachmentsOnDelete: true })
-  await assertCaches(f, true)
-  const [backup] = await f.backups()
-  const payload = await assertPayload(f, backup, artifact)
-  assert.equal((await f.store.files(f.id))[0].id, artifact.id, 'disabled cleanup preserves the registry together with its source')
-  const { removed } = await f.success('remove', { path: backup.path, cleanupOnDelete: true, cleanupAttachmentsOnDelete: true })
-  assert.equal(await exists(payload), false)
-  assert.equal((await f.store.files(f.id))[0].id, artifact.id)
-  assert.equal(Object.hasOwn(removed, 'cleanup'), false)
-  assert.equal(Object.hasOwn(removed, 'attachments'), false)
-  assert.equal(await exists(artifact.path), true)
-  assert.equal(await exists(upload.path), true)
-  assert.deepEqual((await f.settings()).pending, [])
-  assert.equal((await f.request('cleanup-retry', {})).status, 409)
-  await assertCaches(f, false)
-}))
 
 for (const [label, flags] of [
   ['artifact-only', { cleanupOnDelete: true, cleanupAttachmentsOnDelete: false }],
@@ -427,29 +373,6 @@ for (const [label, flags] of [
 }
 
 for (const scope of ['selected', 'all']) {
-  test(`manual ${scope} removal requires confirmation and keeps the archived payload`, () => fixture(async f => {
-    const artifact = await f.save()
-    const { backup } = await f.success('create', { sessionId: f.id })
-    const payload = await assertPayload(f, backup, artifact)
-    const detail = await f.success('cleanup-files', { sessionId: f.id })
-    assert.equal(detail.files.find(file => file.id === artifact.id).status, 'backed-up')
-    const { plan } = await f.success('cleanup-remove-preview', { scope, ...(scope === 'selected' ? { items: [artifactRef(f.id, artifact)] } : {}) })
-    assert.equal(plan.files.find(file => file.id === artifact.id).status, 'backed-up')
-    assert.equal((await f.request('cleanup-remove', { token: plan.token })).status, 400, 'a preview token alone cannot authorize removal')
-    assert.equal(await exists(artifact.path), true)
-    const { result } = await f.success('cleanup-remove', { token: plan.token, confirmed: true })
-    assert.equal(result.removed, 1)
-    assert.equal(result.retained, 0)
-    assert.equal(await exists(artifact.path), false)
-    assert.equal(await exists(f.log), true)
-    await assertPayload(f, backup, artifact)
-    const row = (await f.success('cleanup-files', { sessionId: f.id })).files.find(file => file.id === artifact.id)
-    assert.equal(row.status, 'backup-only')
-    assert.equal(row.readOnly, true)
-    assert.deepEqual(row.paths, [payload])
-    assert.equal((await f.request('cleanup-remove-preview', { scope: 'selected', items: [artifactRef(f.id, artifact)] })).status, 409)
-    assert.deepEqual((await f.settings()).pending, [])
-  }))
 }
 
 test('a backup created after the manual preview invalidates its snapshot before confirmation unlinks', () => fixture(async f => {
@@ -467,113 +390,29 @@ test('a backup created after the manual preview invalidates its snapshot before 
   await assertPayload(f, backup, artifact)
 }))
 
-test('manual removal without a backup still allows a live session and disabled automatic settings', () => fixture(async f => {
+
+test('manual missing-only artifact confirmation reports absence without retained files or reclaimed bytes', () => fixture(async f => {
   const artifact = await f.save()
+  await f.remove(artifact.path)
   const { plan } = await f.success('cleanup-remove-preview', { scope: 'selected', items: [artifactRef(f.id, artifact)] })
   const { result } = await f.success('cleanup-remove', { token: plan.token, confirmed: true })
-  assert.equal(result.removed, 1)
-  assert.equal(await exists(artifact.path), false)
+  assert.equal(result.removed, 0)
+  assert.equal(result.bytes, 0)
+  assert.equal(result.retained, 0)
+  assert.deepEqual(result.failed, [])
+  assert.equal(result.results[0].missing, 1)
+  assert.deepEqual(await f.store.files(f.id), [])
   assert.equal(await exists(f.log), true)
-  assert.deepEqual((await f.settings()).pending, [])
   await assertCaches(f, true)
 }))
 
-test('a valid legacy backup without artifact payloads retains its registered objects until removal', () => fixture(async f => {
-  const artifact = await f.save()
-  await deleteWithoutCleanup(f)
-  const [backup] = await f.backups()
-  const manifestPath = join(backup.path, 'backup.json')
-  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
-  manifest.version = 2
-  delete manifest.artifactFiles
-  delete manifest.generatedFiles
-  await f.remove(join(backup.path, '.artifact-files'), { recursive: true })
-  await writeFile(await f.owned(manifestPath), `${JSON.stringify(manifest)}\n`, { mode: 0o600 })
-  const retry = await f.success('cleanup-retry', {})
-  const result = retry.results.find(row => row.sessionId === f.id && row.kind !== 'attachments')
-  assert.equal(result.removed, 0)
-  assert.equal(result.retained, 1)
-  assert.match(result.failed[0].reason, /verified payload/)
-  assert.equal(await readFile(artifact.path, 'utf8'), 'fixture artifact')
-  assert.equal((await f.store.files(f.id))[0].id, artifact.id)
-  await assertCaches(f, true)
-  const { plan } = await f.success('cleanup-remove-preview', { scope: 'selected', items: [artifactRef(f.id, artifact)] })
-  assert.equal((await f.success('cleanup-remove', { token: plan.token, confirmed: true })).result.removed, 0)
-  assert.equal(await exists(artifact.path), true)
-  await f.success('remove', { path: backup.path, deletionScope: 'generated' })
-  assert.equal(await exists(artifact.path), false)
-  await assertCaches(f, false)
-}, { cleanupOnDelete: true }))
 
-test('a backup directory without a manifest protects unarchived registered artifacts and caches until explicitly removed', () => fixture(async f => {
-  const artifact = await f.save()
-  await deleteWithoutCleanup(f)
-  const [backup] = await f.backups()
-  const legacy = join(dirname(backup.path), 'legacy-without-manifest')
-  await mkdir(await f.owned(legacy))
-  await writeFile(join(legacy, 'notes.txt'), 'retained legacy backup', { mode: 0o600 })
-  await f.success('remove', { path: backup.path, deletionScope: 'generated' })
-  await f.success('cleanup-retry', {})
-  assert.equal(await exists(artifact.path), true)
-  await assertCaches(f, true)
-  await f.success('remove', { path: legacy, deletionScope: 'generated' })
-  assert.equal(await exists(artifact.path), false)
-  await assertCaches(f, false)
-}, { cleanupOnDelete: true }))
 
-test('a symlinked backup group fails closed for retry and a previously approved manual removal', () => fixture(async f => {
-  const artifact = await f.save()
-  await deleteWithoutCleanup(f)
-  const { plan } = await f.success('cleanup-remove-preview', { scope: 'selected', items: [artifactRef(f.id, artifact)] })
-  const group = join(f.paths.backupRoot, f.id)
-  const relocated = join(f.root, 'retained-group')
-  await rename(await f.owned(group), await f.owned(relocated))
-  await symlink(relocated, await f.owned(group))
-  await f.success('cleanup-retry', {})
-  const { result } = await f.success('cleanup-remove', { token: plan.token, confirmed: true })
-  assert.equal(result.removed, 0)
-  assert.equal(result.retained, 1)
-  assert.equal(await exists(artifact.path), true)
-  await assertCaches(f, true)
-}, { cleanupOnDelete: true }))
 
-test('an unreadable backup group is never interpreted as an empty backup group', () => fixture(async f => {
-  const artifact = await f.save()
-  await deleteWithoutCleanup(f)
-  const { plan } = await f.success('cleanup-remove-preview', { scope: 'selected', items: [artifactRef(f.id, artifact)] })
-  await withUnreadableDirectory(join(f.paths.backupRoot, f.id), async () => {
-    await f.success('cleanup-retry', {})
-    const { result } = await f.success('cleanup-remove', { token: plan.token, confirmed: true })
-    assert.equal(result.removed, 0)
-    assert.equal(result.retained, 1)
-    assert.equal(await exists(artifact.path), true)
-    await assertCaches(f, true)
-  })
-}, { cleanupOnDelete: true }))
 
-test('filesystem-only backup removal cannot automatically collect registered artifacts or caches without a Host context', () => fixture(async f => {
-  const artifact = await f.save()
-  await deleteWithoutCleanup(f)
-  const [backup] = await f.backups()
-  await removeBackup(backup.path, { ...f.paths, deletionScope: 'generated', cleanupOnDelete: true })
-  assert.equal(await exists(backup.path), false)
-  assert.equal(await exists(artifact.path), true)
-  assert.deepEqual((await f.settings()).pending, [{ sessionId: f.id, count: 1 }])
-  await assertCaches(f, true)
-}, { cleanupOnDelete: true }))
 
-test('a failed live-session absence probe retains registered artifacts and caches after the last backup is removed', () => fixture(async f => {
-  const artifact = await f.save()
-  await deleteWithoutCleanup(f)
-  const [backup] = await f.backups()
-  f.state.statError = new Error('Injected fixture persistence failure')
-  await f.success('remove', { path: backup.path, deletionScope: 'generated' })
-  assert.equal(await exists(backup.path), false, 'A follow-up cleanup refusal cannot disguise successful backup removal')
-  assert.equal(await exists(artifact.path), true)
-  await assertCaches(f, true)
-}, { cleanupOnDelete: true }))
 
-test('shared uploads survive final-backup removal while unrelated-session resources remain intact', () => fixture(async f => {
+test('shared uploads retain the all-scope backup and generated sources while unrelated-session resources remain intact', () => fixture(async f => {
   const artifact = await f.save()
   const upload = await f.upload('shared upload')
   const other = await f.createSession()
@@ -581,14 +420,14 @@ test('shared uploads survive final-backup removal while unrelated-session resour
   await f.attach(upload, other)
   await f.success('delete', { sessionId: f.id, deletionScope: 'all' })
   const [backup] = await f.backups()
-  await f.success('remove', { path: backup.path, deletionScope: 'all' })
-  assert.equal(await exists(artifact.path), false)
+  await f.incomplete(backup, 'all')
+  assert.equal(await exists(artifact.path), true)
   assert.equal(await exists(upload.path), true)
   assert.equal(await exists(other.log), true)
   assert.equal(await exists(other.spill), true)
   assert.equal(await exists(other.projection), true)
   assert.equal(f.members.has(other.id), true)
-  await assertCaches(f, false)
+  await assertCaches(f, true)
 }, both))
 
 test('manual artifact confirmation waits for a same-group backup and then removes only the archived source', { timeout: 15000 }, () => fixture(async f => {

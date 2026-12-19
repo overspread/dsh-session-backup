@@ -32,7 +32,7 @@
  * Menu-shadow / route / leave-current primitives adapted from
  * `dsh-delete-session` (DDDMUC, MIT).
  */
-import { createElement, Fragment, useEffect, useState, useSyncExternalStore } from 'react'
+import { createElement, Fragment, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import {
   Button,
   Checkbox,
@@ -43,8 +43,6 @@ import {
   Modal,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 
-/** Cordis plugin id; also the module id this file registers under. */
-const name = 'session-backup'
 /** Locale namespace; every dictionary key below lives in it. */
 const NS = 'dsh-session-backup'
 /** Document-relative form of the Host routes, as session-log-export does it. */
@@ -56,30 +54,67 @@ function normalizedDeletionScope(value) {
 }
 
 function backupManagerBusy(state) {
-  return state.removeBusy || state.restoreBusy || state.cleanupSaving || state.cleanupRemovalBusy || Boolean(state.operationBusy) || Boolean(state.verificationBusy) || Boolean(state.backupBatchBusy) || state.backupHealthLoading === true
+  return state.sessionDeleteBusy || state.sessionBackupBusy || state.removeBusy || state.restoreBusy || state.cleanupRemovalBusy || Boolean(state.operationBusy) || Boolean(state.verificationBusy) || Boolean(state.backupBatchBusy) || state.backupHealthLoading === true
+}
+
+/** A backup path can be replaced in place before its session is deleted. */
+function sameBackupVersion(left, right) {
+  return left != null && right != null
+    && ['path', 'sessionId', 'createdAt', 'bytes', 'files', 'version', 'consistent', 'restorable', 'warning'].every(key => left[key] === right[key])
+    && ['generated', 'artifacts', 'attachments'].every(key => left.payloads?.[key] === right.payloads?.[key])
+}
+
+function absoluteBackupPath(value) {
+  return typeof value === 'string' && value.startsWith('/') && !value.includes('\0')
+    && value.slice(1).split('/').every(part => part !== '' && part !== '.' && part !== '..')
+}
+
+/** Result and legacy error details must agree before any move is acknowledged. */
+function backupRemovalReceipt(backup, result, errorDetails, operationId) {
+  const details = errorDetails && ['path', 'trashed', 'trashPath', 'backupRetained'].some(key => Object.hasOwn(errorDetails, key)) ? errorDetails : null
+  const receipts = [result, details].filter(value => value != null)
+  const invalid = { valid: false, backupTrashed: false, backupRetained: false, removed: undefined }
+  if ((errorDetails?.operationId !== undefined && errorDetails.operationId !== operationId)
+    || receipts.some(value => typeof value !== 'object' || Array.isArray(value) || value.path !== backup.path
+    || (value.operationId !== undefined && value.operationId !== operationId))) return invalid
+  const retained = receipts.find(value => value.backupRetained === true)
+  const removed = receipts.length > 0 ? Object.assign({}, ...receipts) : undefined
+  if (retained) return { valid: true, backupTrashed: false, backupRetained: true,
+    removed: { ...removed, ...retained, trashed: undefined, trashPath: undefined } }
+  if (receipts.some(value => (value.trashed !== undefined && value.trashed !== true)
+    || (value.trashPath !== undefined && value.trashed !== true)
+    || (value.trashed === true && (!absoluteBackupPath(value.path) || !absoluteBackupPath(value.trashPath))))) return invalid
+  const moved = receipts.filter(value => value.trashed === true)
+  if (new Set(moved.map(value => value.trashPath)).size > 1) return invalid
+  return { valid: true, backupTrashed: moved.length > 0, backupRetained: false, removed }
+}
+
+function recordingWarningOf(...values) {
+  const warning = values.find(value => value?.recordingWarning)?.recordingWarning
+  return warning == null ? null : String(warning?.message ?? warning)
+}
+
+function operationWarningsOf(state) {
+  return state.operationWarnings?.length > 0 ? state.operationWarnings : state.operationWarning ? [state.operationWarning] : []
 }
 
 function cleanupFileViewActive(state) {
-  return state.dialog === 'backups' && state.backupView === 'files'
+  return state.dialog === 'backups' && state.backupView === 'backups' && state.backupFilesExpanded === true
 }
 
 const zh = {
   'footer.select': '多选',
   'footer.exit': '退出多选',
   'footer.backups': '备份',
-  'footer.cleanup': '清理设置',
-  'cleanup.viewFiles': '文件明细',
-  'cleanup.viewSettings': '清理设置',
-  'cleanup.viewLabel': '切换文件明细或清理设置',
+  'cleanup.manageFiles': '关联文件管理',
+  'cleanup.manageFilesHint': '查看全部会话当前关联的文件，可打开、勾选和清理。',
   'cleanup.rules': '范围与保护规则',
   'cleanup.filesScopeShort': '已备份且安全的生成源文件可清理，备份副本保留可恢复。记录大小不代表可释放空间。',
   'cleanup.sessionId': '会话标识：{id}',
-  'cleanup.artifactHint': '此设置仅用于重试待清理项目，不控制会话或备份删除；删除范围请在各自的删除确认中选择。删除源文件后备份内副本仍保留，恢复会话时还原；删除备份才移除该备份副本。旧备份未包含文件副本时继续保护源文件。',
-  'cleanup.attachmentHint': '仅回收不再被会话或备份引用的上传副本，不影响原件。',
   'cleanup.filesTitle': '按会话查看文件',
-  'cleanup.fileDiagnostics': '查看检查详情（技术原因）',
+  'cleanup.fileDiagnostics': '查看原因',
   'cleanup.filesMore': '显示更多（剩余 {count} 项）',
-  'cleanup.filesScope': '列出已登记临时产物、待回收上传副本，以及会话或备份的 deliverables/presented 交付记录中的实体文件。已备份且通过安全检查的生成源文件可勾选删除；未备份、已变更或不安全的生成源文件保持只读。删除源文件后备份内副本仍保留，恢复会话时还原；删除备份才移除该备份副本。不扫描工作区或历史孤儿，缺少交付记录时无法枚举所有 shell 生成文件。大小为记录大小，不是可释放空间；共享上传可能出现在多个会话中。展开会话后才检查文件和当前引用。',
+  'cleanup.filesScope': '列出已登记临时产物、待回收上传副本，以及会话或备份交付记录中的实体文件。已备份且通过安全检查的生成源文件可勾选删除；未备份、已变更或不安全的生成源文件保持只读。删除源文件后备份内副本仍保留，恢复会话时还原；手动删除备份时，这些副本随整个文件夹移入 macOS 系统废纸篓。不扫描工作区或历史孤儿，缺少交付记录时无法枚举所有命令行生成文件。大小为记录大小，不是可释放空间；共享上传可能出现在多个会话中。展开会话后才检查文件和当前引用。',
   'cleanup.filesEmpty': '目前没有已登记文件、待回收上传副本或已记录的交付文件；不代表磁盘上没有其他文件。',
   'cleanup.filesLoading': '正在读取文件清单…',
   'cleanup.filesChecking': '正在检查此会话的文件、内容完整性和引用…',
@@ -99,7 +134,7 @@ const zh = {
   'cleanup.fileKind.file': '上传文件副本',
   'cleanup.fileStatus.registered': '已登记，尚未进入清理队列',
   'cleanup.fileStatus.pending': '待清理候选；重试时再次检查',
-  'cleanup.fileStatus.referenced': '仍被会话或备份引用，保留',
+  'cleanup.fileStatus.referenced': '仍被会话或缺少独立副本的备份引用，保留',
   'cleanup.fileStatus.deferred': '本次运行期间曾使用，暂缓',
   'cleanup.fileStatus.restart-required': '观察器启用过晚，需重启 Host',
   'cleanup.fileStatus.unverified': '暂时无法确认回收条件，保留',
@@ -117,24 +152,11 @@ const zh = {
   'cleanup.openCopy': '复制完整路径',
   'cleanup.openBusy': '正在处理…',
   'cleanup.opened': '已交给主机应用打开。',
-  'cleanup.revealed': '已请求在主机文件管理器中定位。',
+  'cleanup.revealed': '已定位。',
   'cleanup.copied': '已复制完整路径。',
   'cleanup.copyFailed': '复制失败，请选中路径手动复制。',
   'cleanup.openError': '操作失败：{message}',
   'cleanup.filesError': '清单读取失败：{message}',
-  'cleanup.title': '会话文件清理',
-  'cleanup.description': '这些设置仅用于重试待清理项目，不控制会话或备份删除；删除范围由各自的删除确认选项决定。生成内容包括已有完整备份的明确交付文件、有可验证原生创建记录的文件及其归属空文件夹，以及登记临时文件，不扫描整个工作区。删除源文件后备份内副本仍保留，恢复会话时还原；删除备份才移除该备份副本。未备份、共享、已变更或无法确认安全/归属的内容会保留；预存文件夹、无归属证据的工作区内容和上传原件不受影响。',
-  'cleanup.enabled': '重试清理时回收有归属证据的生成内容和登记临时文件',
-  'cleanup.attachmentsEnabled': '重试清理时回收上传图片和文件副本',
-  'cleanup.attachmentsDescription': '仅回收已登记的上传副本，不影响原件，也不会扫描历史孤儿文件。此设置仅用于重试待清理项目，不控制会话或备份删除；删除范围请在各自的删除确认中选择。仍被备份或其他会话引用的副本会保留；当前 Host 运行期间正在处理或已被使用过的副本会暂缓到 Host 完全重启后再试。若观察器启用过晚，单纯重试无效，需先更新插件并重启 Host。',
-  'cleanup.loading': '正在读取设置…',
-  'cleanup.saving': '正在保存…',
-  'cleanup.default': '两个开关默认关闭、独立保存，仅用于重试待清理文件。会话和备份删除范围由各自的删除确认选项决定。',
-  'cleanup.readOnly': '当前配置无法在此保存，请在插件配置中分别设置 cleanupOnDelete 和 cleanupAttachmentsOnDelete。',
-  'cleanup.pending': '有 {count} 个会话的临时文件等待清理重试。',
-  'cleanup.pendingErrors': '有 {count} 个临时文件清理账本无法读取：',
-  'cleanup.attachmentPending': '有 {count} 个会话的上传文件副本等待回收重试。',
-  'cleanup.attachmentPendingErrors': '有 {count} 个上传文件候选清单无法读取：',
   'cleanup.pendingError': '{sessionId}：{reason}',
   'cleanup.selectFile': '选择此文件',
   'cleanup.selectSession': '选择此会话全部已加载的可清理文件',
@@ -143,7 +165,7 @@ const zh = {
   'cleanup.clearSelection': '取消选择',
   'cleanup.removeAll': '删除全部可清理文件',
   'cleanup.removePreviewTitle': '确认删除文件',
-  'cleanup.removePreviewDescription': '主机已冻结这次删除预览；确认后将删除可安全回收的源文件。删除源文件后备份内副本仍保留，恢复会话时还原；删除备份才移除该备份副本。',
+  'cleanup.removePreviewDescription': '主机已冻结这次删除预览；确认后尝试清理所列源文件及选中上传副本的关联备份预览，保留或失败另列。删除源文件后备份内副本仍保留，恢复会话时还原；手动删除备份时，这些副本随整个文件夹移入 macOS 系统废纸篓。',
   'cleanup.removePreviewScopeSelected': '范围：已选文件',
   'cleanup.removePreviewScopeAll': '范围：全部可清理源文件（包括未展开的会话，不含只读文件和备份内副本）',
   'cleanup.removePreviewFiles': '本次涉及 {count} 个文件（{bytes}）。',
@@ -151,28 +173,24 @@ const zh = {
   'cleanup.removeWarning': '所列源文件将从当前位置删除。仍被引用、受保护、已变化或检查失败的文件会保留，并在结果中明确列出。上传原件不受影响。',
   'cleanup.removeAcknowledge': '我已核对本次清单，并确认删除所列源文件。',
   'cleanup.removeCancel': '取消',
-  'cleanup.removeConfirm': '确认永久删除',
+  'cleanup.removeConfirm': '确认删除',
   'cleanup.removeBusy': '正在删除，请勿关闭此窗口…',
   'cleanup.removeError': '删除预览或确认失败：{message}',
   'cleanup.removeResult': '删除结果',
   'cleanup.removeResultRemoved': '已删除 {count} 个文件（{bytes}）。',
   'cleanup.removeResultRetained': '保留或未确认删除 {count} 项，详见文件状态与原因。',
+  'cleanup.removeResultMissing': '{count} 项源文件已不存在，不计入保留或回收。',
   'cleanup.removeResultFailed': '发生 {count} 项删除或登记更新失败，请查看原因。',
   'cleanup.removeResultFailure': '{id}：{reason}',
-  'cleanup.removeResultRetry': '请修复原因后重新打开文件明细并再次预览。',
+  'cleanup.removeResultRetry': '请修复原因后在关联文件管理中重新预览。',
   'cleanup.removeResultEmpty': '没有文件被删除；保留和失败项见上方说明。',
-  'cleanup.retry': '重试待清理文件',
-  'cleanup.saved': '已保存',
-  'cleanup.none': '没有待清理文件。',
-  'cleanup.done': '重试完成：已回收 {count} 个文件或文件夹。仍保留的项目见下方说明。',
-  'cleanup.partial': '部分文件清理失败；未能确认安全的文件已保留。原因：{message}。修复原因后可重试。',
-  'status.deletedCleanupPending': '会话已删除；部分文件清理失败，可在「文件清理」中查看并重试。',
-  'status.deletedOneCleaned': '已删除「{title}」，清理了 {count} 个文件或文件夹',
-  'status.deletedManyCleaned': '已删除 {count} 个会话，清理了 {files} 个文件或文件夹',
   'status.attachmentsCleaned': '已回收 {count} 个上传文件副本（{bytes}）。',
   'status.attachmentsMissing': '{count} 个上传副本已不存在，不计入保留或回收。',
-  'status.deleteCleanupChanged': '会话 {sessionId} 已删除；执行期间文件清单或状态变化，已跳过本次全部附加文件清理，未确认保留数量。原因：{message}',
-  'status.attachmentsRetained': '有 {count} 个上传副本未回收，可能仍被备份或其他会话引用；原件不受影响。这是正常保留，不是清理失败。',
+  'status.attachmentsRetained': '有 {count} 个上传副本未回收；其他会话引用、旧备份依赖或使用保护仍生效，上传原件不受影响。这是正常保留，不是清理失败。',
+  'status.previewsCleaned': '另已清理 {count} 个备份预览副本（{bytes}）。',
+  'status.previewsRetained': '保留 {count} 个备份预览副本，需核对后处理。',
+  'status.previewsUnknown': '部分备份预览的残留数量未确认，请查看检查结果。',
+  'status.previewsFailed': '{count} 项备份预览清理未完成：{message}。',
   'status.attachmentsDeferred': '其中 {count} 个副本因本次 Host 运行期间仍在处理或曾被使用而暂缓。文件已保留；Host 完全退出并重新启动后可重试。',
   'status.attachmentsRestartRequired': '其中 {count} 个副本因观察器在 Web 服务启动后才启用而暂缓。文件已保留；单纯重试无效，请更新插件并完整重启 Host 后再试。',
   'status.attachmentsFailed': '{count} 项上传副本检查或回收失败，清理结果未确认。原因：{message}。修复原因后可重试。',
@@ -185,68 +203,18 @@ const zh = {
   'menu.deselect': '移出选择',
   'menu.backup': '立即备份',
   'dialog.delete.title': '删除选中的会话？',
-  'dialog.delete.description': '将删除选中的 {count} 个会话，运行中的会话会跳过。删除前自动备份，可在「备份」中恢复。',
-  'deleteScope.legend': '同时清理（可选）',
-  'deleteScope.count': '（{count} 项）',
-  'deleteScope.unknown': '（未确认）',
-  'deleteScope.attachmentsOption': '清理上传附件副本',
-  'deleteScope.attachmentsOptionDesc': '保留上传原件；被引用的副本保留。',
-  'deleteScope.generatedOption': '清理生成文件',
-  'deleteScope.generatedOptionDesc': '共享、已变化或无法确认安全的文件保留。',
-  'deleteScope.action.session': '删除会话',
-  'deleteScope.action.generated': '删除会话并清理文件',
-  'deleteScope.action.attachments': '删除会话并清理副本',
-  'deleteScope.action.all': '删除会话并清理文件',
-  'deleteScope.action.files': '删除会话并清理 {count} 项',
-  'deleteScope.stopPrefix': '停止并',
-  'deleteScope.batchAction': '删除 {count} 个会话',
-  'deleteScope.batchFilesAction': '删除 {count} 个会话并清理 {files} 项',
-  'deleteImpact.title': '关联文件',
-  'deleteImpact.partial': '文件检查未完成，可仅删除会话。',
-  'deleteImpact.reason.verify-at-execution': '备份后核验，通过才清理。',
-  'deleteImpact.reason.generated-directory': '仅移除本会话创建的空文件夹。',
-  'deleteImpact.reason.final-backup-reference': '恢复备份仍引用此副本，本次保留。',
-  'deleteImpact.reason.upload-reference-checks': '仍须检查引用和使用状态。',
-  'deleteImpact.reason.user-input': '用户原件，保留。',
-  'deleteImpact.reason.outside-owned-workspace': '不属于本会话可清理范围，保留。',
-  'deleteImpact.reason.read-only-source': '只读文件，保留。',
-  'deleteImpact.reason.original-missing': '原文件已不存在。',
-  'deleteImpact.reason.source-unverified': '尚未确认安全，保留。',
-  'deleteImpact.reason.upload-unverified': '附件检查未完成，保留。',
-  'deleteImpact.loading': '正在检查关联文件…',
-  'deleteImpact.notLoaded': '文件尚未检查，可仅删除会话。',
-  'deleteImpact.retry': '重新检查',
-  'deleteImpact.changed': '文件预览已变化或过期，请重新检查后确认。',
-  'deleteImpact.batchChanged': '文件预览已变化，批量删除已暂停。请重新检查剩余会话。',
-  'deleteImpact.files': '查看文件（{count} 项）',
-  'deleteImpact.more': '显示更多（剩余 {count} 项）',
-  'deleteImpact.source.attachments': '上传附件副本',
-  'deleteImpact.source.artifacts': '已登记生成对象',
-  'deleteImpact.source.delivered': '工作目录中的生成文件',
-  'deleteImpact.source.generated': '本会话创建的文件或空文件夹',
-  'deleteImpact.source.unknown': '来源未确认',
-  'deleteImpact.decision.candidate': '核验后清理',
-  'deleteImpact.decision.retained': '本次保留',
-  'deleteImpact.decision.unselected': '保留（未勾选）',
-  'deleteImpact.decision.missing': '文件已不存在',
-  'deleteImpact.decision.unknown': '未确认，保留',
-  'deleteImpact.blocked': '所选文件未能确认，请取消勾选或重新检查。',
-  'deleteImpact.backupRemoval': '此备份及其中全部快照会删除；原位置文件只按下列范围尝试清理。删除快照不等于已回收原位置文件。',
+  'dialog.delete.description': '先自动备份，再删除选中的 {count} 个会话，运行中的会话会跳过；上传副本和生成文件保留，可在备份管理选择清理。',
   'deleteScope.session': '仅删除会话',
-  'deleteScope.sessionDesc': '不处理生成文件或上传附件。',
   'deleteScope.generated': '删除会话及生成内容',
-  'deleteScope.generatedDesc': '生成内容仅指可验证归属本会话的生成项目、文件及文件夹；共享、已变更或无法确认归属的内容会保留并说明原因。',
   'deleteScope.attachments': '删除会话、上传附件',
-  'deleteScope.attachmentsDesc': '保留生成项目、文件及文件夹；仅处理 DSH 保存的上传附件副本，不删除本地上传原件。仍被备份引用的副本会保留，移除最后一份引用备份后才可按清理设置回收。',
   'deleteScope.all': '删除会话、上传附件及生成内容',
-  'deleteScope.allDesc': '额外处理 DSH 保存的上传附件副本，不删除本地上传原件；仍被备份引用的副本会保留，移除最后一份引用备份后才可按清理设置回收。生成内容仅限可验证归属本会话的生成项目、文件及文件夹；共享、已变更或无法确认安全/归属的项目会保留并说明原因。',
-  'dialog.delete.confirm': '删除',
+  'dialog.delete.confirm': '删除 {count} 个会话',
   'dialog.delete.cancel': '取消',
   'dialog.backups.title': '会话备份',
+  'dialog.backups.sharedConfirmation': '以下共享文件将被保留，其余符合条件的原文件及这份备份将移入废纸篓。是否确认继续？',
   'dialog.backups.viewBackups': '备份记录',
-  'dialog.backups.viewLabel': '切换备份记录、文件明细或操作记录',
+  'dialog.backups.viewLabel': '切换备份记录或操作记录',
   'dialog.backups.viewOperations': '操作记录',
-  'dialog.backups.keepBackup': '恢复后保留这份备份',
   'dialog.backups.verify': '验证备份',
   'dialog.backups.verifying': '正在验证…',
   'dialog.backups.select': '选择「{title}」',
@@ -254,31 +222,35 @@ const zh = {
   'dialog.backups.selected': '已选择 {count} 份备份',
   'dialog.backups.clearSelection': '取消选择',
   'dialog.backups.removeSelected': '删除所选',
-  'dialog.backups.batchRemoveTitle': '删除所选 {count} 份备份？',
-  'dialog.backups.batchRemoveConfirm': '删除 {count} 份备份',
+  'dialog.backups.batchRemoveTitle': '将所选 {count} 份备份移入废纸篓？',
+  'dialog.backups.batchRemoveConfirm': '将 {count} 份备份移入废纸篓',
   'dialog.backups.batchProgress.prepare': '读取清单 {done}/{total}…',
-  'dialog.backups.batchProgress.remove': '删除备份 {done}/{total}…',
+  'dialog.backups.batchProgress.remove': '正在检查所选清理并处理 {total} 份备份…',
   'dialog.backups.selectionChanged': '备份列表已变化，请重新选择。',
-  'dialog.backups.batchResult.remove': '删除完成：成功 {succeeded} 份，失败 {failed} 份',
+  'dialog.backups.batchResult.remove': '备份处理结束：成功 {succeeded} 份，未完成 {failed} 份',
+  'dialog.backups.batchResult.unconfirmed': '{unknown} 份结果未确认，请核对操作记录。',
   'dialog.backups.batchResult.prepare': '清单读取完成：可确认 {succeeded} 份，读取失败 {failed} 份',
   'dialog.backups.batchResult.details': '查看逐项结果（{count}）',
   'dialog.backups.batchResult.removed': '已删除',
+  'dialog.backups.batchResult.unknown': '结果未确认，请核对操作记录',
   'dialog.backups.batchResult.failed': '失败：{message}',
+  'dialog.backups.batchResult.followUpFailed': '后续步骤失败：{message}',
   'dialog.backups.removalDetails': '查看关联文件',
   'dialog.backups.healthScan': '扫描备份库',
   'dialog.backups.healthScanning': '正在扫描并校验备份…',
   'dialog.backups.healthAnnounced': '扫描完成：{status}，检查 {count} 份备份',
-  'dialog.backups.healthNote': '只读校验全部备份，不会修改或删除文件；备份库较大时可能需要一些时间。',
+  'dialog.backups.healthNote': '只读校验已备份的内容，不会修改或删除文件；备份库较大时可能需要一些时间。',
   'dialog.backups.healthStatus.empty': '备份库为空',
-  'dialog.backups.healthStatus.healthy': '全部备份校验通过',
-  'dialog.backups.healthStatus.limited': '扫描完成，但部分内容无法完整核验',
+  'dialog.backups.healthStatus.healthy': '已备份内容全部校验通过',
+  'dialog.backups.healthStatus.limited': '部分内容未备份或无法核验',
   'dialog.backups.healthStatus.invalid': '发现损坏或不安全条目',
   'dialog.backups.healthStatus.unavailable': '备份库不可读取',
   'dialog.backups.healthRoot.present': '备份目录可读取',
   'dialog.backups.healthRoot.absent': '备份目录尚不存在',
+  'dialog.backups.healthRoot.unavailable': '备份目录无法读取，请查看扫描明细中的原因。',
   'dialog.backups.healthStat.discovered': '备份',
-  'dialog.backups.healthStat.healthy': '通过',
-  'dialog.backups.healthStat.limited': '有限核验',
+  'dialog.backups.healthStat.healthy': '已备份内容通过',
+  'dialog.backups.healthStat.limited': '部分受限',
   'dialog.backups.healthStat.invalid': '异常',
   'dialog.backups.healthStat.unreadable': '不可读',
   'dialog.backups.healthDetails': '查看扫描明细（{count}）',
@@ -287,10 +259,15 @@ const zh = {
   'dialog.backups.healthBackup': '{path} · {status}',
   'dialog.backups.healthIssue': '{path} · {kind}：{reason}',
   'dialog.backups.healthMore': '另有 {count} 条异常未展开。',
-  'verification.healthy': '验证通过',
+  'verification.healthy': '已备份内容校验通过',
   'verification.invalid': '验证未通过',
-  'verification.limited': '仅能验证部分内容',
+  'verification.limited': '部分内容未备份或无法核验',
+  'verification.absent': '未包含',
   'verification.unverified': '未验证',
+  'verification.check.healthy': '校验通过',
+  'verification.check.limited': '有内容未备份',
+  'verification.count': '{count} 项',
+  'verification.skipped': '{count} 项未备份',
   'verification.legacy': '旧版备份未提供此清单',
   'verification.summary': '{status} · {time}',
   'verification.details': '查看校验明细（{count}）',
@@ -300,8 +277,12 @@ const zh = {
   'verification.part.artifacts': '登记对象',
   'verification.part.attachments': '上传附件副本',
   'operations.loading': '正在读取操作记录…',
+  'operations.moreLoading': '正在加载更多记录…',
+  'operations.moreError': '加载更多记录失败：{message}',
+  'operations.moreRetry': '重试加载更多记录',
   'operations.empty': '还没有可读取的操作记录。',
   'operations.refresh': '刷新操作记录',
+  'operations.more': '加载更多记录',
   'operations.error': '操作记录读取失败：{message}',
   'operations.recordError': '有操作记录无法读取：{message}',
   'operations.kind.create': '备份会话',
@@ -323,6 +304,9 @@ const zh = {
   'operations.actionError': '核验或重试失败：{message}',
   'operations.failureId': '可在备份窗口的操作记录中核对，操作编号：{id}',
   'operations.recordingWarning': '操作已完成，但操作记录未保存：{message}。操作编号：{id}',
+  'operations.backupPath': '原备份路径：',
+  'operations.trashPath': '当时确认的废纸篓路径：',
+  'operations.trashReceiptHint': '这是操作完成时确认的移动回执，未核验该路径当前是否存在或仍可恢复。',
   'operations.stage.backup-capturing': '读取并复制备份内容',
   'operations.stage.backup-reused': '复用内容一致的备份',
   'operations.stage.backup-publishing': '准备保存新备份',
@@ -334,6 +318,9 @@ const zh = {
   'operations.stage.delete-removing-log': '正在删除会话日志',
   'operations.stage.delete-log-removed': '会话日志已删除',
   'operations.stage.delete-caches-complete': '后续缓存检查已结束',
+  'operations.stage.remove-source-cleanup-starting': '正在检查关联文件',
+  'operations.stage.remove-generated-cleanup-complete': '生成文件检查完成',
+  'operations.stage.remove-source-cleanup-complete': '关联文件检查完成',
   'operations.stage.restore-validated': '备份内容已核验',
   'operations.stage.restore-files-starting': '开始恢复文件',
   'operations.stage.restore-log-created': '已建立恢复目录',
@@ -343,37 +330,42 @@ const zh = {
   'operations.stage.remove-backup-complete': '备份已移除',
   'operations.authorization': '本次授权：{details}',
   'operations.stopActivity': '停止会话活动',
-  'operations.keepBackup': '恢复后保留备份',
-  'operations.consumeBackup': '恢复后移除备份',
   'dialog.backups.empty': '还没有备份。删除会话时会自动备份，也可以勾选会话后点「备份选中」。',
   'dialog.backups.loading': '正在读取备份…',
   'dialog.backups.restore': '恢复',
   'dialog.backups.remove': '删除备份',
-  'dialog.backups.removeConfirm': '确认删除',
-  'dialog.backups.removeTitle': '删除备份「{title}」？',
-  'dialog.backups.removeDescription': '备份及其中快照将永久删除。',
-  'dialog.backups.removing': '正在删除备份…',
+  'dialog.backups.removeConfirm': '移入废纸篓',
+  'dialog.backups.removeTitle': '将备份「{title}」移入废纸篓？',
+  'dialog.backups.removeDescription': '未勾选文件清理时，直接将整个备份文件夹及其中全部归档内容移入运行 DSH 的 macOS 主机系统废纸篓。勾选后先检查并完成所选清理；任何文件受保护保留、检查失败或删除失败时，备份仍留在原位置。清空废纸篓后可能无法恢复。其他系统暂不支持此操作。',
+  'dialog.backups.removing': '正在检查所选清理并处理备份…',
   'dialog.backups.restoring': '正在恢复…',
-  'dialog.backups.version': '备份 v{version}',
-  'dialog.backups.metadata': '备份详情',
-  'dialog.backups.versionUnknown': '备份版本未知',
-  'dialog.backups.generatedPayload': '含生成内容快照清单',
-  'dialog.backups.artifactPayload': '含登记对象快照清单',
-  'dialog.backups.attachmentPayload': '含上传附件实体快照清单',
-  'dialog.backups.attachmentMissing': '未声明上传附件实体快照，恢复时会检查必需清单',
-  'dialog.backups.attachmentReferences': '旧版上传附件仅有引用，未包含附件实体快照',
-  'dialog.backups.noPayload': '未声明文件快照；旧版恢复可能仅限会话日志',
-  'dialog.backups.payloadUnknown': '文件快照信息不可用',
-  'dialog.backups.payloadUnchecked': '以上为备份清单声明，尚未完整验证文件；恢复时会检查。',
   'backupFiles.title': '备份文件清单',
+  'backupFiles.details': '文件明细',
+  'backupFiles.open': '打开',
+  'backupFiles.opening': '打开中…',
+  'backupFiles.opened': '已打开',
+  'backupFiles.openLabel': '打开备份中的“{name}”',
+  'backupFiles.openTitle': '用主机默认应用直接打开此备份文件',
+  'backupFiles.directOpenHint': '直接打开备份文件，不生成预览副本；编辑保存会修改这份备份。',
+  'backupFiles.revealTitle': '在文件管理器中定位此备份副本',
+  'backupFiles.revealing': '定位中…',
+  'backupFiles.sourcePath': '原路径：',
+  'backupFiles.backupPath': '备份副本路径：',
+  'backupFiles.location': '备份目录：',
+  'backupFiles.included': '已收录',
+  'backupFiles.excluded': '未收录',
+  'backupFiles.sessionOnly': '仅含会话记录。',
+  'backupFiles.browseLoadFailed': '无法读取文件清单：{message}',
+  'backupFiles.browseUnavailable': '此备份缺少文件清单，无法确认包含哪些文件。',
   'backupFiles.loading': '读取文件清单…',
   'backupFiles.loadFailed': '无法读取清单：{message}。请重试后再确认。',
   'backupFiles.retry': '重试',
-  'backupFiles.unavailable': '旧备份无文件清单，无法判断关联文件；仍会删除备份及快照。',
+  'backupFiles.unavailable': '旧备份无文件清单，无法判断关联文件；仍会将整个备份文件夹移入系统废纸篓。',
   'backupFiles.partial': '缺少部分类别清单；相关项目显示为“无法判断”。',
-  'backupFiles.group.generated': '生成文件与文件夹',
-  'backupFiles.group.artifacts': '登记对象',
-  'backupFiles.group.attachments': '上传副本（不含原件）',
+  'backupFiles.group.generated': '生成文件',
+  'backupFiles.group.attachments': '上传文件',
+  'backupFiles.group.other': '其他文件',
+  'backupFiles.uploadHint': '仅 DSH 保存的副本，不含本机原件。',
   'backupFiles.kind.file': '文件',
   'backupFiles.kind.directory': '文件夹',
   'backupFiles.kind.artifact': '登记对象',
@@ -388,44 +380,51 @@ const zh = {
   'backupFiles.truncated': '共 {count} 项，仅显示前 {shown} 项。',
   'backupFiles.moreNames': '另有 {count} 个名称',
   'backupDeleteScope.legend': '是否同时清理原位置文件',
-  'backupDeleteScope.base': '固定操作：删除此备份及其中全部快照；这些归档副本不受下方勾选影响。',
+  'backupDeleteScope.count': '（{count} 项）',
+  'backupDeleteScope.removalNotice': '所选原位置文件清理可能永久删除文件，不进入此备份的废纸篓文件夹。先检查并完成所选清理，才将整个备份文件夹连同全部归档副本移入系统废纸篓；受保护保留、检查失败或删除失败时保留备份。',
+  'backupDeleteScope.base': '未勾选时直接将完整备份移入系统废纸篓；勾选后须先完成所选清理，才能移入。',
   'backupDeleteScope.attachmentsOption': '同时尝试清理上传附件副本',
-  'backupDeleteScope.attachmentsOptionDesc': '仅处理 DSH 保存的副本。活会话、其他会话或备份仍引用时保留；本机原件不动。',
+  'backupDeleteScope.attachmentsOptionDesc': '先尝试永久清理原存储位置的上传副本；会话引用、旧备份依赖或使用保护生效时保留副本及备份，本机上传原件不动。此备份的旧预览另行清理。',
   'backupDeleteScope.generatedOption': '同时尝试清理生成文件',
-  'backupDeleteScope.generatedOptionDesc': '涉及原位置的实际文件与登记对象；原会话仍存在、共享、已变化或安全状态未确认时保留。',
-  'backupDeleteScope.selection.session': '本次只删除此备份及快照，原位置文件保留。',
-  'backupDeleteScope.selection.generated': '本次删除此备份及快照，并尝试清理原位置生成内容。',
-  'backupDeleteScope.selection.attachments': '本次删除此备份及快照，并尝试清理上传附件副本。',
-  'backupDeleteScope.selection.all': '本次删除此备份及快照，并分别尝试清理原位置生成内容和上传附件副本。',
-  'backupDeleteScope.action.session': '删除此备份',
-  'backupDeleteScope.action.generated': '删除备份并尝试清理生成文件',
-  'backupDeleteScope.action.attachments': '删除备份并尝试清理附件副本',
-  'backupDeleteScope.action.all': '删除备份并尝试清理所选文件',
+  'backupDeleteScope.generatedOptionDesc': '先尝试永久清理原位置的生成文件与登记对象；原会话仍存在、共享、已变化或安全状态未确认时，文件和备份均保留。',
+  'backupDeleteScope.selection.session': '本次只将整个备份移入废纸篓，原位置文件保留。',
+  'backupDeleteScope.selection.generated': '先完成原位置生成内容的永久清理，再将完整备份移入废纸篓；清理未完成时保留备份。',
+  'backupDeleteScope.selection.attachments': '先完成上传附件副本的永久清理，再将完整备份移入废纸篓；清理未完成时保留备份。',
+  'backupDeleteScope.selection.all': '先完成原位置生成内容和上传附件副本的永久清理，再将完整备份移入废纸篓；清理未完成时保留备份。',
+  'backupDeleteScope.action.session': '移入废纸篓',
+  'backupDeleteScope.action.generated': '清理生成文件后移入废纸篓',
+  'backupDeleteScope.action.attachments': '清理附件副本后移入废纸篓',
+  'backupDeleteScope.action.all': '清理所选文件后移入废纸篓',
   'backupDeleteScope.session': '仅备份',
-  'backupDeleteScope.sessionDesc': '只删除备份及快照，不处理关联文件。',
+  'backupDeleteScope.sessionDesc': '只将整个备份移入废纸篓，原位置文件保留。',
   'backupDeleteScope.generated': '备份及生成内容',
-  'backupDeleteScope.generatedDesc': '另尝试清理生成文件和登记对象；被引用、已变更或不安全的会保留。',
+  'backupDeleteScope.generatedDesc': '先清理生成文件和登记对象；被引用、已变更或不安全的文件及备份均保留。',
   'backupDeleteScope.attachments': '备份及上传附件',
-  'backupDeleteScope.attachmentsDesc': '另尝试清理上传副本；不删原件，被引用副本会保留。',
+  'backupDeleteScope.attachmentsDesc': '先清理上传副本；不删原件，被引用副本及备份均保留。',
   'backupDeleteScope.all': '备份、上传附件及生成内容',
-  'backupDeleteScope.allDesc': '尝试清理生成内容和上传副本；被引用、已变更或不安全的会保留，不删原件。',
+  'backupDeleteScope.allDesc': '先清理生成内容和上传副本；被引用、已变更或不安全的文件及备份均保留，不删原件。',
   'dialog.backups.notRestorable': '缺少清单，无法恢复',
   'dialog.backups.inconsistent': '有 {count} 个文件在复制时仍在写入',
   'dialog.close': '关闭',
   'error.title': '操作失败',
   'error.dismiss': '知道了',
   'status.backupCreated': '已备份 {count} 个会话',
+  'status.backupWarning': '备份已完成，需注意：{message}',
+  'status.backingUpSessions': '正在备份会话：已完成 {done}/{total} 个…',
   'status.backupOneReused': '内容与已有备份一致，未重复备份',
   'status.backupUpdated': '已更新现有备份，未新增副本',
   'status.backupManyReused': '这 {count} 个会话都已有一致的备份，未重复写入',
-  'status.backupBeforeDelete': '已备份「{title}」',
-  'status.backupReusedDelete': '已有内容相同的备份，未重复备份「{title}」',
+  'status.backupBeforeDelete': '删除前已创建备份',
+  'status.batchDeleteBackups': '删除前已确认的备份中，新建 {created} 个，更新 {updated} 个，复用 {reused} 个。',
+  'status.stopWarning': '停止任务时发生错误，已复查并确认会话空闲。',
   'status.deleted': '已删除 {count} 个会话',
   'status.deletedWithSkipped': '已删除 {deleted} 个会话，{active} 个正在运行的已跳过',
   'status.activeSkipped': '{count} 个会话正在运行，未删除',
-  'status.batchDeleteProgress': '已删除 {deleted} 个；{active} 个运行中的会话已跳过；{pending} 个会话待清理；已清理 {files} 个文件或文件夹。',
-  'status.deleteWarning': '会话已删除，但后续检查或清理失败：{message}',
+  'status.batchDeleteProgress': '已删除 {deleted} 个会话；{active} 个运行中的会话已跳过。',
+  'status.deletingSessions': '正在自动备份并删除会话：已完成 {done}/{total} 个…',
+  'status.deleteWarning': '已删除的会话有以下提示：{message}',
   'status.restoreRefreshFailed': '会话已恢复，但备份列表刷新失败：{message}',
+  'status.restoreBackupRemoveFailed': '会话已恢复，但备份未能自动删除。',
   'status.restoreGenerated.restored': '已恢复生成项目、文件或文件夹：{count} 项。',
   'status.restoreGenerated.existing': '已存在且内容相同的生成项目、文件或文件夹：{count} 项。',
   'status.restoreArtifacts.restored': '已恢复登记对象：{count} 项。',
@@ -439,16 +438,23 @@ const zh = {
   'status.restoredUngroupedDone': '已恢复「{title}」，它显示在侧栏「未分组」分组下，本次备份已删除',
   'status.restoredDetached': '已恢复「{title}」的文件，但没能把它重新挂回工作区：{reason}',
   'status.backupRemoved': '已删除该备份',
+  'status.backupTrashed': '已将该备份移入系统废纸篓',
+  'status.backupTrashPath': '废纸篓中的备份目录：{path}',
+  'status.backupRetainedReason': '阻止原因：{message}',
   'status.artifactsCleaned': '已回收 {count} 项生成内容（{bytes}）。',
   'status.artifactsMissing': '{count} 项生成内容已不存在，不计入保留或回收。',
   'status.artifactsRetained': '保留 {count} 项生成内容；会话或备份引用、清理未授权或安全条件不满足时不会回收。',
+  'status.artifactsShared': '{count} 项生成内容因会话或备份仍引用而保留，未删除。文件及引用会话编号：{message}。',
+  'status.artifactsInput': '{count} 项生成内容仍被用作用户输入，已保留，未删除。文件及引用会话编号：{message}。',
   'status.artifactsFailed': '{count} 项生成内容检查或回收失败，清理结果未确认。原因：{message}。',
   'status.backupCleanupSkipped.persistence': '仍检测到原会话记录，未执行额外文件或缓存清理。',
   'status.backupCleanupSkipped.memory': '仍检测到内存中的会话对象，未执行额外文件或缓存清理。',
   'status.backupCleanupSkipped.directory': '仍检测到原会话日志目录，未执行额外文件或缓存清理。',
   'status.backupCleanupSkipped.backup': '仍有其他备份，未执行额外文件或缓存清理。',
-  'status.backupCleanupWarning': '备份已删除，但后续清理检查或操作失败：{message}',
-  'status.backupRemoveRefreshFailed': '备份已删除，但备份列表刷新失败：{message}',
+  'status.backupCleanupWarning': '后续清理检查或操作失败：{message}',
+  'status.backupRemoveRefreshFailed': '备份已移出备份库，但备份列表刷新失败：{message}',
+  'error.backupRemoveUnconfirmed': '备份处理结果未确认：{message}。请先在操作记录中核对状态，再决定是否重试。',
+  'error.backupRetained': '会话备份仍保留在原位置，未移入废纸篓：{message}。请处理原因并重新确认后再试。',
   'error.requestFailed': '请求失败：{message}',
   'error.restoreExists': '无法恢复：该会话已经在列表里了（可能已恢复过，或删除没有完成）。需要的话请先彻底删除它，再恢复这份备份。',
   'error.restoreDeleting': '该会话正在删除，请等待删除完成后再恢复备份。',
@@ -457,7 +463,7 @@ const zh = {
   'menu.deleteOne': '彻底删除…',
   'deleteOne.title': '删除此会话？',
   'deleteOne.stopTitle': '停止并删除此会话？',
-  'deleteOne.desc': '将删除“{title}”的会话记录。删除前自动备份，可在「备份」中恢复。',
+  'deleteOne.desc': '先自动备份，再删除“{title}”的会话记录；上传副本和生成文件保留，可在备份管理选择清理。',
   'deleteOne.activity': '删除前将停止的工作',
   'deleteOne.action': '删除',
   'deleteOne.stopAction': '停止并删除',
@@ -470,19 +476,15 @@ const en = {
   'footer.select': 'Select',
   'footer.exit': 'Exit select',
   'footer.backups': 'Backups',
-  'footer.cleanup': 'Cleanup settings',
-  'cleanup.viewFiles': 'File details',
-  'cleanup.viewSettings': 'Cleanup settings',
-  'cleanup.viewLabel': 'Choose file details or cleanup settings',
+  'cleanup.manageFiles': 'Associated file management',
+  'cleanup.manageFilesHint': 'View files currently associated with all sessions, with actions to open, select, and clean up.',
   'cleanup.rules': 'Scope and protection rules',
   'cleanup.filesScopeShort': 'Safe, backed-up generated source files can be cleaned up; backup copies remain restorable. Recorded size is not reclaimable space.',
   'cleanup.sessionId': 'Session ID: {id}',
-  'cleanup.artifactHint': 'This setting only controls pending cleanup retries; it does not control session or backup deletion. Choose each deletion scope in its own confirmation. Deleting a source file keeps its backup copy for session restoration; deleting that backup removes its copy. Older backups without file copies still protect the source.',
-  'cleanup.attachmentHint': 'Only unreferenced uploaded copies are reclaimed; originals are unaffected.',
   'cleanup.filesTitle': 'Files by session',
-  'cleanup.fileDiagnostics': 'Inspection details (technical reason)',
+  'cleanup.fileDiagnostics': 'View reason',
   'cleanup.filesMore': 'Show more ({count} remaining)',
-  'cleanup.filesScope': 'Lists registered temporary artifacts, queued upload copies, and delivered files from session or backup deliverables/presented records. Backed-up generated source files that pass safety checks can be selected for deletion; unbacked, changed, or unsafe generated sources remain read-only. Deleting a source file keeps its backup copy for session restoration; deleting that backup removes its copy. The workspace and historical orphans are not scanned; without delivery records, all shell-generated files cannot be enumerated. Sizes are recorded sizes, not reclaimable space; shared uploads may appear in multiple sessions. Files and current references are checked only when a session is expanded.',
+  'cleanup.filesScope': 'Lists registered temporary artifacts, queued upload copies, and delivered files from session or backup deliverables/presented records. Backed-up generated source files that pass safety checks can be selected for deletion; unbacked, changed, or unsafe generated sources remain read-only. Deleting a source file keeps its backup copy for session restoration; manually deleting that backup moves these copies to the macOS system Trash with the entire folder. The workspace and historical orphans are not scanned; without delivery records, all shell-generated files cannot be enumerated. Sizes are recorded sizes, not reclaimable space; shared uploads may appear in multiple sessions. Files and current references are checked only when a session is expanded.',
   'cleanup.filesEmpty': 'No registered files, queued upload copies, or recorded delivered files. Other files may still exist on disk.',
   'cleanup.filesLoading': 'Loading file inventory…',
   'cleanup.filesChecking': 'Checking this session’s files, contents, and references…',
@@ -502,7 +504,7 @@ const en = {
   'cleanup.fileKind.file': 'Uploaded file copy',
   'cleanup.fileStatus.registered': 'Registered, not queued for cleanup',
   'cleanup.fileStatus.pending': 'Cleanup candidate; checked again on retry',
-  'cleanup.fileStatus.referenced': 'Referenced by a session or backup; retained',
+  'cleanup.fileStatus.referenced': 'Referenced by a session or a backup without independent contents; retained',
   'cleanup.fileStatus.deferred': 'Used during this Host run; deferred',
   'cleanup.fileStatus.restart-required': 'Observer started late; restart Host first',
   'cleanup.fileStatus.unverified': 'Cleanup conditions not confirmed; retained',
@@ -520,24 +522,11 @@ const en = {
   'cleanup.openCopy': 'Copy full path',
   'cleanup.openBusy': 'Working…',
   'cleanup.opened': 'Handed to the Host application.',
-  'cleanup.revealed': 'Requested reveal in the Host file manager.',
+  'cleanup.revealed': 'Located.',
   'cleanup.copied': 'Full path copied.',
   'cleanup.copyFailed': 'Copy failed. Select the path to copy it manually.',
   'cleanup.openError': 'Action failed: {message}',
   'cleanup.filesError': 'Inventory could not be read: {message}',
-  'cleanup.title': 'Session file cleanup',
-  'cleanup.description': 'These settings only control pending cleanup retries; they do not control session or backup deletion. Choose each deletion scope in its own confirmation. Generated content includes completely backed-up delivered files, files with verified native creation records and their owned empty folders, and registered temporary files. The whole workspace is not scanned. Deleting a source file keeps its backup copy for session restoration; deleting that backup removes its copy. Unbacked, shared, changed, or safety/ownership-unverified content is retained. Pre-existing folders, workspace content without ownership evidence, and upload originals are unaffected.',
-  'cleanup.enabled': 'Reclaim evidenced generated content and registered temporary files on cleanup retries',
-  'cleanup.attachmentsEnabled': 'Reclaim uploaded image and file copies on cleanup retries',
-  'cleanup.attachmentsDescription': 'Only registered upload copies are reclaimed; originals are unaffected and historical orphan files are not scanned. This setting only controls pending cleanup retries; it does not control session or backup deletion. Choose each deletion scope in its own confirmation. Copies still referenced by backups or other sessions remain. Copies used or processed during this Host run are deferred until the Host fully restarts. If the observer started too late, retrying alone will not help; update the plugin and restart the Host.',
-  'cleanup.loading': 'Loading settings…',
-  'cleanup.saving': 'Saving…',
-  'cleanup.default': 'Both settings are off by default and saved independently. They only control pending cleanup retries. Session and backup deletion scopes are selected in their own confirmations.',
-  'cleanup.readOnly': 'This profile cannot save configuration here. Set cleanupOnDelete and cleanupAttachmentsOnDelete separately in the plugin configuration.',
-  'cleanup.pending': '{count} sessions have temporary files awaiting a cleanup retry.',
-  'cleanup.pendingErrors': '{count} temporary-file cleanup ledgers could not be read:',
-  'cleanup.attachmentPending': '{count} sessions have uploaded file copies awaiting a cleanup retry.',
-  'cleanup.attachmentPendingErrors': '{count} upload candidate inventories could not be read:',
   'cleanup.pendingError': '{sessionId}: {reason}',
   'cleanup.selectFile': 'Select this file',
   'cleanup.selectSession': 'Select all loaded cleanable files in this session',
@@ -546,7 +535,7 @@ const en = {
   'cleanup.clearSelection': 'Clear selection',
   'cleanup.removeAll': 'Delete all cleanable files',
   'cleanup.removePreviewTitle': 'Confirm file deletion',
-  'cleanup.removePreviewDescription': 'The Host froze this deletion preview. Confirm to remove source files that pass its safety checks. Deleting a source file keeps its backup copy for session restoration; deleting that backup removes its copy.',
+  'cleanup.removePreviewDescription': 'The Host froze this deletion preview. Confirm to attempt cleanup of the listed sources and backup previews associated with selected upload copies. Retention and failures are reported separately. Deleting a source file keeps its backup copy for session restoration; manually deleting that backup moves these copies to the macOS system Trash with the entire folder.',
   'cleanup.removePreviewScopeSelected': 'Scope: selected files',
   'cleanup.removePreviewScopeAll': 'Scope: all cleanable source files, including unexpanded sessions and excluding read-only files and backup copies',
   'cleanup.removePreviewFiles': '{count} files in this preview ({bytes}).',
@@ -554,28 +543,24 @@ const en = {
   'cleanup.removeWarning': 'The listed source files will be removed from their current locations. Referenced, protected, changed, or failed-check files remain and are listed in the result. Upload originals are unaffected.',
   'cleanup.removeAcknowledge': 'I have checked this list and confirm deletion of the listed source files.',
   'cleanup.removeCancel': 'Cancel',
-  'cleanup.removeConfirm': 'Permanently delete',
+  'cleanup.removeConfirm': 'Delete',
   'cleanup.removeBusy': 'Deleting; keep this window open…',
   'cleanup.removeError': 'Preview or confirmation failed: {message}',
   'cleanup.removeResult': 'Deletion result',
   'cleanup.removeResultRemoved': 'Removed {count} files ({bytes}).',
   'cleanup.removeResultRetained': '{count} items retained or not confirmed removed; see their status and reasons.',
+  'cleanup.removeResultMissing': '{count} source files are already missing; not counted as retained or reclaimed.',
   'cleanup.removeResultFailed': '{count} removal or ledger updates failed; check the reasons below.',
   'cleanup.removeResultFailure': '{id}: {reason}',
-  'cleanup.removeResultRetry': 'Fix the cause, then reopen file details and preview again.',
+  'cleanup.removeResultRetry': 'Fix the cause and preview again in Associated file management.',
   'cleanup.removeResultEmpty': 'No files were removed; retained and failed items are listed above.',
-  'cleanup.retry': 'Retry pending cleanup',
-  'cleanup.saved': 'Saved',
-  'cleanup.none': 'There are no files awaiting cleanup.',
-  'cleanup.done': 'Retry complete: reclaimed {count} files or folders. See below for anything retained.',
-  'cleanup.partial': 'Some file cleanup failed. Files that could not be verified as safe were kept. Reason: {message}. Fix the cause and retry.',
-  'status.deletedCleanupPending': 'Sessions deleted; some file cleanup failed. Review and retry under “File cleanup”.',
-  'status.deletedOneCleaned': 'Deleted “{title}” and cleaned up {count} files or folders',
-  'status.deletedManyCleaned': 'Deleted {count} sessions and cleaned up {files} files or folders',
   'status.attachmentsCleaned': 'Reclaimed {count} uploaded file copies ({bytes}).',
   'status.attachmentsMissing': '{count} uploaded copies are already missing; not counted as retained or reclaimed.',
-  'status.deleteCleanupChanged': 'Session {sessionId} was deleted. Its file list or state changed during execution; all additional cleanup was skipped and retained totals are unverified. Reason: {message}',
-  'status.attachmentsRetained': '{count} uploaded copies were not reclaimed because backups or other sessions may still reference them. Originals are unaffected. This is normal retention, not a cleanup failure.',
+  'status.attachmentsRetained': 'Kept {count} upload copies because session references, legacy-backup dependencies, or use protection still apply. Originals are unaffected. This is normal retention, not a cleanup failure.',
+  'status.previewsCleaned': 'Also removed {count} backup preview copies ({bytes}).',
+  'status.previewsRetained': 'Kept {count} backup preview copies for review.',
+  'status.previewsUnknown': 'The number of some remaining backup previews is unconfirmed; review the check results.',
+  'status.previewsFailed': 'Backup preview cleanup is incomplete for {count} items: {message}.',
   'status.attachmentsDeferred': '{count} copies were deferred because they were processed or used during this Host run. The files were kept; retry after the Host fully exits and restarts.',
   'status.attachmentsRestartRequired': '{count} copies were deferred because the observer started after the Web service. The files were kept; retrying alone will not help. Update the plugin and fully restart the Host first.',
   'status.attachmentsFailed': 'Verification or reclamation failed for {count} uploaded-copy items; cleanup is unconfirmed. Reason: {message}. Fix the cause and retry.',
@@ -588,68 +573,18 @@ const en = {
   'menu.deselect': 'Remove from selection',
   'menu.backup': 'Back up now',
   'dialog.delete.title': 'Delete the selected sessions?',
-  'dialog.delete.description': 'Delete {count} selected sessions, skipping running ones. A backup is saved first; restore from Backups.',
-  'deleteScope.legend': 'Also clean up (optional)',
-  'deleteScope.count': ' ({count} items)',
-  'deleteScope.unknown': ' (unverified)',
-  'deleteScope.attachmentsOption': 'Clean up uploaded copies',
-  'deleteScope.attachmentsOptionDesc': 'Original uploads stay. Referenced copies are kept.',
-  'deleteScope.generatedOption': 'Clean up generated files',
-  'deleteScope.generatedOptionDesc': 'Shared, changed or unverified files are kept.',
-  'deleteScope.action.session': 'Delete session',
-  'deleteScope.action.generated': 'Delete session and clean up files',
-  'deleteScope.action.attachments': 'Delete session and clean up copies',
-  'deleteScope.action.all': 'Delete session and clean up files',
-  'deleteScope.action.files': 'Delete session and clean up {count} items',
-  'deleteScope.stopPrefix': 'Stop work, then ',
-  'deleteScope.batchAction': 'Delete {count} sessions',
-  'deleteScope.batchFilesAction': 'Delete {count} sessions and clean up {files} items',
-  'deleteImpact.title': 'Associated files',
-  'deleteImpact.partial': 'File checks are incomplete. You can delete the session only.',
-  'deleteImpact.reason.verify-at-execution': 'Clean up only after backup and verification.',
-  'deleteImpact.reason.generated-directory': 'Remove only empty folders created by this session.',
-  'deleteImpact.reason.final-backup-reference': 'Kept: the recovery backup still references this copy.',
-  'deleteImpact.reason.upload-reference-checks': 'Reference and usage checks still apply.',
-  'deleteImpact.reason.user-input': 'Original user file; kept.',
-  'deleteImpact.reason.outside-owned-workspace': 'Outside this session’s cleanup scope; kept.',
-  'deleteImpact.reason.read-only-source': 'Read-only file; kept.',
-  'deleteImpact.reason.original-missing': 'The original file is already missing.',
-  'deleteImpact.reason.source-unverified': 'Unverified file; kept.',
-  'deleteImpact.reason.upload-unverified': 'Attachment checks are incomplete; kept.',
-  'deleteImpact.loading': 'Checking associated files…',
-  'deleteImpact.notLoaded': 'Files have not been checked. You can delete the session only.',
-  'deleteImpact.retry': 'Check again',
-  'deleteImpact.changed': 'The file preview changed or expired. Check again before confirming.',
-  'deleteImpact.batchChanged': 'The preview changed; batch deletion paused. Check the remaining sessions again.',
-  'deleteImpact.files': 'View files ({count})',
-  'deleteImpact.more': 'Show more ({count} remaining)',
-  'deleteImpact.source.attachments': 'Uploaded attachment copy',
-  'deleteImpact.source.artifacts': 'Registered generated object',
-  'deleteImpact.source.delivered': 'Generated workspace file',
-  'deleteImpact.source.generated': 'Session-created file or empty directory',
-  'deleteImpact.source.unknown': 'Unverified origin',
-  'deleteImpact.decision.candidate': 'Clean up after verification',
-  'deleteImpact.decision.retained': 'Kept in this operation',
-  'deleteImpact.decision.unselected': 'Kept (not selected)',
-  'deleteImpact.decision.missing': 'Already missing',
-  'deleteImpact.decision.unknown': 'Unverified; kept',
-  'deleteImpact.blocked': 'Selected files could not be verified. Uncheck them or check again.',
-  'deleteImpact.backupRemoval': 'This backup and all embedded snapshots will be removed. Original-location files are considered only under the selected scope; removing snapshots does not prove original files were reclaimed.',
+  'dialog.delete.description': 'Save a backup, then delete {count} selected sessions, skipping running ones. Uploaded copies and generated files are kept; choose cleanup in Backups.',
   'deleteScope.session': 'Session only',
-  'deleteScope.sessionDesc': 'Generated files and uploaded copies are not included.',
   'deleteScope.generated': 'Session and generated content',
-  'deleteScope.generatedDesc': 'Generated content means only files, folders, or projects verifiably owned by this session. Shared, changed, or ownership-unverified items are retained with a reason.',
   'deleteScope.attachments': 'Session and uploaded attachments',
-  'deleteScope.attachmentsDesc': 'Keeps generated projects, files, and folders. Only DSH-stored copies of uploaded attachments are included, not your original local uploads. Backup-referenced copies are retained until the last referring backup is removed, with later cleanup controlled by the cleanup setting.',
   'deleteScope.all': 'Session, uploaded attachments, and generated content',
-  'deleteScope.allDesc': 'Also includes DSH-stored copies of uploaded attachments, not your original local uploads. Backup-referenced copies are retained until the last referring backup is removed, with later cleanup controlled by the cleanup setting. Generated content means only files, folders, or projects verifiably owned by this session; shared, changed, or unsafe/unverified items are retained with a reason.',
-  'dialog.delete.confirm': 'Delete',
+  'dialog.delete.confirm': 'Delete {count} sessions',
   'dialog.delete.cancel': 'Cancel',
   'dialog.backups.title': 'Session backups',
+  'dialog.backups.sharedConfirmation': 'Shared files listed below will be kept. Other eligible original files and this backup will be moved to Trash. Continue?',
   'dialog.backups.viewBackups': 'Backup history',
-  'dialog.backups.viewLabel': 'Choose backup history, file details, or operation history',
+  'dialog.backups.viewLabel': 'Choose backup history or operation history',
   'dialog.backups.viewOperations': 'Operation history',
-  'dialog.backups.keepBackup': 'Keep this backup after restoring',
   'dialog.backups.verify': 'Verify backup',
   'dialog.backups.verifying': 'Verifying…',
   'dialog.backups.select': 'Select “{title}”',
@@ -657,30 +592,34 @@ const en = {
   'dialog.backups.selected': '{count} backups selected',
   'dialog.backups.clearSelection': 'Clear selection',
   'dialog.backups.removeSelected': 'Delete selected',
-  'dialog.backups.batchRemoveTitle': 'Delete {count} selected backups?',
-  'dialog.backups.batchRemoveConfirm': 'Delete {count} backups',
+  'dialog.backups.batchRemoveTitle': 'Move {count} selected backups to Trash?',
+  'dialog.backups.batchRemoveConfirm': 'Move {count} backups to Trash',
   'dialog.backups.batchProgress.prepare': 'Reading lists {done}/{total}…',
-  'dialog.backups.batchProgress.remove': 'Deleting backups {done}/{total}…',
+  'dialog.backups.batchProgress.remove': 'Checking selected cleanup and processing {total} backups…',
   'dialog.backups.selectionChanged': 'The backup list changed. Select backups again.',
-  'dialog.backups.batchResult.remove': 'Deletion complete: {succeeded} succeeded, {failed} failed',
+  'dialog.backups.batchResult.remove': 'Backup processing finished: {succeeded} succeeded, {failed} incomplete',
+  'dialog.backups.batchResult.unconfirmed': '{unknown} results unconfirmed. Check operation history.',
   'dialog.backups.batchResult.prepare': 'List read complete: {succeeded} ready, {failed} unreadable',
   'dialog.backups.batchResult.details': 'View individual results ({count})',
   'dialog.backups.batchResult.removed': 'Deleted',
+  'dialog.backups.batchResult.unknown': 'Result unconfirmed. Check operation history',
   'dialog.backups.batchResult.failed': 'Failed: {message}',
+  'dialog.backups.batchResult.followUpFailed': 'Follow-up step failed: {message}',
   'dialog.backups.removalDetails': 'View associated files',
   'dialog.backups.healthScan': 'Scan backup library',
   'dialog.backups.healthScanning': 'Scanning and verifying backups…',
   'dialog.backups.healthAnnounced': 'Scan complete: {status}, {count} backups checked',
-  'dialog.backups.healthNote': 'Read-only verification of all backups; large libraries may take time.',
+  'dialog.backups.healthNote': 'Read-only verification of backed-up contents; large libraries may take time.',
   'dialog.backups.healthStatus.empty': 'Backup library is empty',
-  'dialog.backups.healthStatus.healthy': 'All backups passed verification',
-  'dialog.backups.healthStatus.limited': 'Scan completed with items that could not be fully verified',
+  'dialog.backups.healthStatus.healthy': 'All backed-up contents passed verification',
+  'dialog.backups.healthStatus.limited': 'Some contents were not backed up or could not be verified',
   'dialog.backups.healthStatus.invalid': 'Damaged or unsafe entries found',
   'dialog.backups.healthStatus.unavailable': 'Backup library is unavailable',
   'dialog.backups.healthRoot.present': 'Backup directory is readable',
   'dialog.backups.healthRoot.absent': 'Backup directory does not exist yet',
+  'dialog.backups.healthRoot.unavailable': 'Backup directory could not be read. Check the scan details for the cause.',
   'dialog.backups.healthStat.discovered': 'Backups',
-  'dialog.backups.healthStat.healthy': 'Passed',
+  'dialog.backups.healthStat.healthy': 'Backed-up contents passed',
   'dialog.backups.healthStat.limited': 'Limited',
   'dialog.backups.healthStat.invalid': 'Invalid',
   'dialog.backups.healthStat.unreadable': 'Unreadable',
@@ -690,10 +629,15 @@ const en = {
   'dialog.backups.healthBackup': '{path} · {status}',
   'dialog.backups.healthIssue': '{path} · {kind}: {reason}',
   'dialog.backups.healthMore': '{count} additional findings are not expanded.',
-  'verification.healthy': 'Verification passed',
+  'verification.healthy': 'Backed-up contents passed verification',
   'verification.invalid': 'Verification failed',
-  'verification.limited': 'Only partially verifiable',
+  'verification.limited': 'Some contents were not backed up or could not be verified',
+  'verification.absent': 'Not included',
   'verification.unverified': 'Not verified',
+  'verification.check.healthy': 'Verified',
+  'verification.check.limited': 'Some contents were not backed up',
+  'verification.count': '{count} items',
+  'verification.skipped': '{count} items not backed up',
   'verification.legacy': 'This legacy backup does not include this manifest',
   'verification.summary': '{status} · {time}',
   'verification.details': 'View verification details ({count})',
@@ -703,8 +647,12 @@ const en = {
   'verification.part.artifacts': 'Registered objects',
   'verification.part.attachments': 'Uploaded attachment copies',
   'operations.loading': 'Loading operation history…',
+  'operations.moreLoading': 'Loading more records…',
+  'operations.moreError': 'Could not load more records: {message}',
+  'operations.moreRetry': 'Retry loading more records',
   'operations.empty': 'No readable operation records yet.',
   'operations.refresh': 'Refresh operation history',
+  'operations.more': 'Load more records',
   'operations.error': 'Could not load operation history: {message}',
   'operations.recordError': 'An operation record could not be read: {message}',
   'operations.kind.create': 'Back up session',
@@ -726,6 +674,9 @@ const en = {
   'operations.actionError': 'Check or retry failed: {message}',
   'operations.failureId': 'Check this operation in the backup window’s operation history. Operation ID: {id}',
   'operations.recordingWarning': 'The operation completed, but its record could not be saved: {message}. Operation ID: {id}',
+  'operations.backupPath': 'Original backup path:',
+  'operations.trashPath': 'Trash path confirmed at the time:',
+  'operations.trashReceiptHint': 'This receipt confirms the move when the operation completed. Current existence and recoverability at this path have not been checked.',
   'operations.stage.backup-capturing': 'Reading and copying backup contents',
   'operations.stage.backup-reused': 'Reused an identical backup',
   'operations.stage.backup-publishing': 'Preparing to save the new backup',
@@ -737,6 +688,9 @@ const en = {
   'operations.stage.delete-removing-log': 'Removing the session log',
   'operations.stage.delete-log-removed': 'Session log removed',
   'operations.stage.delete-caches-complete': 'Follow-up cache checks finished',
+  'operations.stage.remove-source-cleanup-starting': 'Checking associated files',
+  'operations.stage.remove-generated-cleanup-complete': 'Generated-file checks finished',
+  'operations.stage.remove-source-cleanup-complete': 'Associated-file checks finished',
   'operations.stage.restore-validated': 'Backup contents checked',
   'operations.stage.restore-files-starting': 'Starting file restoration',
   'operations.stage.restore-log-created': 'Restore directory created',
@@ -746,37 +700,42 @@ const en = {
   'operations.stage.remove-backup-complete': 'Backup removed',
   'operations.authorization': 'Authorized scope: {details}',
   'operations.stopActivity': 'stop session activity',
-  'operations.keepBackup': 'keep backup after restore',
-  'operations.consumeBackup': 'remove backup after restore',
   'dialog.backups.empty': 'No backups yet. Deleting a session backs it up first; you can also select sessions and press “Back up selected”.',
   'dialog.backups.loading': 'Loading backups…',
   'dialog.backups.restore': 'Restore',
   'dialog.backups.remove': 'Delete backup',
-  'dialog.backups.removeConfirm': 'Confirm delete',
-  'dialog.backups.removeTitle': 'Delete backup “{title}”?',
-  'dialog.backups.removeDescription': 'Permanently deletes the backup and its snapshots.',
-  'dialog.backups.removing': 'Deleting backup…',
+  'dialog.backups.removeConfirm': 'Move to Trash',
+  'dialog.backups.removeTitle': 'Move backup “{title}” to Trash?',
+  'dialog.backups.removeDescription': 'Without file cleanup selected, moves each entire backup folder and all archived contents directly to the system Trash on the macOS host running DSH. With cleanup selected, checks and completes it first; protected files, failed checks, or failed deletions keep the backup at its original location. Emptying Trash may make recovery impossible. Other systems are not supported yet.',
+  'dialog.backups.removing': 'Checking selected cleanup and processing backup…',
   'dialog.backups.restoring': 'Restoring…',
-  'dialog.backups.version': 'Backup v{version}',
-  'dialog.backups.metadata': 'Backup details',
-  'dialog.backups.versionUnknown': 'Backup version unknown',
-  'dialog.backups.generatedPayload': 'Generated-content snapshots declared',
-  'dialog.backups.artifactPayload': 'Registered-file snapshots declared',
-  'dialog.backups.attachmentPayload': 'Upload attachment snapshots declared',
-  'dialog.backups.attachmentMissing': 'Upload attachment snapshots not declared; required manifests are checked during restore',
-  'dialog.backups.attachmentReferences': 'Legacy uploads are references only; attachment snapshots were not included',
-  'dialog.backups.noPayload': 'No file snapshots declared; legacy restoration may be limited to the session log',
-  'dialog.backups.payloadUnknown': 'File snapshot information unavailable',
-  'dialog.backups.payloadUnchecked': 'These are manifest declarations, not full file validation. Files are checked during restore.',
   'backupFiles.title': 'Backup file list',
+  'backupFiles.details': 'File details',
+  'backupFiles.open': 'Open',
+  'backupFiles.opening': 'Opening…',
+  'backupFiles.opened': 'Opened',
+  'backupFiles.openLabel': 'Open “{name}” from this backup',
+  'backupFiles.openTitle': 'Open this archived file directly with the host’s default application',
+  'backupFiles.directOpenHint': 'Opens the archived file directly without a preview copy. Saving edits changes this backup.',
+  'backupFiles.revealTitle': 'Show this archived backup copy in the file manager',
+  'backupFiles.revealing': 'Locating…',
+  'backupFiles.sourcePath': 'Original path:',
+  'backupFiles.backupPath': 'Backup copy path:',
+  'backupFiles.location': 'Backup directory:',
+  'backupFiles.included': 'Included',
+  'backupFiles.excluded': 'Not included',
+  'backupFiles.sessionOnly': 'Contains session records only.',
+  'backupFiles.browseLoadFailed': 'Could not read the file list: {message}',
+  'backupFiles.browseUnavailable': 'This backup has no file list; its file contents are unknown.',
   'backupFiles.loading': 'Loading file list…',
   'backupFiles.loadFailed': 'Could not read the list: {message}. Retry before confirming.',
   'backupFiles.retry': 'Retry',
-  'backupFiles.unavailable': 'This older backup has no file list, so associated files are unknown. The backup and snapshots will still be deleted.',
+  'backupFiles.unavailable': 'This older backup has no file list, so associated files are unknown. The entire backup folder will still move to the system Trash.',
   'backupFiles.partial': 'Some category lists are missing; affected items are marked “unknown”.',
-  'backupFiles.group.generated': 'Generated files and folders',
-  'backupFiles.group.artifacts': 'Registered objects',
-  'backupFiles.group.attachments': 'Upload copies (not originals)',
+  'backupFiles.group.generated': 'Generated files',
+  'backupFiles.group.attachments': 'Uploaded files',
+  'backupFiles.group.other': 'Other files',
+  'backupFiles.uploadHint': 'DSH-managed copies only; local originals are excluded.',
   'backupFiles.kind.file': 'File',
   'backupFiles.kind.directory': 'Folder',
   'backupFiles.kind.artifact': 'Registered object',
@@ -791,44 +750,51 @@ const en = {
   'backupFiles.truncated': '{count} items total; showing {shown}.',
   'backupFiles.moreNames': '{count} more names',
   'backupDeleteScope.legend': 'Also clean up original-location files',
-  'backupDeleteScope.base': 'Always remove this backup and all embedded snapshots, regardless of the optional choices below.',
+  'backupDeleteScope.count': ' ({count} items)',
+  'backupDeleteScope.removalNotice': 'Selected original-location files may be permanently deleted; they do not enter this backup’s Trash folder. Check and complete the selected cleanup first, then move the entire backup folder to the system Trash with every archived copy inside. Protected files, failed checks, or failed deletions keep the backup.',
+  'backupDeleteScope.base': 'With no cleanup selected, move the complete backup directly to the system Trash. Selected cleanup must finish before the move.',
   'backupDeleteScope.attachmentsOption': 'Also attempt cleanup of uploaded attachment copies',
-  'backupDeleteScope.attachmentsOptionDesc': 'Only DSH-managed copies are considered. Keep copies referenced by a live session or another backup; local originals stay untouched.',
+  'backupDeleteScope.attachmentsOptionDesc': 'First attempt permanent cleanup of upload copies at their original storage locations. Session references, legacy-backup dependencies, and active use keep both copies and the backup; local upload originals stay. Legacy previews are cleaned separately.',
   'backupDeleteScope.generatedOption': 'Also attempt cleanup of generated files',
-  'backupDeleteScope.generatedOptionDesc': 'Includes actual original-location files and registered objects. Keep files when the session is live, references remain, contents changed, or safety is unverified.',
-  'backupDeleteScope.selection.session': 'Remove only this backup and its snapshots; keep original-location files.',
-  'backupDeleteScope.selection.generated': 'Remove this backup and its snapshots, and attempt cleanup of original-location generated contents.',
-  'backupDeleteScope.selection.attachments': 'Remove this backup and its snapshots, and attempt cleanup of uploaded attachment copies.',
-  'backupDeleteScope.selection.all': 'Remove this backup and its snapshots, and separately attempt cleanup of generated contents and uploaded copies.',
-  'backupDeleteScope.action.session': 'Delete this backup',
-  'backupDeleteScope.action.generated': 'Delete backup and attempt generated-file cleanup',
-  'backupDeleteScope.action.attachments': 'Delete backup and attempt uploaded-copy cleanup',
-  'backupDeleteScope.action.all': 'Delete backup and attempt selected-file cleanup',
+  'backupDeleteScope.generatedOptionDesc': 'First attempt permanent cleanup of original-location generated files and registered objects. Keep files and the backup when the session is live, references remain, contents changed, or safety is unverified.',
+  'backupDeleteScope.selection.session': 'Move only the entire backup to Trash; keep original-location files.',
+  'backupDeleteScope.selection.generated': 'Complete permanent cleanup of original-location generated contents first, then move the complete backup to Trash. Incomplete cleanup keeps the backup.',
+  'backupDeleteScope.selection.attachments': 'Complete permanent cleanup of uploaded attachment copies first, then move the complete backup to Trash. Incomplete cleanup keeps the backup.',
+  'backupDeleteScope.selection.all': 'Complete permanent cleanup of original-location generated contents and uploaded copies first, then move the complete backup to Trash. Incomplete cleanup keeps the backup.',
+  'backupDeleteScope.action.session': 'Move to Trash',
+  'backupDeleteScope.action.generated': 'Clean generated files, then move to Trash',
+  'backupDeleteScope.action.attachments': 'Clean uploaded copies, then move to Trash',
+  'backupDeleteScope.action.all': 'Clean selected files, then move to Trash',
   'backupDeleteScope.session': 'Backup only',
-  'backupDeleteScope.sessionDesc': 'Deletes only the backup and snapshots; associated files are untouched.',
+  'backupDeleteScope.sessionDesc': 'Moves only the entire backup to Trash; original-location files stay.',
   'backupDeleteScope.generated': 'Backup and generated content',
-  'backupDeleteScope.generatedDesc': 'Also attempts generated files and registered objects; referenced, changed, or unsafe items remain.',
+  'backupDeleteScope.generatedDesc': 'Clean generated files and registered objects first; referenced, changed, or unsafe items and the backup remain.',
   'backupDeleteScope.attachments': 'Backup and uploaded attachments',
-  'backupDeleteScope.attachmentsDesc': 'Also attempts upload copies; originals stay untouched and referenced copies remain.',
+  'backupDeleteScope.attachmentsDesc': 'Clean upload copies first; originals stay untouched, and referenced copies and the backup remain.',
   'backupDeleteScope.all': 'Backup, uploads, and generated content',
-  'backupDeleteScope.allDesc': 'Attempts generated content and upload copies; referenced, changed, or unsafe items remain. Originals stay untouched.',
+  'backupDeleteScope.allDesc': 'Clean generated content and upload copies first; referenced, changed, or unsafe items and the backup remain. Originals stay untouched.',
   'dialog.backups.notRestorable': 'Manifest missing; cannot restore',
   'dialog.backups.inconsistent': '{count} files were still being written during the copy',
   'dialog.close': 'Close',
   'error.title': 'Operation failed',
   'error.dismiss': 'Dismiss',
   'status.backupCreated': 'Backed up {count} sessions',
+  'status.backupWarning': 'Backup completed with warnings: {message}',
+  'status.backingUpSessions': 'Backing up sessions: {done}/{total} completed…',
   'status.backupOneReused': 'Already backed up identically; nothing new was written',
   'status.backupUpdated': 'Updated the existing backup without adding another copy',
   'status.backupManyReused': 'All {count} sessions already have identical backups; nothing new was written',
-  'status.backupBeforeDelete': 'Backed up “{title}”',
-  'status.backupReusedDelete': 'An identical backup already existed; “{title}” was not copied again',
+  'status.backupBeforeDelete': 'Created a backup before deletion',
+  'status.batchDeleteBackups': 'Confirmed backups before deletion: {created} created, {updated} updated, {reused} reused.',
+  'status.stopWarning': 'The stop service reported an error. A follow-up check confirmed the session was idle.',
   'status.deleted': 'Deleted {count} sessions',
   'status.deletedWithSkipped': 'Deleted {deleted} sessions; skipped {active} still running',
   'status.activeSkipped': '{count} sessions are running and were not deleted',
-  'status.batchDeleteProgress': 'Deleted {deleted}; skipped {active} running sessions; {pending} sessions need cleanup; cleaned {files} files or folders.',
-  'status.deleteWarning': 'The session was deleted, but a follow-up check or cleanup failed: {message}',
+  'status.batchDeleteProgress': 'Deleted {deleted} sessions; skipped {active} running sessions.',
+  'status.deletingSessions': 'Backing up and deleting sessions: {done}/{total} completed…',
+  'status.deleteWarning': 'Warnings for deleted sessions: {message}',
   'status.restoreRefreshFailed': 'The session was restored, but refreshing the backup list failed: {message}',
+  'status.restoreBackupRemoveFailed': 'The session was restored, but its backup could not be removed automatically.',
   'status.restoreGenerated.restored': 'Generated projects, files, or folders restored: {count}.',
   'status.restoreGenerated.existing': 'Identical generated projects, files, or folders already present: {count}.',
   'status.restoreArtifacts.restored': 'Registered files restored: {count}.',
@@ -842,16 +808,23 @@ const en = {
   'status.restoredUngroupedDone': 'Restored “{title}”; it appears under “Ungrouped” in the sidebar, and this backup was removed',
   'status.restoredDetached': 'Restored the files for “{title}”, but could not re-attach it to a workspace: {reason}',
   'status.backupRemoved': 'Backup deleted',
+  'status.backupTrashed': 'Backup moved to the system Trash',
+  'status.backupTrashPath': 'Backup directory in Trash: {path}',
+  'status.backupRetainedReason': 'Blocking reason: {message}',
   'status.artifactsCleaned': 'Reclaimed {count} generated items ({bytes}).',
   'status.artifactsMissing': '{count} generated items are already missing; not counted as retained or reclaimed.',
   'status.artifactsRetained': 'Retained {count} generated items because of session or backup references, unselected cleanup, or unmet safety conditions.',
+  'status.artifactsShared': 'Retained {count} generated items still referenced by a session or backup; these items were not deleted. Files and referencing session IDs: {message}.',
+  'status.artifactsInput': 'Retained {count} generated items still referenced as user inputs; these items were not deleted. Files and referencing session IDs: {message}.',
   'status.artifactsFailed': 'Verification or reclamation failed for {count} generated items; cleanup is unconfirmed. Reason: {message}.',
   'status.backupCleanupSkipped.persistence': 'The original session record is still present; additional file or cache cleanup was skipped.',
   'status.backupCleanupSkipped.memory': 'A session object is still loaded in memory; additional file or cache cleanup was skipped.',
   'status.backupCleanupSkipped.directory': 'The original session log directory is still present; additional file or cache cleanup was skipped.',
   'status.backupCleanupSkipped.backup': 'Another backup is still present; additional file or cache cleanup was skipped.',
-  'status.backupCleanupWarning': 'The backup was deleted, but a follow-up cleanup check or operation failed: {message}',
-  'status.backupRemoveRefreshFailed': 'The backup was deleted, but refreshing the backup list failed: {message}',
+  'status.backupCleanupWarning': 'A follow-up cleanup check or operation failed: {message}',
+  'status.backupRemoveRefreshFailed': 'The backup left the library, but refreshing the backup list failed: {message}',
+  'error.backupRemoveUnconfirmed': 'The backup outcome is unconfirmed: {message}. Check its status in Operation history before deciding whether to retry.',
+  'error.backupRetained': 'The session backup remains at its original location and was not moved to Trash: {message}. Resolve the reason and confirm again before retrying.',
   'error.requestFailed': 'Request failed: {message}',
   'error.restoreExists': 'Cannot restore: that session already exists in the list (it may already be restored, or the delete never completed). Delete it first if you want to restore this backup.',
   'error.restoreDeleting': 'This session is being deleted. Wait for deletion to finish, then retry restoring the backup.',
@@ -860,7 +833,7 @@ const en = {
   'menu.deleteOne': 'Delete session…',
   'deleteOne.title': 'Delete this session?',
   'deleteOne.stopTitle': 'Stop and delete this session?',
-  'deleteOne.desc': 'Delete the session record for “{title}”? A backup is saved first; restore from Backups.',
+  'deleteOne.desc': 'Save a backup, then delete the session record for “{title}”. Uploaded copies and generated files are kept; choose cleanup in Backups.',
   'deleteOne.activity': 'Work that will be stopped before deletion',
   'deleteOne.action': 'Delete',
   'deleteOne.stopAction': 'Stop and delete',
@@ -877,7 +850,10 @@ const CSS = `
 .dshsb-row { display: inline-flex; align-items: center; }
 .dshsb-rowCheckbox { padding: 2px; }
 .dshsb-rowCheckbox > span { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+.dshsb-delete-title { background: #f97316; color: #fff; padding: 1px 4px; border-radius: 3px; overflow-wrap: anywhere; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 .dshsb-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.dshsb-operation-pagination { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.dshsb-operation-pagination > p { flex: 1 1 100%; margin: 0; overflow-wrap: anywhere; }
 .dshsb-backups { max-height: 56vh; overflow: auto; }
 .dshsb-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px; border: 1px solid rgba(127,127,127,.28); border-radius: 8px; }
 .dshsb-backup-row { align-items: flex-start; flex-wrap: wrap; }
@@ -900,25 +876,37 @@ const CSS = `
 .dshsb-item[data-remove-pending="true"] { flex-wrap: wrap; }
 .dshsb-backup-remove { flex: 1 1 100%; min-width: 0; padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l1); }
 .dshsb-backup-remove > .dshsb-itemTitle { margin: 0; }
+.dshsb-backup-inline-files { flex: 1 1 100%; min-width: 0; border-top: 1px solid var(--dsw-alias-border-l1); }
+.dshsb-files-toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; min-height: 44px; padding: 8px 0; border: 0; border-radius: 4px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12px; text-align: start; cursor: pointer; overflow-wrap: anywhere; }
+.dshsb-files-toggle > span { flex: none; }
+.dshsb-files-toggle:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
+.dshsb-files-toggle:disabled { cursor: default; opacity: .5; }
+.dshsb-associated-files { margin-top: 16px; border-top: 1px solid var(--dsw-alias-border-l1); min-width: 0; }
+.dshsb-backup-inline-files .dshsb-backup-files { margin: 0 0 4px; padding-top: 0; border-top: 0; }
 .dshsb-backup-files { margin: 12px 0; padding-top: 10px; border-top: 1px solid var(--dsw-alias-border-l1); }
 .dshsb-backup-files-title { margin: 0 0 6px; font-size: 12px; font-weight: 600; }
 .dshsb-backup-file-list { display: flex; flex-direction: column; gap: 4px; max-height: 240px; overflow: auto; margin: 6px 0; padding: 0; list-style: none; }
 .dshsb-backup-file-list:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
-.dshsb-backup-file { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; }
+.dshsb-backup-file { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; }
 .dshsb-backup-file[data-cleanup="attempt"] { border-inline-start: 3px solid var(--dsw-alias-brand-primary); }
-.dshsb-backup-file-name { min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
+.dshsb-backup-file-name { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
 .dshsb-backup-file-status { flex: none; max-width: 45%; font-size: 11px; color: var(--dsw-alias-label-secondary); text-align: end; overflow-wrap: anywhere; }
 .dshsb-backup-file-status[data-cleanup="attempt"] { color: var(--dsw-alias-brand-primary); font-weight: 600; }
+.dshsb-backup-file-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px; max-width: 100%; margin-inline-start: auto; }
+.dshsb-backup-file-actions > .dshsb-backup-files-note { margin: 0; }
+.dshsb-backup-file-actions > .dshsb-error { flex: 1 1 100%; margin: 0; overflow-wrap: anywhere; }
+.dshsb-backup-file-paths { flex: 1 1 100%; min-width: 0; }
+.dshsb-backup-file-path, .dshsb-backup-location { margin: 3px 0; font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.dshsb-backup-file-path code, .dshsb-backup-location code { user-select: text; }
 .dshsb-backup-files-note { margin: 6px 0; font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-secondary); }
 .dshsb-backup-files-category { margin: 8px 0 4px; font-size: 12px; font-weight: 600; }
 .dshsb-itemMain { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .dshsb-itemTitle { font-size: 12px; overflow-wrap: anywhere; }
 .dshsb-itemMeta, .dshsb-itemWarn { font-size: 11px; opacity: .7; }
 .dshsb-itemWarn { color: var(--dsw-alias-state-error-primary); opacity: 1; }
-.dshsb-backup-metadata, .dshsb-verification-details { margin-top: 4px; }
-.dshsb-backup-metadata > summary, .dshsb-verification-details > summary { min-height: 44px; padding: 8px 0; box-sizing: border-box; cursor: pointer; color: var(--dsw-alias-label-secondary); font-size: 11px; }
-.dshsb-backup-metadata > summary:focus-visible, .dshsb-verification-details > summary:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
-.dshsb-backup-metadata > .dshsb-itemMeta { display: block; }
+.dshsb-verification-details { margin-top: 4px; }
+.dshsb-verification-details > summary { min-height: 44px; padding: 8px 0; box-sizing: border-box; cursor: pointer; color: var(--dsw-alias-label-secondary); font-size: 11px; }
+.dshsb-verification-details > summary:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
 .dshsb-verification-details { border-top: 1px solid var(--dsw-alias-border-l1); }
 .dshsb-verification-details > p { overflow-wrap: anywhere; }
 .dshsb-visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
@@ -940,7 +928,6 @@ const CSS = `
 .dshsb-itemActions { display: flex; flex-wrap: wrap; gap: 4px; flex: none; }
 .dshsb-operation { display: block; }
 .dshsb-operation .dshsb-itemActions { margin-top: 8px; }
-.dshsb-restore-keep { display: flex; align-items: center; gap: 6px; min-height: 44px; font-size: 12px; }
 .dshsb-empty { font-size: 12px; opacity: .7; margin: 0; }
 .dshsb-danger:not(:disabled) { color: var(--dsw-alias-state-error-primary); }
 .dshsb-pending { font-size: 12px; opacity: .7; margin: 4px 0 0; }
@@ -953,15 +940,8 @@ const CSS = `
 .dshsb-delete-scope-option input:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
 .dshsb-delete-scope-option > span { min-width: 0; line-height: 1.5; }
 .dshsb-delete-scope-option small { display: block; margin-top: 2px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
-.dshsb-delete-base { margin: 8px 0; font-size: 13px; line-height: 1.5; font-weight: 600; }
-.dshsb-delete-impact { min-width: 0; max-height: min(45vh, 420px); overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 12px; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-primary); }
-.dshsb-delete-impact summary { cursor: pointer; min-height: 44px; display: list-item; align-content: center; padding: 8px 0; box-sizing: border-box; }
-.dshsb-delete-impact summary:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
-.dshsb-delete-impact .dshsb-backup-files-note { font-size: 12px; }
-.dshsb-delete-impact-group + .dshsb-delete-impact-group { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--dsw-alias-border-l1); }
 .dshsb-impact-files { margin: 0; padding-left: 20px; }
 .dshsb-impact-files > li { margin: 0 0 12px; }
-.dshsb-impact-decision { margin: 4px 0; }
 .dshsb-impact-path { display: block; white-space: normal; overflow-wrap: anywhere; user-select: text; }
 .dshsb-cleanup-setting { display: flex; align-items: flex-start; gap: 10px; padding: 16px 0; cursor: pointer; border-bottom: 1px solid var(--dsw-alias-border-l1); }
 .dshsb-cleanup-setting input { flex: none; width: 18px; height: 18px; margin-top: 2px; accent-color: var(--dsw-alias-accent-primary); }
@@ -996,9 +976,11 @@ const CSS = `
 .dshsb-session-toggle strong { font-size: 14px; font-weight: 600; }
 .dshsb-file-session-meta { display: block; margin-top: 4px; font-size: 12px; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
 .dshsb-session-content { padding: 0 14px 14px; min-width: 0; }
+.dshsb-file-group + .dshsb-file-group { margin-top: 20px; }
+.dshsb-file-group-title { margin: 12px 0 8px; font-size: 13px; font-weight: 600; }
 .dshsb-file-records { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 16px; }
 .dshsb-file-record { border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 16px; min-width: 0; }
-.dshsb-file-record h4 { margin: 0; font-size: 14px; font-weight: 500; overflow-wrap: anywhere; }
+.dshsb-file-record h5 { margin: 0; font-size: 14px; font-weight: 500; overflow-wrap: anywhere; }
 .dshsb-file-diagnostics > summary { cursor: pointer; padding: 8px 0; font-size: 12px; color: var(--dsw-alias-label-secondary); }
 .dshsb-file-state { margin: 8px 0; font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
 .dshsb-path-choice { margin-top: 8px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; min-width: 0; }
@@ -1055,6 +1037,11 @@ function cleanupFileSelectable(file) {
   return file != null && file.readOnly !== true
 }
 
+function sessionFileGroup(source) {
+  return source === 'attachments' ? 'attachments'
+    : ['generated', 'artifacts', 'delivered'].includes(source) ? 'generated' : 'other'
+}
+
 function cleanupGroupFingerprint(group) {
   return typeof group?.fingerprint === 'string' && group.fingerprint !== '' ? group.fingerprint : null
 }
@@ -1065,9 +1052,8 @@ function createStore() {
     ids: [],
     dialog: null,
     deleteReq: null,
-    batchDeleteScope: 'session',
-    deletionPreviews: {},
-    deletionPreviewRevision: 0,
+    sessionDeleteBusy: false,
+    sessionBackupBusy: false,
     removePending: null,
     removeScope: 'session',
     removeBusy: false,
@@ -1075,6 +1061,7 @@ function createStore() {
     error: null,
     backups: null,
     backupView: 'backups',
+    backupFilesExpanded: false,
     backupsLoading: false,
     backupContents: {},
     backupSelection: [],
@@ -1083,35 +1070,33 @@ function createStore() {
     backupBatchResult: null,
     backupStatus: null,
     backupError: null,
-    restoreKeepBackup: {},
     backupVerifications: {},
     verificationBusy: null,
     backupHealthScan: null,
     backupHealthLoading: false,
+    backupHealthRevision: 0,
     operations: null,
+    operationsNextCursor: null,
     operationsLoading: false,
     operationsError: null,
+    operationsAppendError: null,
     operationsReadErrors: [],
     operationAssessments: {},
     operationErrors: {},
     operationBusy: null,
     operationFailureId: null,
     operationWarning: null,
+    operationWarnings: [],
     restoreBusy: false,
     restoringPath: null,
-    cleanupSettings: null,
-    cleanupLoading: false,
-    cleanupSaving: false,
-    cleanupError: null,
-    cleanupStatus: null,
     cleanupFileRevision: 0,
     cleanupDialogRevision: 0,
-    cleanupSettingsError: null,
     cleanupLoadedFiles: {},
     cleanupFileDetails: {},
     cleanupSelection: [],
     cleanupRemovalPlan: null,
     cleanupRemovalBusy: false,
+    cleanupRemovalOwner: null,
     cleanupRemovalError: null,
     cleanupRemovalResult: null,
   }
@@ -1120,8 +1105,10 @@ function createStore() {
     state = { ...state, ...patch }
     for (const listener of [...listeners]) listener()
   }
-  const toggleId = (id) =>
+  const toggleId = (id) => {
+    if (backupManagerBusy(state)) return
     set({ ids: state.ids.includes(id) ? state.ids.filter((value) => value !== id) : [...state.ids, id] })
+  }
   return {
     subscribe: (listener) => {
       listeners.add(listener)
@@ -1131,14 +1118,14 @@ function createStore() {
     },
     getSnapshot: () => state,
     set,
-    enterSelecting: () => set({ selecting: true }),
+    enterSelecting: () => { if (!backupManagerBusy(state)) set({ selecting: true }) },
     exitSelecting: () => {
       if (backupManagerBusy(state)) return
       set({ selecting: false, ids: [], dialog: null })
     },
     toggleId,
-    toggleFromMenu: (id) => set({ selecting: true, ids: state.ids.includes(id) ? state.ids.filter((value) => value !== id) : [...state.ids, id] }),
-    clearSelection: () => set({ ids: [] }),
+    toggleFromMenu: (id) => { if (!backupManagerBusy(state)) set({ selecting: true, ids: state.ids.includes(id) ? state.ids.filter((value) => value !== id) : [...state.ids, id] }) },
+    clearSelection: () => { if (!backupManagerBusy(state)) set({ ids: [] }) },
     toggleBackup: (path) => {
       if (backupManagerBusy(state) || state.backupRemovalPending !== null || !(state.backups ?? []).some(backup => backup.path === path)) return
       set({ backupSelection: state.backupSelection.includes(path) ? state.backupSelection.filter(value => value !== path) : [...state.backupSelection, path] })
@@ -1182,15 +1169,13 @@ function createStore() {
       const all = keys.length > 0 && keys.every(key => state.cleanupSelection.includes(key))
       set({ cleanupSelection: all ? state.cleanupSelection.filter(key => !keys.includes(key)) : [...new Set([...state.cleanupSelection, ...keys])] })
     },
-    clearCleanupRemoval: () => set({ cleanupRemovalPlan: null, cleanupRemovalError: null }),
-
     removeIds: (ids) => set({ ids: state.ids.filter((id) => !ids.includes(id)) }),
     openDialog: (dialog) => {
       if (backupManagerBusy(state)) return
       set({
         dialog,
-        ...(dialog === 'confirmDelete' ? { batchDeleteScope: 'session', deletionPreviews: {}, deletionPreviewRevision: state.deletionPreviewRevision + 1 } : {}),
-        ...(dialog === 'backups' ? { backupView: 'backups', backupStatus: null, backupError: null, restoreKeepBackup: {}, backupSelection: [], backupBatchResult: null, operationFailureId: null, operationWarning: null } : {}),
+        ...(dialog === 'backups' ? { backupView: 'backups', backupFilesExpanded: false, backupStatus: null, backupError: null, backupSelection: [], backupBatchResult: null, operationFailureId: null, operationWarning: null, operationWarnings: [],
+          backupHealthScan: null, backupHealthRevision: state.backupHealthRevision + 1 } : {}),
         removePending: null,
         backupRemovalPending: null,
         removeScope: 'session',
@@ -1198,38 +1183,37 @@ function createStore() {
         cleanupRemovalPlan: null,
       })
     },
-    setBatchDeleteScope: (deletionScope) => {
-      if (!DELETION_SCOPES.includes(deletionScope)) return
-      set({ batchDeleteScope: deletionScope })
-    },
     setBackupView: (view) => {
-      if (state.dialog !== 'backups' || backupManagerBusy(state) || !['backups', 'files', 'operations'].includes(view) || state.backupView === view) return
+      if (state.dialog !== 'backups' || backupManagerBusy(state) || !['backups', 'operations'].includes(view) || state.backupView === view) return
       set({ backupView: view, removePending: null, backupRemovalPending: null, removeScope: 'session',
         cleanupDialogRevision: state.cleanupDialogRevision + 1, cleanupRemovalPlan: null, cleanupRemovalError: null })
     },
+    setBackupFilesExpanded: (expanded) => {
+      if (state.dialog !== 'backups' || state.backupView !== 'backups' || backupManagerBusy(state) || typeof expanded !== 'boolean' || state.backupFilesExpanded === expanded) return
+      set({ backupFilesExpanded: expanded, cleanupDialogRevision: state.cleanupDialogRevision + 1, cleanupRemovalPlan: null, cleanupRemovalError: null,
+        ...(expanded ? { removePending: null, backupRemovalPending: null, removeScope: 'session' } : {}) })
+    },
     closeDialog: () => {
       if (backupManagerBusy(state)) return
-      set({ dialog: null, removePending: null, backupRemovalPending: null, removeScope: 'session', cleanupDialogRevision: state.cleanupDialogRevision + 1, cleanupRemovalPlan: null, cleanupRemovalBusy: false })
+      set({ dialog: null, removePending: null, backupRemovalPending: null, removeScope: 'session', cleanupDialogRevision: state.cleanupDialogRevision + 1, cleanupRemovalPlan: null, cleanupRemovalBusy: false, cleanupRemovalOwner: null })
     },
-    /** Open a single-session confirm with a fresh, narrow default scope. */
+    /** Open a single-session confirm without any file-cleanup authorization. */
     openDeleteOne: (sessionId, displayTitle) => {
       if (backupManagerBusy(state)) return
-      set({ dialog: 'deleteOne', deletionPreviews: {}, deletionPreviewRevision: state.deletionPreviewRevision + 1, deleteReq: { sessionId, displayTitle, activity: [], deletionScope: 'session' } })
-    },
-    setDeleteScope: (deletionScope) => {
-      if (state.deleteReq === null || !DELETION_SCOPES.includes(deletionScope)) return
-      set({ deleteReq: { ...state.deleteReq, deletionScope } })
+      set({ dialog: 'deleteOne', deleteReq: { sessionId, displayTitle, activity: [] } })
     },
     /** Upgrade the open dialog to its stop-first variant (Host busy refusal). */
     setDeleteActivity: (activity) => set({ deleteReq: state.deleteReq === null ? null : { ...state.deleteReq, activity } }),
-    closeDeleteOne: () => set({ dialog: null, deleteReq: null }),
+    closeDeleteOne: () => { if (!backupManagerBusy(state)) set({ dialog: null, deleteReq: null }) },
     setRemovePending: (path) => {
       if (backupManagerBusy(state)) return
-      set({ removePending: path, backupRemovalPending: null, removeScope: 'session' })
+      set({ removePending: path, backupRemovalPending: null, removeScope: 'session',
+        ...(path !== null ? { backupFilesExpanded: false, cleanupDialogRevision: state.cleanupDialogRevision + 1, cleanupRemovalPlan: null, cleanupRemovalError: null } : {}) })
     },
     setBackupRemovalPending: (backups) => {
       if (backupManagerBusy(state)) return
-      set({ backupRemovalPending: Array.isArray(backups) ? [...backups] : null, removePending: null, removeScope: 'session' })
+      set({ backupRemovalPending: Array.isArray(backups) ? [...backups] : null, removePending: null, removeScope: 'session',
+        ...(Array.isArray(backups) ? { backupFilesExpanded: false, cleanupDialogRevision: state.cleanupDialogRevision + 1, cleanupRemovalPlan: null, cleanupRemovalError: null } : {}) })
     },
     setRemoveScope: (deletionScope) => {
       if (backupManagerBusy(state) || (state.removePending === null && state.backupRemovalPending === null) || !DELETION_SCOPES.includes(deletionScope)) return
@@ -1359,19 +1343,6 @@ function leaveIfCurrent(id) {
   }
 }
 
-/** Normalize older Hosts without borrowing the temporary-file permission. */
-function cleanupSettingsOf(settings) {
-  if (typeof settings?.cleanupOnDelete !== 'boolean'
-    || (settings.cleanupAttachmentsOnDelete !== undefined && typeof settings.cleanupAttachmentsOnDelete !== 'boolean')) {
-    throw new Error('Invalid cleanup settings response')
-  }
-  return {
-    ...settings,
-    cleanupAttachmentsOnDelete: settings.cleanupAttachmentsOnDelete === true,
-    attachmentPending: Array.isArray(settings.attachmentPending) ? settings.attachmentPending : [],
-  }
-}
-
 /** Temporary artifacts and attachment rows share these result fields. */
 function cleanupSummary(results) {
   return results.reduce((summary, result) => ({
@@ -1382,16 +1353,26 @@ function cleanupSummary(results) {
     deferred: summary.deferred + (result?.deferred ?? 0),
     restartRequired: summary.restartRequired + (result?.restartRequired ?? 0),
     failed: [...summary.failed, ...(Array.isArray(result?.failed) ? result.failed : [])],
-  }), { removed: 0, bytes: 0, retained: 0, missing: 0, deferred: 0, restartRequired: 0, failed: [] })
+    retainedDetails: [...summary.retainedDetails, ...(Array.isArray(result?.retainedDetails) ? result.retainedDetails : [])],
+  }), { removed: 0, bytes: 0, retained: 0, missing: 0, deferred: 0, restartRequired: 0, failed: [], retainedDetails: [] })
 }
 
 function artifactCleanupDetails(results) {
   const present = results.filter(result => result != null)
   if (present.length === 0) return []
   const summary = cleanupSummary(present)
+  const protectedItems = summary.retainedDetails.filter(item => ['shared-reference', 'user-input-reference'].includes(item?.code)
+    && typeof item.path === 'string' && typeof item.sessionId === 'string')
+  const otherRetained = Math.max(0, summary.retained - protectedItems.length)
   return [
     ...(summary.removed > 0 ? [{ key: 'status.artifactsCleaned', params: { count: summary.removed, bytes: formatBytes(summary.bytes) } }] : []),
-    ...(summary.retained > 0 ? [{ key: 'status.artifactsRetained', params: { count: summary.retained } }] : []),
+    ...(otherRetained > 0 ? [{ key: 'status.artifactsRetained', params: { count: otherRetained } }] : []),
+    ...[['shared-reference', 'status.artifactsShared'], ['user-input-reference', 'status.artifactsInput']].flatMap(([code, key]) => {
+      const items = protectedItems.filter(item => item.code === code)
+      return items.length === 0 ? [] : [{ key, params: { count: items.length,
+        message: [...new Set(items.map(item => `${item.path} (${item.sessionId})`))].join('; '),
+      } }]
+    }),
     ...(summary.missing > 0 ? [{ key: 'status.artifactsMissing', params: { count: summary.missing } }] : []),
     ...(summary.failed.length > 0 ? [{ key: 'status.artifactsFailed', params: {
       count: summary.failed.length,
@@ -1415,6 +1396,22 @@ function attachmentCleanupDetails(results) {
       count: summary.failed.length,
       message: [...new Set(summary.failed.map(failure => failure?.reason ?? failure?.code ?? failure?.id ?? 'Unknown error'))].join('; '),
     } }] : []),
+    ...previewCleanupDetails(present.map(result => result.previews)),
+  ]
+}
+
+/** Preview files are physical copies, counted separately from uploaded objects. */
+function previewCleanupDetails(results) {
+  const present = results.filter(result => result != null)
+  const summary = cleanupSummary(present)
+  return [
+    ...(summary.removed > 0 ? [{ key: 'status.previewsCleaned', params: { count: summary.removed, bytes: formatBytes(summary.bytes) } }] : []),
+    ...(summary.retained > 0 ? [{ key: 'status.previewsRetained', params: { count: summary.retained } }] : []),
+    ...(present.some(result => result.retained === null) ? [{ key: 'status.previewsUnknown', params: {} }] : []),
+    ...(summary.failed.length > 0 ? [{ key: 'status.previewsFailed', params: {
+      count: summary.failed.length,
+      message: [...new Set(summary.failed.map(issue => [issue?.path, issue?.reason ?? issue?.code ?? issue?.id ?? 'Unknown error'].filter(Boolean).join(': ')))].join('; '),
+    } }] : []),
   ]
 }
 
@@ -1422,9 +1419,38 @@ function attachmentCleanupDetails(results) {
 // Batch actions
 // ---------------------------------------------------------------------------
 
+/** Summarize only backup outcomes confirmed by the delete response. */
+function deletionFeedback() {
+  const counts = { created: 0, updated: 0, reused: 0 }
+  const warnings = []
+  let stopWarning = false
+  const add = (result) => {
+    const { backup, warnings: messages } = result ?? {}
+    if (typeof backup?.updated === 'boolean' && typeof backup.reused === 'boolean' && !(backup.updated && backup.reused)) {
+      counts[backup.updated ? 'updated' : backup.reused ? 'reused' : 'created']++
+    }
+    for (const warning of Array.isArray(messages) ? messages : []) {
+      const message = String(warning ?? '').trim()
+      if (message === 'A stop provider failed, but the session was confirmed idle.') stopWarning = true
+      else if (message) warnings.push(message)
+    }
+  }
+  const details = (batch) => {
+    const rows = []
+    if (counts.created || counts.updated || counts.reused) {
+      if (batch) rows.push({ key: 'status.batchDeleteBackups', params: { ...counts } })
+      else rows.push({ key: counts.created ? 'status.backupBeforeDelete' : counts.updated ? 'status.backupUpdated' : 'status.backupOneReused' })
+    }
+    if (stopWarning) rows.push({ key: 'status.stopWarning' })
+    if (warnings.length) rows.push({ key: 'status.deleteWarning', params: { message: warnings.join('; ') } })
+    return rows
+  }
+  return { add, details }
+}
+
 /** Build the actions the injected components receive as props. */
-function createActions(ctx) {
-  const mutate = async (action, body, onOperationId) => {
+function createActions() {
+  const newOperationId = () => {
     const crypto = globalThis.crypto
     let operationId
     if (typeof crypto?.randomUUID === 'function') operationId = `op-${crypto.randomUUID()}`
@@ -1435,14 +1461,21 @@ function createActions(ctx) {
       const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('')
       operationId = `op-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
     } else throw new Error('Secure operation identifiers are unavailable; reload this page from a secure or local Host')
+    return operationId
+  }
+  const mutate = async (action, body, onOperationId) => {
+    const operationId = newOperationId()
     if (typeof onOperationId === 'function') onOperationId(operationId)
-    store.set({ operationFailureId: null, operationWarning: null,
-      ...(['create', 'delete', 'restore', 'remove'].includes(action) ? { backupVerifications: {} } : {}) })
+    const changesFiles = ['create', 'delete', 'restore', 'remove'].includes(action)
+    store.set({ operationFailureId: null,
+      ...(changesFiles ? { backupVerifications: {}, backupHealthScan: null, backupHealthRevision: store.getSnapshot().backupHealthRevision + 1,
+        cleanupDialogRevision: store.getSnapshot().cleanupDialogRevision + 1, cleanupRemovalPlan: null, cleanupRemovalError: null } : {}) })
     try {
       const payload = await call(action, { ...body, operationId })
-      if (payload?.recordingWarning) {
-        const warning = payload.recordingWarning
-        store.set({ operationWarning: { id: operationId, message: String(warning?.message ?? warning) } })
+      const warning = recordingWarningOf(payload, payload?.backup, payload?.restored, payload?.removed, payload?.deleted)
+      if (warning) {
+        const warnings = [...operationWarningsOf(store.getSnapshot()), { id: operationId, message: warning }]
+        store.set({ operationWarning: warnings[0], operationWarnings: warnings })
       }
       return payload
     } catch (error) {
@@ -1450,172 +1483,139 @@ function createActions(ctx) {
       try { error.operationId = operationId } catch {}
       store.set({ operationFailureId: operationId })
       throw error
-    }
-  }
-  /** A preview is read-only; each response must still belong to this dialog/request. */
-  const loadDeletionPreview = async (sessionIds, { force = false } = {}) => {
-    const snapshot = store.getSnapshot()
-    const ids = [...new Set(sessionIds)].filter(id => typeof id === 'string' && id.length > 0).filter(id => {
-      const entry = snapshot.deletionPreviews?.[id]
-      return !entry?.loading && (force || !entry?.data || entry.error || entry.data.expiresAt <= Date.now())
-    })
-    if (ids.length === 0) return
-    const pending = Object.fromEntries(ids.map(id => [id, { loading: true, data: null, error: null }]))
-    store.set({ deletionPreviews: { ...snapshot.deletionPreviews, ...pending } })
-    const publish = updates => {
-      const current = store.getSnapshot().deletionPreviews ?? {}
-      const relevant = Object.fromEntries(Object.entries(updates).filter(([id]) => current[id] === pending[id]))
-      if (Object.keys(relevant).length > 0) store.set({ deletionPreviews: { ...current, ...relevant } })
-    }
-    for (let offset = 0; offset < ids.length; offset += 100) {
-      const chunk = ids.slice(offset, offset + 100)
-      try {
-        const payload = await call('delete-preview', { sessionIds: chunk })
-        if (!Array.isArray(payload?.preview?.groups)) throw new Error('Invalid deletion preview response')
-        const issues = Array.isArray(payload.preview.errors) ? payload.preview.errors : []
-        publish(Object.fromEntries(chunk.map(id => {
-          const group = payload.preview.groups.find(item => item?.sessionId === id)
-          if (!group || !Array.isArray(group.files) || !Array.isArray(group.errors)
-            || !(group.backups === null || Array.isArray(group.backups)) || typeof group.token !== 'string' || !group.token
-            || !Number.isFinite(group.expiresAt) || group.expiresAt <= Date.now()) {
-            const issue = issues.find(item => item?.sessionId === id)
-            return [id, { loading: false, data: null, error: issue?.reason ?? issue?.message ?? 'Deletion preview is missing or incomplete' }]
-          }
-          return [id, { loading: false, data: { ...group, errors: [...group.errors, ...issues.filter(item => item?.sessionId === id || !item?.sessionId)] }, error: null }]
-        })))
-      } catch (error) {
-        publish(Object.fromEntries(chunk.map(id => [id, { loading: false, data: null, error: messageOf(error) }])))
-      }
+    } finally {
+      // Failed requests can also have partially changed files on the Host.
+      if (changesFiles) store.set({ cleanupFileRevision: store.getSnapshot().cleanupFileRevision + 1 })
     }
   }
   /** The Host stops work, refreshes the existing backup, then deletes the log. */
-  const deleteOne = async (sessionId, options = {}) => {
+  const deleteSessionRequest = async (sessionId, options = {}) => {
     const payload = await mutate('delete', {
       sessionId,
-      deletionScope: normalizedDeletionScope(options?.deletionScope),
-      ...(typeof options?.previewToken === 'string' && options.previewToken ? { previewToken: options.previewToken } : {}),
       ...(options?.stopActivity === true ? { stopActivity: true } : {}),
     })
     return payload?.deleted ?? { deleted: true }
   }
+  const deletionProgress = (done, total) => store.set({ status: { key: 'status.deletingSessions', params: { done, total } } })
+  const finishSessionDeletion = () => store.set({ sessionDeleteBusy: false,
+    ...(store.getSnapshot().status?.key === 'status.deletingSessions' ? { status: null } : {}) })
+  const deleteOne = async (sessionId, options = {}) => {
+    if (backupManagerBusy(store.getSnapshot())) return null
+    store.set({ sessionDeleteBusy: true, operationWarning: null, operationWarnings: [] })
+    deletionProgress(0, 1)
+    try { return await deleteSessionRequest(sessionId, options) }
+    finally { finishSessionDeletion() }
+  }
 
-  const deletionWarnings = (result) => [
-    ...(Array.isArray(result?.warnings) ? result.warnings : []),
-  ].map((warning) => String(warning ?? '').trim()).filter(Boolean)
-  const warningDetails = (warnings) => warnings.length > 0
-    ? [{ key: 'status.deleteWarning', params: { message: warnings.join('; ') } }]
-    : []
+  const backupWarningDetails = (backup, sessionId) => (Array.isArray(backup?.warnings) ? backup.warnings : [])
+    .map(warning => String(warning ?? '').trim()).filter(Boolean)
+    .map(message => ({ key: 'status.backupWarning', params: { message: sessionId ? `${sessionId}: ${message}` : message } }))
 
+  const backupProgress = (done, total) => store.set({ status: { key: 'status.backingUpSessions', params: { done, total } } })
+  const finishSessionBackup = () => store.set({ sessionBackupBusy: false,
+    ...(store.getSnapshot().status?.key === 'status.backingUpSessions' ? { status: null } : {}) })
   const backupOne = async (sessionId) => {
+    if (backupManagerBusy(store.getSnapshot())) return
+    store.set({ sessionBackupBusy: true, error: null, operationWarning: null, operationWarnings: [] })
+    backupProgress(0, 1)
     try {
       const { backup } = await mutate('create', { sessionId })
       publishBackupStatus({
         key: backup?.reused === true ? 'status.backupOneReused'
           : backup?.updated === true ? 'status.backupUpdated' : 'status.backupCreated',
         params: { count: 1 },
+        ...(backupWarningDetails(backup).length > 0 ? { details: backupWarningDetails(backup) } : {}),
       })
     } catch (error) {
       publishBackupError({ key: 'error.requestFailed', params: { message: messageOf(error) } })
-    }
+    } finally { finishSessionBackup() }
   }
 
   const backupMany = async (sessionIds) => {
-    if (sessionIds.length === 0) return
+    if (sessionIds.length === 0 || backupManagerBusy(store.getSnapshot())) return
+    store.set({ sessionBackupBusy: true, error: null, operationWarning: null, operationWarnings: [] })
+    backupProgress(0, sessionIds.length)
+    const details = []
     try {
       let created = 0
+      let done = 0
       for (const sessionId of sessionIds) {
         const { backup } = await mutate('create', { sessionId })
         if (backup?.reused !== true) created += 1
+        details.push(...backupWarningDetails(backup, sessionId))
+        backupProgress(++done, sessionIds.length)
       }
       publishBackupStatus({
         key: created === 0 ? 'status.backupManyReused' : 'status.backupCreated',
         params: { count: sessionIds.length },
+        ...(details.length > 0 ? { details } : {}),
       })
     } catch (error) {
-      publishBackupError({ key: 'error.requestFailed', params: { message: messageOf(error) } })
-    }
+      publishBackupError({ key: 'error.requestFailed', params: { message: messageOf(error) }, ...(details.length > 0 ? { details } : {}) })
+    } finally { finishSessionBackup() }
   }
 
   /** Batch delete through this plugin's own route — never the kernel's
    * `session/deleteSession`, which upstream rc.2 does not have. Running
-   * sessions are skipped, not stopped: batch is a cleanup sweep, and the
+   * sessions are skipped, not stopped: batch deletes only sessions, and the
    * single-row flow owns the stop-first upgrade. */
-  const deleteMany = async (sessionIds, deletionScope = 'session', { previewTokens = {} } = {}) => {
-    if (sessionIds.length === 0) return
-    const scope = normalizedDeletionScope(deletionScope)
+  const deleteMany = async (sessionIds) => {
+    if (sessionIds.length === 0 || backupManagerBusy(store.getSnapshot())) return
+    store.set({ sessionDeleteBusy: true, operationWarning: null, operationWarnings: [] })
+    deletionProgress(0, sessionIds.length)
     let deleted = 0
     let active = 0
-    let files = 0
-    let pending = 0
-    const warnings = []
-    const attachments = []
-    const generated = []
-    const protections = []
-    for (const sessionId of sessionIds) {
-      try {
-        const result = await deleteOne(sessionId, { deletionScope: scope, previewToken: previewTokens[sessionId] })
-        files += (result.cleanup?.removed ?? 0) + (result.attachments?.removed ?? 0)
-        if ((result.cleanup?.failed?.length ?? 0) > 0 || (result.attachments?.failed?.length ?? 0) > 0) pending += 1
-        warnings.push(...deletionWarnings(result))
-        if (result.attachments) attachments.push(result.attachments)
-        if (result.cleanup) generated.push(result.cleanup)
-        if (result.cleanupSkipped?.code === 'preview-stale') protections.push({ key: 'status.deleteCleanupChanged', params: { sessionId, message: result.cleanupSkipped.reason ?? '' } })
-      } catch (error) {
-        if (error?.cause?.code === 'workspace/session-active' || error?.code === 'workspace/session-active') {
-          active += 1
-          continue
+    const feedback = deletionFeedback()
+    try {
+      for (const sessionId of sessionIds) {
+        try {
+          const result = await deleteSessionRequest(sessionId)
+          feedback.add(result)
+        } catch (error) {
+          if (error?.cause?.code === 'workspace/session-active' || error?.code === 'workspace/session-active') {
+            active += 1
+            deletionProgress(deleted + active, sessionIds.length)
+            continue
+          }
+          const details = [
+            ...(deleted > 0 || active > 0
+              ? [{ key: 'status.batchDeleteProgress', params: { deleted, active } }]
+              : []),
+            ...feedback.details(true),
+          ]
+          store.fail({
+            key: 'error.deleteFailed',
+            params: { message: messageOf(error) },
+            ...(details.length > 0 ? { details } : {}),
+          })
+          return
         }
-        const details = [
-          ...(deleted > 0 || active > 0 || pending > 0
-            ? [{ key: 'status.batchDeleteProgress', params: { deleted, active, pending, files } }]
-            : []),
-          ...warningDetails(warnings),
-          ...artifactCleanupDetails(generated),
-          ...attachmentCleanupDetails(attachments),
-          ...protections,
-        ]
-        const previewChanged = (error?.cause ?? error)?.code === 'session-backup/preview-stale'
-        if (previewChanged) {
-          const current = store.getSnapshot().deletionPreviews ?? {}
-          const remaining = sessionIds.slice(sessionIds.indexOf(sessionId))
-          store.set({ deletionPreviews: { ...current, ...Object.fromEntries(remaining.map(id => [id, { loading: false, data: null, error: messageOf(error), errorKey: 'deleteImpact.changed' }])) } })
-        }
-        store.fail({
-          key: previewChanged ? 'deleteImpact.batchChanged' : 'error.deleteFailed',
-          params: { message: messageOf(error) },
+        refreshList()
+        leaveIfCurrent(sessionId)
+        deleted += 1
+        store.removeIds([sessionId])
+        deletionProgress(deleted + active, sessionIds.length)
+      }
+      const details = [
+        ...(active > 0
+          ? [{ key: 'status.batchDeleteProgress', params: { deleted, active } }]
+          : []),
+        ...feedback.details(true),
+      ]
+      if (active > 0) {
+        store.setStatus({
+          key: deleted > 0 ? 'status.deletedWithSkipped' : 'status.activeSkipped',
+          params: { deleted, active, count: active },
           ...(details.length > 0 ? { details } : {}),
         })
-        return
+      } else {
+        store.setStatus({
+          key: 'status.deleted',
+          params: { count: deleted },
+          ...(details.length > 0 ? { details } : {}),
+        })
       }
-      refreshList()
-      leaveIfCurrent(sessionId)
-      deleted += 1
-      store.removeIds([sessionId])
-    }
-    const details = [
-      ...(active > 0 || pending > 0
-        ? [{ key: 'status.batchDeleteProgress', params: { deleted, active, pending, files } }]
-        : []),
-      ...warningDetails(warnings),
-      ...artifactCleanupDetails(generated),
-      ...attachmentCleanupDetails(attachments),
-      ...protections,
-    ]
-    if (pending > 0) {
-      store.setStatus({ key: 'status.deletedCleanupPending', ...(details.length > 0 ? { details } : {}) })
-    } else if (active > 0) {
-      store.setStatus({
-        key: deleted > 0 ? 'status.deletedWithSkipped' : 'status.activeSkipped',
-        params: { deleted, active, count: active },
-        ...(details.length > 0 ? { details } : {}),
-      })
-    } else {
-      store.setStatus({
-        key: files > 0 ? 'status.deletedManyCleaned' : 'status.deleted',
-        params: { count: deleted, files },
-        ...(details.length > 0 ? { details } : {}),
-      })
-    }
+    } finally { finishSessionDeletion() }
   }
 
   const publishBackupStatus = (status) => {
@@ -1637,29 +1637,52 @@ function createActions(ctx) {
   const backupContentsRequests = new Map()
   const refreshBackups = async ({ silent = false } = {}) => {
     const revision = ++backupsRevision
-    store.set({ backupsLoading: true })
+    const context = store.getSnapshot()
+    const contextStillOpen = () => {
+      const current = store.getSnapshot()
+      return context.dialog !== 'backups' || (current.dialog === 'backups' && current.backupView === context.backupView
+        && current.cleanupDialogRevision === context.cleanupDialogRevision)
+    }
+    // A library scan is a point-in-time result, including entries absent from
+    // the backup list. Refreshing must retire that result without rescanning.
+    store.set({ backupsLoading: true, backupHealthScan: null, backupHealthRevision: store.getSnapshot().backupHealthRevision + 1 })
     try {
       const payload = await call('list')
       if (revision !== backupsRevision) return null
       const backups = Array.isArray(payload?.backups) ? payload.backups : []
-      const paths = new Set(backups.map(backup => backup?.path).filter(path => typeof path === 'string'))
-      for (const [path, current] of backupContentsRevision) if (!paths.has(path)) backupContentsRevision.set(path, current + 1)
       const snapshot = store.getSnapshot()
-      const confirmationChanged = Array.isArray(snapshot.backupRemovalPending)
-        && snapshot.backupRemovalPending.some(backup => !paths.has(backup?.path))
+      const byPath = new Map(backups.map(backup => [backup?.path, backup]))
+      // An absent list entry cannot settle an unacknowledged removal. Preserve
+      // only rows covered by the current unknown result, without reviving a
+      // deselected row's selection or treating its stale contents as current.
+      const unknownPaths = new Set(snapshot.backupBatchResult?.kind === 'remove'
+        ? (snapshot.backupBatchResult.items ?? []).filter(item => item.outcomeUnknown === true).map(item => item.path) : [])
+      const unconfirmed = (snapshot.backups ?? []).filter(backup => unknownPaths.has(backup.path) && !byPath.has(backup.path))
+      const unconfirmedPaths = new Set(unconfirmed.map(backup => backup.path))
+      const invalidated = new Set((snapshot.backups ?? []).filter(backup => !sameBackupVersion(backup, byPath.get(backup.path))).map(backup => backup.path))
+      for (const path of backupContentsRevision.keys()) if (!byPath.has(path)) invalidated.add(path)
+      for (const path of invalidated) {
+        backupContentsRevision.set(path, (backupContentsRevision.get(path) ?? 0) + 1)
+        backupContentsRequests.delete(path)
+      }
+      const confirmationChanged = (Array.isArray(snapshot.backupRemovalPending)
+        && snapshot.backupRemovalPending.some(backup => !sameBackupVersion(backup, byPath.get(backup?.path))))
+        || (snapshot.removePending !== null && invalidated.has(snapshot.removePending))
+      const currentEntries = entries => Object.fromEntries(Object.entries(entries ?? {}).filter(([path]) => byPath.has(path) && !invalidated.has(path)))
       store.set({
-        backups,
+        backups: [...backups, ...unconfirmed],
         backupsLoading: false,
-        backupSelection: snapshot.backupSelection.filter(path => paths.has(path)),
-        ...(confirmationChanged ? { backupRemovalPending: null, removeScope: 'session',
+        backupSelection: snapshot.backupSelection.filter(path => byPath.has(path) || unconfirmedPaths.has(path)),
+        ...(confirmationChanged ? { removePending: null, backupRemovalPending: null, removeScope: 'session',
           backupStatus: { key: 'dialog.backups.selectionChanged' }, backupError: null } : {}),
-        backupContents: Object.fromEntries(Object.entries(snapshot.backupContents ?? {}).filter(([path]) => paths.has(path))),
+        backupContents: currentEntries(snapshot.backupContents),
+        backupVerifications: currentEntries(snapshot.backupVerifications),
       })
       return null
     } catch (error) {
       if (revision !== backupsRevision) return null
       store.set({ backupsLoading: false })
-      if (!silent) publishBackupError({ key: 'error.requestFailed', params: { message: messageOf(error) } })
+      if (!silent && contextStillOpen()) publishBackupError({ key: 'error.requestFailed', params: { message: messageOf(error) } })
       return error
     }
   }
@@ -1703,13 +1726,13 @@ function createActions(ctx) {
     return request
   }
 
-  const restoreOne = async (backup, { keepBackup = false } = {}) => {
+  const restoreOne = async (backup) => {
     const state = store.getSnapshot()
     if (backupManagerBusy(state)) return
     backupsRevision += 1
-    store.set({ restoreBusy: true, restoringPath: backup.path, removePending: null, backupRemovalPending: null, removeScope: 'session', backupsLoading: false, backupStatus: null, backupError: null, status: null, error: null })
+    store.set({ restoreBusy: true, restoringPath: backup.path, removePending: null, backupRemovalPending: null, removeScope: 'session', backupsLoading: false, backupStatus: null, backupError: null, status: null, error: null, operationWarning: null, operationWarnings: [] })
     try {
-      const payload = await mutate('restore', { path: backup.path, keepBackup: keepBackup === true })
+      const payload = await mutate('restore', { path: backup.path })
       const restored = payload?.restored ?? {}
       const title = restored.title ?? backup.title
       // A restore whose cwd matches no Workspace lands in the Sidebar's native
@@ -1725,6 +1748,8 @@ function createActions(ctx) {
             : consumed ? 'status.restoredDone' : 'status.restored'
       const status = { key, params: { title, reason: restored.reason ?? '' } }
       const details = [
+        ...(restored.backupConsumed === false ? [{ key: 'status.restoreBackupRemoveFailed', params: {} }] : []),
+        ...previewCleanupDetails([restored.previews]),
         ...[['generatedFiles', 'status.restoreGenerated'], ['artifactFiles', 'status.restoreArtifacts'], ['attachmentFiles', 'status.restoreAttachments']]
           .flatMap(([field, prefix]) => ['restored', 'existing'].filter(metric => Number.isSafeInteger(restored[field]?.[metric]) && restored[field][metric] >= 0)
             .map(metric => ({ key: `${prefix}.${metric}`, params: { count: restored[field][metric] } }))),
@@ -1768,10 +1793,8 @@ function createActions(ctx) {
     }
   }
 
-  const removeBackupRequest = async (backup, deletionScope) => {
-    let operationId = null
-    const payload = await mutate('remove', { path: backup.path, deletionScope }, id => { operationId = id })
-    const removed = payload?.removed
+  const backupRemovalResult = (backup, removed, operationId, recordingWarning) => {
+    const receipt = backupRemovalReceipt(backup, removed, null, operationId)
     const warnings = [...new Set((Array.isArray(removed?.warnings) ? removed.warnings : [])
       .map(warning => String(warning ?? '').trim()).filter(Boolean))]
     const skipped = removed?.cleanupSkipped
@@ -1779,12 +1802,47 @@ function createActions(ctx) {
       ? `status.backupCleanupSkipped.${skipped.source}`
       : skipped?.code === 'retained-backup' ? 'status.backupCleanupSkipped.backup' : undefined
     const details = [
+      ...(receipt.backupTrashed
+        ? [{ key: 'status.backupTrashPath', params: { path: removed.trashPath } }] : []),
       ...artifactCleanupDetails([removed?.cleanup]),
       ...attachmentCleanupDetails([removed?.attachments]),
+      ...previewCleanupDetails([removed?.previews]),
       ...(skippedKey === undefined ? [] : [{ key: skippedKey, params: {} }]),
       ...(warnings.length > 0 ? [{ key: 'status.backupCleanupWarning', params: { message: warnings.join('; ') } }] : []),
     ]
-    return { path: backup.path, title: backup.title ?? backup.path, success: true, operationId, warning: payload?.recordingWarning?.message ?? payload?.recordingWarning ?? null, details, removed }
+    const warning = recordingWarningOf({ recordingWarning }, removed)
+    return { path: backup.path, title: backup.title ?? backup.path, success: true, operationId, warning, details, removed, backupTrashed: receipt.backupTrashed }
+  }
+  const backupRemovalFailure = (backup, error, removed, operationId, recordingWarning) => {
+    const normalized = backupRemovalReceipt(backup, removed, error?.details, operationId)
+    if (!normalized.valid) return { path: backup.path, title: backup.title ?? backup.path, operationId,
+      success: null, outcomeUnknown: true, backupTrashed: false, error: messageOf(error), details: [] }
+    const { removed: receipt, backupRetained: retained } = normalized
+    const result = backupRemovalResult(backup, receipt, operationId, recordingWarning)
+    const reasons = retained ? [...new Set([
+      receipt.reason,
+      receipt.cleanupSkipped?.reason,
+      ...[receipt.cleanup, receipt.attachments].flatMap(category => (Array.isArray(category?.retainedDetails) ? category.retainedDetails : [])
+        .map(item => [item?.path ?? item?.id, item?.reason ?? item?.code, item?.sessionId].filter(Boolean).join(': '))),
+    ].filter(value => typeof value === 'string' && value.trim()))] : []
+    return { ...result, success: false, error: messageOf(error),
+      ...(retained ? { backupRetained: true, reason: receipt.reason || messageOf(error) } : {}),
+      details: [...result.details,
+        ...(retained ? [['cleanup', 'status.artifactsCleaned'], ['attachments', 'status.attachmentsCleaned']]
+          .filter(([field]) => receipt[field]?.removed === 0)
+          .map(([field, key]) => ({ key, params: { count: 0, bytes: formatBytes(receipt[field].bytes ?? 0) } })) : []),
+        ...(reasons.length > 0 ? [{ key: 'status.backupRetainedReason', params: { message: reasons.join('; ') } }] : []),
+      ] }
+  }
+  const removeBackupRequest = async (backup, deletionScope, confirmShared = false) => {
+    let operationId = null
+    const payload = await mutate('remove', { path: backup.path, deletionScope, ...(confirmShared === true ? { confirmShared: true } : {}) }, id => { operationId = id })
+    const receipt = backupRemovalReceipt(backup, payload?.removed, null, operationId)
+    if (!receipt.valid || !receipt.removed || receipt.backupRetained) {
+      store.set({ operationFailureId: operationId })
+      throw new Error('Invalid backup-removal response; check Operation history before retrying')
+    }
+    return backupRemovalResult(backup, payload?.removed, operationId, payload?.recordingWarning)
   }
   const forgetBackup = path => {
     const current = store.getSnapshot()
@@ -1797,51 +1855,149 @@ function createActions(ctx) {
   const removeOne = async (backup, deletionScope = 'session') => {
     const state = store.getSnapshot()
     if (backupManagerBusy(state) || typeof backup?.path !== 'string') return
+    if (Array.isArray(state.backups) && !sameBackupVersion(backup, state.backups.find(item => item.path === backup.path))) {
+      store.set({ removePending: null, removeScope: 'session', backupStatus: { key: 'dialog.backups.selectionChanged' }, backupError: null })
+      return
+    }
     backupsRevision += 1
-    store.set({ removeBusy: true, backupsLoading: false, backupStatus: null, backupError: null, status: null, error: null })
+    store.set({ removeBusy: true, backupsLoading: false, backupStatus: null, backupError: null, status: null, error: null, operationWarning: null, operationWarnings: [] })
     let status = { key: 'status.backupRemoved', params: {} }
     let details = []
     try {
       await loadBackupContents(backup)
-      const options = backupFileOptions(store.getSnapshot(), [backup.path])
+      const current = store.getSnapshot()
+      if (Array.isArray(current.backups) && !sameBackupVersion(backup, current.backups.find(item => item.path === backup.path))) {
+        store.set({ removePending: null, removeScope: 'session', backupStatus: { key: 'dialog.backups.selectionChanged' }, backupError: null })
+        return
+      }
+      const options = backupFileOptions(current, [backup.path])
       const scope = backupDeletionScopeForFiles(normalizedDeletionScope(deletionScope), options)
-      const result = await removeBackupRequest(backup, scope)
+      let result
+      try {
+        result = await removeBackupRequest(backup, scope)
+      } catch (error) {
+        const pending = [error?.details, error?.cause?.details].find(details => details?.sharedConfirmationRequired === true)
+        if (!pending) throw error
+        const shared = (Array.isArray(pending.sharedRetained) ? pending.sharedRetained : [])
+          .map(item => item?.path || item?.id).filter(Boolean)
+        const prompt = `${t('dialog.backups.sharedConfirmation')}\n${shared.join('\n')}`
+        if (typeof globalThis.confirm !== 'function' || !globalThis.confirm(prompt)) throw error
+        result = await removeBackupRequest(backup, scope, true)
+      }
+      status = { key: result.backupTrashed ? 'status.backupTrashed' : 'status.backupRemoved', params: {},
+        ...(result.warning ? { warning: result.warning, operationId: result.operationId } : {}) }
       details = result.details
       forgetBackup(backup.path)
       store.set({ removePending: null, removeScope: 'session' })
       publishBackupStatus({ ...status, ...(details.length > 0 ? { details } : {}),
-        ...(result.warning ? { warning: result.warning } : {}), ...(result.operationId ? { operationId: result.operationId } : {}) })
+        ...(result.operationId ? { operationId: result.operationId } : {}) })
       const refreshError = await refreshBackups({ silent: true })
       if (refreshError) publishBackupStatus({ ...status, details: [...details, { key: 'status.backupRemoveRefreshFailed', params: { message: messageOf(refreshError) } }] })
     } catch (error) {
-      publishBackupError({ key: 'error.requestFailed', params: { message: messageOf(error) } })
+      const result = backupRemovalFailure(backup, error, undefined, error?.operationId)
+      if (result.backupRetained === true) {
+        publishBackupError({ key: 'error.backupRetained', params: { message: result.reason }, details: result.details })
+      } else if (result.backupTrashed) {
+        // Older Hosts may report a failure after the move already completed.
+        forgetBackup(backup.path)
+        store.set({ removePending: null, removeScope: 'session' })
+        const details = [...result.details, { key: 'dialog.backups.batchResult.followUpFailed', params: { message: result.error } }]
+        const status = { key: 'status.backupTrashed', params: {},
+          ...(result.warning ? { warning: result.warning, operationId: result.operationId } : {}) }
+        publishBackupStatus({ ...status, details })
+        const refreshError = await refreshBackups({ silent: true })
+        if (refreshError) publishBackupStatus({ ...status, details: [...details,
+          { key: 'status.backupRemoveRefreshFailed', params: { message: messageOf(refreshError) } }] })
+      } else {
+        publishBackupError({ key: result.outcomeUnknown || typeof error?.status !== 'number' ? 'error.backupRemoveUnconfirmed' : 'error.requestFailed', params: { message: messageOf(error) } })
+      }
     } finally {
       store.set({ removeBusy: false })
     }
   }
 
   let operationsRevision = 0
-  const refreshOperations = async () => {
+  const refreshOperations = async (append = false) => {
+    const initial = store.getSnapshot()
+    // An append never competes with another page request. Explicit refreshes
+    // may supersede one and retire its late success or failure via revision.
+    if ((append && initial.operationsLoading) || backupManagerBusy(initial)) return null
+    const cursor = append ? initial.operationsNextCursor : null
+    if (append && !cursor) return
     const revision = ++operationsRevision
-    store.set({ operationsLoading: true, operationsError: null })
+    store.set({ operationsLoading: true, operationsError: null, operationsAppendError: null,
+      ...(append ? {} : { operationsNextCursor: null }) })
     try {
-      const payload = await call('operations')
-      if (!Array.isArray(payload?.operations) || !Array.isArray(payload?.errors)) throw new Error('Invalid operation-history response')
+      // The Host's default first-page limit is 100. Keep the bare route for
+      // older Hosts, whose complete responses have no nextCursor field.
+      let route = 'operations'
+      if (append) {
+        const query = new URLSearchParams({ limit: '100' })
+        if (cursor) query.set('cursor', cursor)
+        route = `operations?${query}`
+      }
+      const payload = await call(route)
+      const nextCursor = payload?.nextCursor
+      if (!Array.isArray(payload?.operations) || !Array.isArray(payload?.errors)
+        || !payload.operations.every(record => record && typeof record === 'object' && !Array.isArray(record)
+          && typeof record.operationId === 'string' && record.operationId.length > 0)
+        || (nextCursor !== undefined && nextCursor !== null
+          && (typeof nextCursor !== 'string' || nextCursor.length > 1024 || !/^[A-Za-z0-9_-]+$/.test(nextCursor)
+            || payload.operations.length === 0))
+        || (append && nextCursor === cursor)) throw new Error('Invalid operation-history response')
       if (revision !== operationsRevision) return
-      store.set({ operations: payload.operations, operationsReadErrors: payload.errors, operationsLoading: false })
+      const current = store.getSnapshot()
+      const records = append ? [...(current.operations ?? [])] : []
+      const positions = new Map(records.map((record, index) => [record.operationId, index]))
+      for (const record of payload.operations) {
+        const index = positions.get(record.operationId)
+        if (index === undefined) {
+          positions.set(record.operationId, records.length)
+          records.push(record)
+        } else {
+          // A page boundary can overlap. Keep the stable position but accept
+          // the newest DTO so a changed operation is not rendered stale.
+          records[index] = record
+        }
+      }
+      // The Host reports unreadable records on every page, not only the one
+      // whose range contains them. Repeated diagnostics should remain one row.
+      const errors = [...new Map([
+        ...(append ? current.operationsReadErrors ?? [] : []), ...payload.errors,
+      ].map(issue => [JSON.stringify([issue?.id ?? issue?.operationId, issue?.code,
+        issue?.reason ?? issue?.message ?? String(issue)]), issue])).values()]
+      // A new read does not revalidate an earlier assessment, even when its DTO
+      // is unchanged. Unreadable IDs also retire permissions on retained rows.
+      const operationAssessments = append ? { ...current.operationAssessments } : {}
+      const operationErrors = append ? { ...current.operationErrors } : {}
+      for (const id of [...payload.operations.map(record => record.operationId),
+        ...payload.errors.map(issue => issue?.id ?? issue?.operationId)]) {
+        delete operationAssessments[id]
+        delete operationErrors[id]
+      }
+      store.set({ operations: records, operationsReadErrors: errors, operationsNextCursor: nextCursor ?? null,
+        operationAssessments, operationErrors,
+        operationsLoading: false, operationsError: null, operationsAppendError: null })
     } catch (error) {
       if (revision !== operationsRevision) return
-      store.set({ operationsLoading: false, operationsError: messageOf(error) })
+      store.set({ operationsLoading: false,
+        ...(append ? { operationsAppendError: messageOf(error) } : { operationsError: messageOf(error) }) })
     }
   }
+  const loadMoreOperations = () => refreshOperations(true)
   const assessOperation = async (operation, retry = false) => {
     const operationId = operation?.operationId
     const snapshot = store.getSnapshot()
-    if (typeof operationId !== 'string' || !operationId || backupManagerBusy(snapshot)) return
+    if (typeof operationId !== 'string' || !operationId || backupManagerBusy(snapshot) || snapshot.operationsLoading) return
     const assessed = snapshot.operationAssessments?.[operationId]
     if (retry && assessed?.canRetryCaches !== true && assessed?.canRetryAttachment !== true && assessed?.canRecoverBackup !== true) return
     operationsRevision += 1
+    // Consume the old result before starting a new attempt. Only a successful
+    // response can grant another retry; a failed check must not revive it.
+    const operationAssessments = { ...snapshot.operationAssessments }
+    delete operationAssessments[operationId]
     store.set({ operationBusy: { id: operationId, retry }, operationsLoading: false,
+      operationAssessments,
       operationErrors: { ...snapshot.operationErrors, [operationId]: null } })
     try {
       const payload = await call(retry ? 'operation-retry' : 'operation-check', { operationId })
@@ -1866,6 +2022,11 @@ function createActions(ctx) {
   const verifyBackup = async backup => {
     const path = backup?.path
     if (typeof path !== 'string' || !path || backupManagerBusy(store.getSnapshot())) return null
+    const isCurrent = () => {
+      const backups = store.getSnapshot().backups
+      return !Array.isArray(backups) || sameBackupVersion(backup, backups.find(item => item.path === path))
+    }
+    if (!isCurrent()) return null
     store.set({ verificationBusy: path, backupVerifications: { ...store.getSnapshot().backupVerifications,
       [path]: { loading: true, data: null, error: null } } })
     try {
@@ -1874,10 +2035,12 @@ function createActions(ctx) {
       if (verification?.path !== path || !['healthy', 'invalid', 'limited'].includes(verification.status)
         || typeof verification.verifiedAt !== 'string' || !Array.isArray(verification.errors)
         || !verification.checks || typeof verification.checks !== 'object') throw new Error('Invalid backup-verification response')
+      if (!isCurrent()) return null
       store.set({ backupVerifications: { ...store.getSnapshot().backupVerifications,
         [path]: { loading: false, data: verification, error: null } } })
       return verification
     } catch (error) {
+      if (!isCurrent()) return null
       const message = messageOf(error)
       store.set({ backupVerifications: { ...store.getSnapshot().backupVerifications,
         [path]: { loading: false, data: null, error: message } } })
@@ -1897,7 +2060,8 @@ function createActions(ctx) {
     const targets = selectedBackupSnapshot()
     if (targets.length === 0) return null
     const selected = targets.map(backup => backup.path)
-    store.set({ backupBatchBusy: { kind: 'prepare', done: 0, total: targets.length }, backupBatchResult: null, backupError: null, removePending: null })
+    store.set({ backupBatchBusy: { kind: 'prepare', done: 0, total: targets.length }, backupBatchResult: null, backupError: null, removePending: null,
+      backupRemovalPending: null, backupFilesExpanded: false, cleanupDialogRevision: initial.cleanupDialogRevision + 1, cleanupRemovalPlan: null, cleanupRemovalError: null })
     const failures = []
     for (let index = 0; index < targets.length; index += 1) {
       const backup = targets[index]
@@ -1908,21 +2072,29 @@ function createActions(ctx) {
     const current = store.getSnapshot()
     const stillSelected = selected.every(path => current.backupSelection.includes(path))
     const live = new Map((current.backups ?? []).map(backup => [backup.path, backup]))
-    const frozen = targets.map(backup => live.get(backup.path)).filter(Boolean)
     store.set({ backupBatchBusy: null })
-    if (!stillSelected || frozen.length !== targets.length || current.dialog !== 'backups' || current.backupView !== 'backups') return null
+    if (current.dialog !== 'backups' || current.backupView !== 'backups') return null
+    if (targets.some(backup => !sameBackupVersion(backup, live.get(backup.path)))) {
+      store.set({ backupRemovalPending: null, removeScope: 'session', backupStatus: { key: 'dialog.backups.selectionChanged' }, backupError: null })
+      return null
+    }
+    if (!stillSelected) return null
     if (failures.length > 0) {
       store.set({ backupBatchResult: { kind: 'prepare', total: targets.length, succeeded: targets.length - failures.length, failed: failures.length, items: failures } })
       return null
     }
-    store.set({ backupRemovalPending: frozen, removePending: null, removeScope: 'session', backupBatchResult: null })
-    return frozen
+    store.set({ backupRemovalPending: targets, removePending: null, removeScope: 'session', backupBatchResult: null })
+    return targets
   }
   const removeSelectedBackups = async () => {
     const initial = store.getSnapshot()
     const pending = Array.isArray(initial.backupRemovalPending) ? [...initial.backupRemovalPending] : []
     if (backupManagerBusy(initial) || initial.dialog !== 'backups' || initial.backupView !== 'backups' || pending.length === 0) return null
     const currentByPath = new Map((initial.backups ?? []).map(backup => [backup.path, backup]))
+    if (pending.some(backup => !sameBackupVersion(backup, currentByPath.get(backup?.path)))) {
+      store.set({ backupRemovalPending: null, removeScope: 'session', backupStatus: { key: 'dialog.backups.selectionChanged' }, backupError: null })
+      return null
+    }
     const targets = pending.map(backup => currentByPath.get(backup?.path)).filter(Boolean)
     if (targets.length !== pending.length || targets.some(backup => {
       const entry = initial.backupContents?.[backup.path]
@@ -1935,30 +2107,67 @@ function createActions(ctx) {
     }
     const scopes = targets.map(backup => backupDeletionScopeForFiles(initial.removeScope, backupFileOptions(initial, [backup.path])))
     backupsRevision += 1
-    store.set({ backupBatchBusy: { kind: 'remove', done: 0, total: targets.length }, backupsLoading: false, backupRemovalPending: null, backupStatus: null, backupError: null, backupBatchResult: null })
-    const items = []
-    for (let index = 0; index < targets.length; index += 1) {
-      const backup = targets[index]
-      try {
-        const result = await removeBackupRequest(backup, scopes[index])
-        items.push(result)
-        forgetBackup(backup.path)
-      } catch (error) {
-        items.push({ path: backup.path, title: backup.title ?? backup.path, success: false,
-          error: messageOf(error), operationId: error?.operationId ?? null })
+    store.set({ backupBatchBusy: { kind: 'remove', done: 0, total: targets.length }, backupsLoading: false, backupRemovalPending: null, backupStatus: null, backupError: null, backupBatchResult: null,
+      backupHealthScan: null, backupHealthRevision: initial.backupHealthRevision + 1,
+      cleanupDialogRevision: initial.cleanupDialogRevision + 1, cleanupRemovalPlan: null, cleanupRemovalError: null })
+    let items
+    let requests = []
+    try {
+      requests = targets.map((backup, index) => ({ path: backup.path, deletionScope: scopes[index], operationId: newOperationId() }))
+      store.set({ operationFailureId: null, operationWarning: null, operationWarnings: [], backupVerifications: {} })
+      let payload = await call('remove-batch', { items: requests })
+      const pendingShared = (Array.isArray(payload?.items) ? payload.items : [])
+        .filter(item => item?.error?.details?.sharedConfirmationRequired === true)
+      if (pendingShared.length > 0) {
+        const shared = pendingShared.flatMap(item => item.error.details.sharedRetained ?? [])
+          .map(item => item?.path || item?.id).filter(Boolean)
+        if (typeof globalThis.confirm === 'function'
+          && globalThis.confirm(`${t('dialog.backups.sharedConfirmation')}\n${[...new Set(shared)].join('\n')}`)) {
+          payload = await call('remove-batch', { items: requests, confirmShared: true })
+        }
       }
-      store.set({ backupBatchBusy: { kind: 'remove', done: index + 1, total: targets.length } })
+      if (!Array.isArray(payload?.items) || payload.items.length !== requests.length) throw new Error('Invalid batch-removal response; check operation history before retrying')
+      const byPath = new Map(payload.items.map(item => [item?.path, item]))
+      if (byPath.size !== requests.length || requests.some(request => {
+        const item = byPath.get(request.path)
+        return item?.operationId !== request.operationId || typeof item?.success !== 'boolean'
+          || (!item.success && typeof item.error?.message !== 'string')
+      })) throw new Error('Invalid batch-removal response; check operation history before retrying')
+      items = targets.map((backup, index) => {
+        const item = byPath.get(backup.path)
+        const receipt = backupRemovalReceipt(backup, item.result, item.error?.details, requests[index].operationId)
+        if (!receipt.valid || (item.success && (!item.result || receipt.backupRetained))) return {
+          path: backup.path, title: backup.title ?? backup.path, success: null, outcomeUnknown: true,
+          backupTrashed: false, error: 'Invalid batch-removal response; check operation history before retrying', operationId: requests[index].operationId,
+        }
+        const result = item.success
+          ? backupRemovalResult(backup, receipt.removed, requests[index].operationId, item.recordingWarning)
+          : backupRemovalFailure(backup, item.error, item.result, requests[index].operationId, item.recordingWarning)
+        if (result.success === true || result.backupTrashed) forgetBackup(backup.path)
+        return result
+      })
+    } catch (error) {
+      items = targets.map((backup, index) => ({ path: backup.path, title: backup.title ?? backup.path, success: null, outcomeUnknown: true,
+        error: messageOf(error), operationId: requests[index]?.operationId ?? null }))
+    } finally {
+      store.set({ cleanupFileRevision: store.getSnapshot().cleanupFileRevision + 1 })
     }
-    const succeeded = items.filter(item => item.success).length
-    let result = { kind: 'remove', total: items.length, succeeded, failed: items.length - succeeded, items }
+    store.set({ backupBatchBusy: { kind: 'remove', done: items.length, total: targets.length } })
+    const succeeded = items.filter(item => item.success === true).length
+    const failed = items.filter(item => item.success === false).length
+    const unknown = items.filter(item => item.outcomeUnknown === true).length
+    let result = { kind: 'remove', total: items.length, succeeded, failed, unknown, items }
     store.set({ removeScope: 'session', removePending: null, backupRemovalPending: null, backupBatchResult: result })
-    const refreshError = await refreshBackups({ silent: true })
+    // A retention receipt keeps the confirmed rows and choices until the user
+    // explicitly refreshes or starts a newly confirmed operation.
+    const refreshError = items.some(item => item.backupRetained === true) ? null : await refreshBackups({ silent: true })
     if (refreshError) result = { ...result, refreshError: messageOf(refreshError) }
     store.set({ backupBatchBusy: null, backupBatchResult: result })
     return result
   }
   const scanBackupLibrary = async () => {
     if (backupManagerBusy(store.getSnapshot())) return null
+    const revision = store.getSnapshot().backupHealthRevision
     store.set({ backupHealthLoading: true, backupHealthScan: null })
     try {
       const payload = await call('health', {})
@@ -1969,31 +2178,25 @@ function createActions(ctx) {
         || typeof health.scannedAt !== 'string' || !Number.isFinite(Date.parse(health.scannedAt))
         || !counts || !['discovered', 'healthy', 'limited', 'invalid', 'unreadable', 'pending', 'issues'].every(key => Number.isSafeInteger(counts[key]) && counts[key] >= 0)
         || !Array.isArray(health.backups) || !Array.isArray(health.issues)) throw new Error('Invalid backup-library scan response')
+      if (revision !== store.getSnapshot().backupHealthRevision) return null
       store.set({ backupHealthScan: health })
       return health
     } catch (error) {
-      store.set({ backupHealthScan: { error: messageOf(error) } })
+      if (revision === store.getSnapshot().backupHealthRevision) store.set({ backupHealthScan: { error: messageOf(error) } })
       return null
     } finally {
       store.set({ backupHealthLoading: false })
     }
   }
 
-  const refreshCleanup = async () => {
-    store.set({ cleanupLoading: true, cleanupError: null, cleanupSettingsError: null, cleanupStatus: null })
-    try {
-      const payload = await call('cleanup-settings')
-      store.set({ cleanupSettings: cleanupSettingsOf(payload?.settings), cleanupLoading: false })
-    } catch (error) {
-      store.set({ cleanupLoading: false, cleanupSettings: null, cleanupError: messageOf(error), cleanupSettingsError: messageOf(error) })
-    }
-  }
-
+  let cleanupRemovalRequest = 0
   const previewCleanupRemoval = async (scope = 'selected') => {
     const snapshot = store.getSnapshot()
     if (backupManagerBusy(snapshot) || !cleanupFileViewActive(snapshot)) return null
     const revision = snapshot.cleanupDialogRevision
-    const isCurrent = () => cleanupFileViewActive(store.getSnapshot()) && store.getSnapshot().cleanupDialogRevision === revision
+    const owner = ++cleanupRemovalRequest
+    const ownsLock = () => store.getSnapshot().cleanupRemovalOwner === owner
+    const isCurrent = () => ownsLock() && cleanupFileViewActive(store.getSnapshot()) && store.getSnapshot().cleanupDialogRevision === revision
     const body = scope === 'all'
       ? { scope: 'all' }
       : {
@@ -2007,7 +2210,7 @@ function createActions(ctx) {
       store.set({ cleanupRemovalError: 'No files are selected' })
       return null
     }
-    store.set({ cleanupRemovalBusy: true, cleanupRemovalError: null, cleanupRemovalResult: null })
+    store.set({ cleanupRemovalBusy: true, cleanupRemovalOwner: owner, cleanupRemovalError: null, cleanupRemovalResult: null })
     try {
       const payload = await call('cleanup-remove-preview', body)
       const plan = payload?.plan
@@ -2015,25 +2218,29 @@ function createActions(ctx) {
       if (!plan || typeof plan.token !== 'string' || !plan.token || !Array.isArray(plan.files) || plan.files.length === 0
         || plan.count !== plan.files.length || plan.scope !== body.scope
         || !plan.files.every(cleanupFileSelectable)) throw new Error('Invalid cleanup removal preview')
-      store.set({ cleanupRemovalPlan: plan, cleanupRemovalBusy: false, cleanupRemovalError: null })
+      store.set({ cleanupRemovalPlan: plan, cleanupRemovalError: null })
       return plan
     } catch (error) {
-      if (isCurrent()) store.set({ cleanupRemovalBusy: false, cleanupRemovalError: messageOf(error) })
+      if (isCurrent()) store.set({ cleanupRemovalError: messageOf(error) })
       return null
+    } finally {
+      if (ownsLock()) store.set({ cleanupRemovalBusy: false, cleanupRemovalOwner: null })
     }
   }
 
   const confirmCleanupRemoval = async (acknowledged = false) => {
     const snapshot = store.getSnapshot()
     if (acknowledged !== true || !cleanupFileViewActive(snapshot) || backupManagerBusy(snapshot) || !snapshot.cleanupRemovalPlan?.token) return null
-    store.set({ cleanupRemovalBusy: true, cleanupRemovalError: null })
+    const owner = ++cleanupRemovalRequest
+    const ownsLock = () => store.getSnapshot().cleanupRemovalOwner === owner
+    store.set({ cleanupRemovalBusy: true, cleanupRemovalOwner: owner, cleanupRemovalError: null })
     try {
       const payload = await call('cleanup-remove', { token: snapshot.cleanupRemovalPlan.token, confirmed: true })
+      if (!ownsLock()) return null
       const result = payload?.result
       if (!result || !['removed', 'bytes', 'retained'].every(key => Number.isSafeInteger(result[key]) && result[key] >= 0)
         || !Array.isArray(result.failed)) throw new Error('Invalid cleanup removal result')
       store.set({
-        cleanupRemovalBusy: false,
         cleanupRemovalPlan: null,
         cleanupRemovalResult: result,
         cleanupRemovalError: null,
@@ -2042,11 +2249,12 @@ function createActions(ctx) {
         cleanupSelection: [],
         cleanupFileRevision: store.getSnapshot().cleanupFileRevision + 1,
       })
-      await refreshCleanup()
       return result
     } catch (error) {
-      store.set({ cleanupRemovalBusy: false, cleanupRemovalError: messageOf(error), cleanupRemovalPlan: null })
+      if (ownsLock()) store.set({ cleanupRemovalError: messageOf(error), cleanupRemovalPlan: null })
       return null
+    } finally {
+      if (ownsLock()) store.set({ cleanupRemovalBusy: false, cleanupRemovalOwner: null })
     }
   }
 
@@ -2055,54 +2263,15 @@ function createActions(ctx) {
     store.set({ cleanupRemovalPlan: null, cleanupRemovalError: null })
   }
 
-  const saveCleanupSetting = async (key, enabled) => {
-    store.set({ cleanupSaving: true, cleanupError: null, cleanupSettingsError: null, cleanupStatus: null })
-    try {
-      const payload = await call('cleanup-settings', { [key]: enabled })
-      if (typeof payload?.settings?.[key] !== 'boolean' || payload.settings[key] !== enabled) throw new Error('Cleanup setting was not saved')
-      store.set({ cleanupSettings: cleanupSettingsOf(payload.settings), cleanupSaving: false, cleanupStatus: { key: 'cleanup.saved' } })
-    } catch (error) {
-      // Preserve the previous acknowledged setting; a failed save must not show
-      // the proposed checkbox value as though the Host had accepted it.
-      store.set({ cleanupSaving: false, cleanupError: messageOf(error), cleanupSettingsError: messageOf(error) })
-    }
-  }
-
-  const saveCleanup = enabled => saveCleanupSetting('cleanupOnDelete', enabled)
-  const saveAttachmentCleanup = enabled => saveCleanupSetting('cleanupAttachmentsOnDelete', enabled)
-
-  const retryCleanup = async () => {
-    store.set({ cleanupSaving: true, cleanupError: null, cleanupStatus: null })
-    try {
-      const payload = await call('cleanup-retry', {})
-      if (!Array.isArray(payload?.results)) throw new Error('Invalid cleanup result')
-      const summary = cleanupSummary(payload.results)
-      const details = attachmentCleanupDetails(payload.results.filter(result => result?.kind === 'attachments'))
-      const status = summary.failed.length > 0
-        ? { key: 'cleanup.partial', params: { message: [...new Set(summary.failed.map(failure => failure?.reason ?? failure?.code ?? failure?.id ?? 'Unknown error'))].join('; ') } }
-        : payload.results.length === 0
-          ? { key: 'cleanup.none' }
-          : { key: 'cleanup.done', params: { count: summary.removed } }
-      store.set({
-        cleanupSettings: cleanupSettingsOf(payload.settings),
-        cleanupFileRevision: store.getSnapshot().cleanupFileRevision + 1,
-        cleanupSaving: false,
-        cleanupStatus: {
-          ...status,
-          ...(details.length > 0 ? { details } : {}),
-        },
-      })
-    } catch (error) {
-      store.set({ cleanupSaving: false, cleanupError: messageOf(error) })
-    }
-  }
-
   const loadCleanupInventory = () => call('cleanup-inventory')
   const loadCleanupFiles = sessionId => call('cleanup-files', { sessionId })
   const cleanupFileAction = (reference, action) => call('cleanup-file-action', {
     ...reference, action,
   })
-  return { deleteOne, loadDeletionPreview, backupOne, backupMany, deleteMany, refreshBackups, loadBackupContents, restoreOne, removeOne, prepareBackupRemoval, removeSelectedBackups, refreshOperations, checkOperation, retryOperation, verifyBackup, scanBackupLibrary, refreshCleanup, saveCleanup, saveAttachmentCleanup, retryCleanup, previewCleanupRemoval, confirmCleanupRemoval, cancelCleanupRemoval, loadCleanupInventory, loadCleanupFiles, cleanupFileAction }
+  const backupFileAction = (reference, action) => call('backup-file-action', {
+    path: reference.path, itemId: reference.itemId, itemToken: reference.itemToken, action,
+  })
+  return { deleteOne, backupOne, backupMany, deleteMany, refreshBackups, loadBackupContents, restoreOne, removeOne, prepareBackupRemoval, removeSelectedBackups, refreshOperations, loadMoreOperations, checkOperation, retryOperation, verifyBackup, scanBackupLibrary, previewCleanupRemoval, confirmCleanupRemoval, cancelCleanupRemoval, loadCleanupInventory, loadCleanupFiles, cleanupFileAction, backupFileAction }
 }
 
 // ---------------------------------------------------------------------------
@@ -2145,6 +2314,7 @@ function RowSelectCheckbox({ sessionId, t }) {
     },
     createElement(Checkbox, {
       checked: state.ids.includes(sessionId),
+      disabled: backupManagerBusy(state),
       onChange: () => store.toggleId(sessionId),
       label: t('row.toggle'),
       title: t('row.toggle'),
@@ -2162,6 +2332,7 @@ function SessionMenuItems({ sessionId, t, actions }) {
     null,
     createElement(MenuItemButton, {
       key: 'select',
+      disabled: backupManagerBusy(state),
       separatorBefore: true,
       icon: createElement(IconCheckOutlineRegular, { size: 14 }),
       onSelect: () => store.toggleFromMenu(sessionId),
@@ -2169,6 +2340,7 @@ function SessionMenuItems({ sessionId, t, actions }) {
     }),
     createElement(MenuItemButton, {
       key: 'backup',
+      disabled: backupManagerBusy(state),
       icon: createElement(IconArchiveOutlineRegular, { size: 14 }),
       onSelect: () => void actions.backupOne(sessionId),
       children: t('menu.backup'),
@@ -2183,6 +2355,7 @@ function FooterActions({ wide, t, actions }) {
     ? state.status.details
     : state.status?.details == null ? [] : [state.status.details]
   const announce = state.dialog !== 'backups'
+  const deleting = backupManagerBusy(state)
   const count = state.ids.length
   const children = []
   if (!state.selecting) {
@@ -2193,6 +2366,7 @@ function FooterActions({ wide, t, actions }) {
           key: 'select',
           size: 'sm',
           variant: 'outline',
+          disabled: deleting,
           onClick: () => store.enterSelecting(),
           children: t('footer.select'),
         },
@@ -2205,17 +2379,13 @@ function FooterActions({ wide, t, actions }) {
           key: 'backups',
           size: 'sm',
           variant: 'outline',
+          disabled: deleting,
           icon: createElement(IconArchiveOutlineRegular, { size: 14 }),
           onClick: () => store.openDialog('backups'),
           children: t('footer.backups'),
         },
       ),
     )
-    children.push(createElement(Button, {
-      key: 'cleanup', size: 'sm', variant: 'outline',
-      onClick: () => store.openDialog('cleanup'),
-      children: t('footer.cleanup'),
-    }))
   } else {
     children.push(createElement('span', { key: 'count', className: 'dshsb-count' }, t('footer.count', { count })))
     children.push(
@@ -2224,7 +2394,7 @@ function FooterActions({ wide, t, actions }) {
         {
           key: 'backup',
           size: 'sm',
-          disabled: count === 0,
+          disabled: deleting || count === 0,
           onClick: () => void actions.backupMany(state.ids),
           children: t('footer.backupSelected'),
         },
@@ -2236,7 +2406,7 @@ function FooterActions({ wide, t, actions }) {
         {
           key: 'delete',
           size: 'sm',
-          disabled: count === 0,
+          disabled: deleting || count === 0,
           onClick: () => store.openDialog('confirmDelete'),
           children: t('footer.deleteSelected'),
         },
@@ -2248,7 +2418,7 @@ function FooterActions({ wide, t, actions }) {
         {
           key: 'clear',
           size: 'sm',
-          disabled: count === 0,
+          disabled: deleting || count === 0,
           onClick: () => store.clearSelection(),
           children: t('footer.clear'),
         },
@@ -2257,7 +2427,7 @@ function FooterActions({ wide, t, actions }) {
     children.push(
       createElement(
         Button,
-        { key: 'exit', size: 'sm', onClick: () => store.exitSelecting(), children: t('footer.exit') },
+        { key: 'exit', size: 'sm', disabled: deleting, onClick: () => store.exitSelecting(), children: t('footer.exit') },
       ),
     )
   }
@@ -2272,79 +2442,15 @@ function FooterActions({ wide, t, actions }) {
     ),
     ...statusDetails.map((detail, index) => createElement('p', {
       key: `status-detail-${index}`,
-      className: ['status.attachmentsFailed', 'status.artifactsFailed', 'status.backupCleanupWarning'].includes(detail?.key) ? 'dshsb-error' : 'dshsb-status',
-      role: announce && ['status.attachmentsFailed', 'status.artifactsFailed', 'status.backupCleanupWarning'].includes(detail?.key) ? 'alert' : undefined,
+      className: ['status.attachmentsFailed', 'status.artifactsFailed', 'status.previewsFailed', 'status.backupCleanupWarning'].includes(detail?.key) ? 'dshsb-error' : 'dshsb-status',
+      role: announce && ['status.attachmentsFailed', 'status.artifactsFailed', 'status.previewsFailed', 'status.backupCleanupWarning'].includes(detail?.key) ? 'alert' : undefined,
       'aria-live': announce ? undefined : 'off',
     }, typeof detail === 'string' ? detail : t(detail.key, detail.params ?? {})),
     ),
-    state.operationWarning && state.dialog !== 'backups' ? createElement('p', { className: 'dshsb-status', role: 'status' },
-      t('operations.recordingWarning', state.operationWarning)) : null,
+    ...(state.dialog !== 'backups' ? operationWarningsOf(state).map(warning => createElement('p', {
+      key: `recording-${warning.id}`, className: 'dshsb-status', role: 'status',
+    }, t('operations.recordingWarning', warning))) : []),
   )
-}
-
-function deletionFileDecision(file, scope) {
-  if (file?.disposition === 'unknown') return 'unknown'
-  if (file?.disposition === 'missing' || file?.status === 'missing') return 'missing'
-  if (!['attachments', 'artifacts', 'delivered', 'generated'].includes(file?.source)
-    || !['candidate', 'retained'].includes(file?.disposition)) return 'unknown'
-  const selected = file.source === 'attachments' ? scope === 'attachments' || scope === 'all'
-    : scope === 'generated' || scope === 'all'
-  return selected ? file.disposition : 'unselected'
-}
-
-function deletionPreviewSummary(state, sessionIds, scope) {
-  const summary = { count: 0, candidates: 0, retained: 0, missing: 0, unknown: 0, ready: true, blocked: false }
-  const selectedSource = source => source === 'attachments' ? scope === 'attachments' || scope === 'all'
-    : ['artifacts', 'delivered', 'generated'].includes(source) ? scope === 'generated' || scope === 'all' : scope !== 'session'
-  for (const sessionId of sessionIds) {
-    const entry = state.deletionPreviews?.[sessionId]
-    if (!entry?.data || entry.loading || entry.error || (Number.isFinite(entry.data.expiresAt) && entry.data.expiresAt <= Date.now())) { summary.ready = false; continue }
-    const group = entry.data
-    if (scope !== 'session' && (typeof group.token !== 'string' || !group.token || !Array.isArray(group.backups) || (group.errors ?? []).some(issue => selectedSource(issue?.source)))) summary.blocked = true
-    for (const file of Array.isArray(group.files) ? group.files : []) {
-      summary.count += 1
-      const decision = deletionFileDecision(file, scope)
-      if (decision === 'candidate') summary.candidates += 1
-      else if (decision === 'missing') summary.missing += 1
-      else if (decision === 'unknown') { summary.unknown += 1; if (selectedSource(file?.source)) summary.blocked = true }
-      else summary.retained += 1
-    }
-  }
-  if (scope === 'session') summary.blocked = false
-  else if (!summary.ready) summary.blocked = true
-  return summary
-}
-
-function deletionActionLabel(state, sessionIds, scope, t, stop = false, batch = false) {
-  const summary = deletionPreviewSummary(state, sessionIds, scope)
-  if (batch) return t(summary.ready && summary.candidates > 0 ? 'deleteScope.batchFilesAction' : 'deleteScope.batchAction', { count: sessionIds.length, files: summary.candidates })
-  const action = summary.ready && summary.candidates > 0 ? t('deleteScope.action.files', { count: summary.candidates }) : t(`deleteScope.action.${scope}`)
-  return `${stop ? t('deleteScope.stopPrefix') : ''}${action}`
-}
-
-function deletionFileOptions(state, sessionIds) {
-  const options = { attachments: { count: 0, unknown: false }, generated: { count: 0, unknown: false } }
-  const category = source => source === 'attachments' ? 'attachments' : ['artifacts', 'delivered', 'generated'].includes(source) ? 'generated' : null
-  const uncertain = source => { for (const kind of category(source) ? [category(source)] : Object.keys(options)) options[kind].unknown = true }
-  for (const id of sessionIds) {
-    const entry = state.deletionPreviews?.[id]
-    const group = entry?.data
-    if (!group || entry.loading || entry.error || !Array.isArray(group.files) || (Number.isFinite(group.expiresAt) && group.expiresAt <= Date.now())) { uncertain(); continue }
-    for (const file of group.files) {
-      if (file.disposition === 'missing' || (file.disposition !== 'unknown' && ['missing', 'backup-only'].includes(file.status))) continue
-      const kind = category(file.source)
-      if (kind) options[kind].count += 1
-      if (!kind || !['candidate', 'retained'].includes(file.disposition) || ['unsafe', 'unverified'].includes(file.status)) uncertain(file.source)
-    }
-    for (const issue of group.errors ?? []) uncertain(issue.source)
-    if (!Array.isArray(group.backups)) uncertain()
-  }
-  return options
-}
-
-function deletionScopeForFiles(value, options) {
-  const included = kind => (value === kind || value === 'all') && (options[kind].count > 0 || options[kind].unknown)
-  return included('generated') ? included('attachments') ? 'all' : 'generated' : included('attachments') ? 'attachments' : 'session'
 }
 
 /** Count only files actually included in a backup, keeping legacy gaps explicit. */
@@ -2375,73 +2481,8 @@ function backupDeletionScopeForFiles(value, options) {
   return included('generated') ? included('attachments') ? 'all' : 'generated' : included('attachments') ? 'attachments' : 'session'
 }
 
-function DeletionImpact({ sessionIds, scope, t, actions, open = true }) {
-  const state = useStore()
-  const [limit, setLimit] = useState(50)
-  const key = JSON.stringify(sessionIds)
-  useEffect(() => {
-    setLimit(50)
-    if (open && sessionIds.length > 0 && typeof actions.loadDeletionPreview === 'function') void actions.loadDeletionPreview(sessionIds)
-  }, [key, open, state.deletionPreviewRevision])
-  const summary = deletionPreviewSummary(state, sessionIds, scope)
-  const loading = sessionIds.some(id => state.deletionPreviews?.[id]?.loading)
-  const retry = () => { void actions.loadDeletionPreview(sessionIds, { force: true }) }
-  if (Object.values(deletionFileOptions(state, sessionIds)).every(option => option.count === 0 && !option.unknown)) return null
-  return createElement('section', { className: 'dshsb-delete-impact', 'aria-label': t('deleteImpact.title'), 'aria-busy': loading },
-    loading ? createElement('p', { className: 'dshsb-pending', role: 'status' }, t('deleteImpact.loading')) : null,
-    ...sessionIds.map(sessionId => {
-      const entry = state.deletionPreviews?.[sessionId]
-      const group = entry?.data
-      if (!group) return entry?.loading ? null : createElement('div', { key: sessionId },
-        createElement('p', { className: entry?.error ? 'dshsb-error' : 'dshsb-pending', role: entry?.error ? 'alert' : 'status' },
-          entry?.errorKey ? t(entry.errorKey) : t(entry?.error ? 'deleteImpact.partial' : 'deleteImpact.notLoaded')),
-        entry?.error ? createElement(Button, { size: 'sm', onClick: retry, children: t('deleteImpact.retry') }) : null,
-      )
-      const files = (Array.isArray(group.files) ? group.files : []).filter(file => file.disposition === 'unknown' || (file.disposition !== 'missing' && !['missing', 'backup-only'].includes(file.status)))
-      const errors = Array.isArray(group.errors) ? group.errors : []
-      const expired = Number.isFinite(group.expiresAt) && group.expiresAt <= Date.now()
-      const incomplete = errors.length > 0 || !Array.isArray(group.backups) || files.some(file => deletionFileDecision(file, 'all') === 'unknown')
-      if (files.length === 0 && !incomplete && !expired) return null
-      return createElement('div', { key: sessionId, className: 'dshsb-delete-impact-group' },
-        sessionIds.length > 1 ? createElement('p', { className: 'dshsb-itemTitle' }, group.title || sessionId) : null,
-        incomplete || expired ? createElement('p', { className: 'dshsb-error', role: 'alert' }, t(expired ? 'deleteImpact.changed' : 'deleteImpact.partial')) : null,
-        errors.length > 0 ? createElement('details', { className: 'dshsb-impact-diagnostics' },
-          createElement('summary', null, t('cleanup.fileDiagnostics')),
-          ...errors.map((issue, index) => createElement('p', { key: index }, issue.reason ?? issue.message ?? String(issue))),
-        ) : null,
-        files.length > 0 ? createElement('details', null,
-          createElement('summary', null, t('deleteImpact.files', { count: files.length })),
-          createElement('ul', { className: 'dshsb-impact-files' }, ...files.slice(0, limit).map(file => {
-            const decision = deletionFileDecision(file, scope)
-            const source = ['artifacts', 'attachments', 'delivered', 'generated'].includes(file.source) ? file.source : 'unknown'
-            const reasonCodes = ['verify-at-execution', 'final-backup-reference', 'upload-reference-checks', 'user-input', 'outside-owned-workspace', 'read-only-source', 'original-missing', 'source-unverified', 'upload-unverified']
-            const reasonKey = file.reasonCode === 'verify-at-execution' && file.kind === 'generated-directory' ? 'generated-directory' : file.reasonCode
-            const reason = reasonCodes.includes(file.reasonCode) ? t(`deleteImpact.reason.${reasonKey}`) : file.reason
-            return createElement('li', { key: `${file.source}:${file.id}`, 'data-decision': decision },
-              createElement('strong', null, file.name || file.names?.[0] || t('backupFiles.unnamed')),
-              createElement('span', { className: 'dshsb-backup-files-note' }, ` · ${t(`deleteImpact.source.${source}`)}${Number.isSafeInteger(file.bytes) && file.bytes >= 0 ? ` · ${formatBytes(file.bytes)}` : ''}`),
-              createElement('p', { className: 'dshsb-impact-decision' }, t(`deleteImpact.decision.${decision}`)),
-              decision !== 'unselected' && reason ? createElement('p', { className: 'dshsb-backup-files-note' }, reason) : null,
-              decision !== 'unselected' && file.reason && reason !== file.reason ? createElement('details', { className: 'dshsb-impact-diagnostics' },
-                createElement('summary', null, t('cleanup.fileDiagnostics')),
-                createElement('p', { className: 'dshsb-backup-files-note' }, file.reason),
-              ) : null,
-              ...[...new Set(Array.isArray(file.paths) ? file.paths : [])].map(path => createElement('code', { key: path, className: 'dshsb-impact-path' }, path)),
-            )
-          })),
-          files.length > limit ? createElement(Button, { size: 'sm', onClick: () => setLimit(value => value + 50), children: t('deleteImpact.more', { count: files.length - limit }) }) : null,
-        ) : null,
-        incomplete || expired ? createElement(Button, { size: 'sm', disabled: loading, onClick: retry, children: t('deleteImpact.retry') }) : null,
-      )
-    }),
-    summary.blocked ? createElement('p', { className: 'dshsb-error' }, t('deleteImpact.blocked')) : null,
-  )
-}
-
-function DeleteScopeOptions({ value, onChange, t, disabled = false, name = 'deletionScope', localePrefix = 'deleteScope', options = null }) {
-  const kinds = ['attachments', 'generated'].filter(kind => !options || (localePrefix === 'backupDeleteScope'
-    ? options[kind].count > 0 && !options[kind].unknown
-    : options[kind].count > 0 || options[kind].unknown))
+function DeleteScopeOptions({ value, onChange, t, disabled = false, name = 'deletionScope', localePrefix = 'backupDeleteScope', options = null }) {
+  const kinds = ['attachments', 'generated'].filter(kind => !options || (options[kind].count > 0 && !options[kind].unknown))
   if (kinds.length === 0) return null
   const selected = { attachments: value === 'attachments' || value === 'all', generated: value === 'generated' || value === 'all' }
   const toggle = (kind, event) => {
@@ -2458,7 +2499,7 @@ function DeleteScopeOptions({ value, onChange, t, disabled = false, name = 'dele
         type: 'checkbox', name: `${name}-${kind}`, value: kind, checked: selected[kind], disabled: disabled || (!!options?.[kind].unknown && !selected[kind]),
         onChange: event => toggle(kind, event),
       }),
-      createElement('span', null, t(`${localePrefix}.${kind}Option`), options ? t(options[kind].unknown ? 'deleteScope.unknown' : 'deleteScope.count', { count: options[kind].count }) : null,
+      createElement('span', null, t(`${localePrefix}.${kind}Option`), options ? t('backupDeleteScope.count', { count: options[kind].count }) : null,
         createElement('small', null, t(`${localePrefix}.${kind}OptionDesc`))),
     )),
   )
@@ -2467,25 +2508,19 @@ function DeleteScopeOptions({ value, onChange, t, disabled = false, name = 'dele
 /** The batch-delete confirmation. */
 function ConfirmDeleteDialog({ open, t, actions }) {
   const state = useStore()
+  const pending = useRef(false)
   const [busy, setBusy] = useState(false)
-  const options = deletionFileOptions(state, state.ids)
-  const scope = deletionScopeForFiles(state.batchDeleteScope, options)
   const close = () => {
-    if (!busy) store.closeDialog()
+    if (!pending.current && !busy) store.closeDialog()
   }
   const confirm = () => {
     const snapshot = store.getSnapshot()
     const ids = snapshot.ids
-    const scope = deletionScopeForFiles(snapshot.batchDeleteScope, deletionFileOptions(snapshot, ids))
-    if (busy || ids.length === 0) return
-    if (deletionPreviewSummary(snapshot, ids, scope).blocked) {
-      void actions.loadDeletionPreview(ids, { force: true })
-      return
-    }
-    const previewTokens = scope === 'session' ? {} : Object.fromEntries(ids.map(id => [id, snapshot.deletionPreviews[id].data.token]))
+    if (pending.current || busy || backupManagerBusy(snapshot) || snapshot.dialog !== 'confirmDelete' || ids.length === 0) return
+    pending.current = true
     setBusy(true)
     store.closeDialog()
-    void actions.deleteMany(ids, scope, { previewTokens }).finally(() => setBusy(false))
+    void actions.deleteMany(ids).finally(() => { pending.current = false; setBusy(false) })
   }
   return createElement(Modal, {
     open,
@@ -2493,12 +2528,6 @@ function ConfirmDeleteDialog({ open, t, actions }) {
     title: t('dialog.delete.title'),
     description: t('dialog.delete.description', { count: state.ids.length }),
     closeLabel: t('dialog.close'),
-    children: createElement(Fragment, null,
-      createElement(DeleteScopeOptions, {
-        name: 'batch-deletionScope', value: scope, options, onChange: store.setBatchDeleteScope, t, disabled: busy,
-      }),
-      createElement(DeletionImpact, { sessionIds: state.ids, scope, t, actions, open }),
-    ),
     footer: createElement(
       Fragment,
       null,
@@ -2510,76 +2539,145 @@ function ConfirmDeleteDialog({ open, t, actions }) {
         key: 'confirm',
         variant: 'primary',
         onClick: confirm,
-        disabled: busy || state.ids.length === 0 || deletionPreviewSummary(state, state.ids, scope).blocked,
-        children: deletionActionLabel(state, state.ids, scope, t, false, true),
+        disabled: busy || backupManagerBusy(state) || state.ids.length === 0,
+        children: t('dialog.delete.confirm', { count: state.ids.length }),
       }),
     ),
   })
 }
 
-/** Read-only manifest snapshot; scope changes alter every per-item status. */
-function BackupContents({ contents, backup, scope, t, actions }) {
+/** Open or locate the same validated archived file. */
+function BackupFileActions({ backup, item, desktop, t, actions }) {
+  const state = useStore()
+  const pending = useRef(false)
+  const [busy, setBusy] = useState(null)
+  const [error, setError] = useState(null)
+  const [completedAction, setCompletedAction] = useState(null)
+  const blocked = backupManagerBusy(state) || state.removePending !== null || Array.isArray(state.backupRemovalPending)
+  const eligible = desktop?.available === true && item.included === true && item.openable === true
+    && item.kind !== 'directory' && typeof item.id === 'string' && item.id.length > 0
+    && typeof item.itemToken === 'string' && item.itemToken.length > 0
+  const canReveal = typeof item.backupPath === 'string' && item.backupPath !== ''
+  const act = async action => {
+    const current = store.getSnapshot()
+    if (pending.current || !eligible || (action === 'reveal' && !canReveal)
+      || backupManagerBusy(current) || current.removePending !== null || Array.isArray(current.backupRemovalPending)) return
+    pending.current = true
+    setBusy(action)
+    setError(null)
+    setCompletedAction(null)
+    try {
+      const payload = await actions.backupFileAction({ path: backup.path, itemId: item.id, itemToken: item.itemToken }, action)
+      if (payload?.opened !== true) throw new Error('The Host did not acknowledge the file action')
+      setCompletedAction(action)
+    } catch (issue) { setError(messageOf(issue)) }
+    finally { pending.current = false; setBusy(null) }
+  }
+  if (!eligible) return null
+  return createElement('div', { className: 'dshsb-backup-file-actions', 'aria-busy': Boolean(busy) },
+    createElement('button', {
+      key: 'open', type: 'button', className: 'dshsb-file-button', disabled: Boolean(busy) || blocked,
+      'aria-label': t('backupFiles.openLabel', { name: item.names?.[0] || t('backupFiles.unnamed') }),
+      title: t('backupFiles.openTitle'), onClick: () => void act('open'),
+    }, t(busy === 'open' ? 'backupFiles.opening' : 'backupFiles.open')),
+    canReveal ? createElement('button', {
+      key: 'reveal', type: 'button', className: 'dshsb-file-button', disabled: Boolean(busy) || blocked,
+      title: t('backupFiles.revealTitle'), onClick: () => void act('reveal'),
+    }, t(busy === 'reveal' ? 'backupFiles.revealing' : desktop.fileManager === 'finder' ? 'cleanup.openFinder' : 'cleanup.openReveal')) : null,
+    completedAction ? createElement('span', { role: 'status', className: 'dshsb-backup-files-note' },
+      t(completedAction === 'reveal' ? 'cleanup.revealed' : 'backupFiles.opened')) : null,
+    error ? createElement('p', { role: 'alert', className: 'dshsb-error' }, t('cleanup.openError', { message: error })) : null,
+  )
+}
+
+/** A manifest lists captured files; opening and explicit verification check payload bytes. */
+function BackupContents({ contents, backup, scope, mode = 'removal', t, actions }) {
+  const browsing = mode === 'browse'
   const section = (children) => createElement('section', { className: 'dshsb-backup-files', 'aria-label': t('backupFiles.title') },
-    createElement('h4', { className: 'dshsb-backup-files-title' }, t('backupFiles.title')),
+    browsing ? null : createElement('h4', { className: 'dshsb-backup-files-title' }, t('backupFiles.title')),
     ...children,
   )
   if (!contents || contents.loading) return section([
     createElement('p', { className: 'dshsb-backup-files-note', role: 'status' }, t('backupFiles.loading')),
   ])
   if (contents.error) return section([
-    createElement('p', { className: 'dshsb-error', role: 'alert' }, t('backupFiles.loadFailed', { message: contents.error })),
+    createElement('p', { className: 'dshsb-error', role: 'alert' }, t(browsing ? 'backupFiles.browseLoadFailed' : 'backupFiles.loadFailed', { message: contents.error })),
     createElement(Button, { key: 'retry', size: 'sm', onClick: () => { void actions.loadBackupContents(backup, { force: true }) }, children: t('backupFiles.retry') }),
   ])
   const data = contents.data
   if (data?.available !== true) return section([
-    createElement('p', { className: 'dshsb-backup-files-note' }, t('backupFiles.unavailable')),
+    createElement('p', { className: 'dshsb-backup-files-note' }, t(browsing ? 'backupFiles.browseUnavailable' : 'backupFiles.unavailable')),
   ])
   const items = Array.isArray(data.items) ? data.items : []
   const categories = ['generated', 'artifacts', 'attachments']
   const partial = categories.some(category => data.declared?.[category] !== true)
-  if (!partial && items.length === 0 && categories.every(category => data.counts?.[category] === 0)) return null
-  const groups = categories.map(category => {
-    const heading = createElement('h5', { key: `${category}-heading`, className: 'dshsb-backup-files-category' }, t(`backupFiles.group.${category}`))
-    if (data.declared?.[category] !== true) return createElement(Fragment, { key: category },
-      heading,
-      createElement('p', { className: 'dshsb-backup-files-note' }, t('backupFiles.unknown')),
-    )
-    const groupItems = items.filter(item => item?.category === category)
-    if (groupItems.length === 0) return data.truncated === true && Number.isSafeInteger(data.counts?.[category]) && data.counts[category] > 0
-      ? createElement(Fragment, { key: category }, heading,
-        createElement('p', { className: 'dshsb-backup-files-note' }, t('backupFiles.categoryTruncated', { count: data.counts[category] })))
-      : null
+  if (!partial && data.truncated !== true && items.length === 0 && categories.every(category => data.counts?.[category] === 0)) return browsing
+    ? section([createElement('p', { className: 'dshsb-backup-files-note' }, t('backupFiles.sessionOnly'))])
+    : null
+  const groups = ['attachments', 'generated', 'other'].map(category => {
+    const groupItems = items.filter(item => sessionFileGroup(item?.category) === category)
+    const sourceCategories = categories.filter(source => sessionFileGroup(source) === category)
+    const countKnown = sourceCategories.length > 0 && sourceCategories.every(source => data.declared?.[source] === true
+      && Number.isSafeInteger(data.counts?.[source]) && data.counts[source] >= 0)
+    const count = countKnown ? sourceCategories.reduce((sum, source) => sum + data.counts[source], 0) : null
+    if (category === 'other' ? groupItems.length === 0 : count === 0 && groupItems.length === 0) return null
+    const label = t(`backupFiles.group.${category}`)
+    const heading = createElement('h5', { className: 'dshsb-backup-files-category' }, label,
+      countKnown ? ` · ${count}` : category === 'other' && data.truncated !== true ? ` · ${groupItems.length}` : '')
     const shouldAttemptCategory = category === 'attachments'
       ? scope === 'attachments' || scope === 'all'
-      : scope === 'generated' || scope === 'all'
-    return createElement(Fragment, { key: category }, heading,
-      createElement('ul', {
+      : category === 'generated' && (scope === 'generated' || scope === 'all')
+    return createElement('div', { key: category, className: 'dshsb-backup-file-group', 'data-file-group': category }, heading,
+      category === 'attachments' && groupItems.length > 0
+        ? createElement('p', { className: 'dshsb-backup-files-note' }, t('backupFiles.uploadHint')) : null,
+      category !== 'other' && !countKnown
+        ? createElement('p', { className: 'dshsb-backup-files-note' }, t('backupFiles.unknown')) : null,
+      groupItems.length === 0 && count > 0
+        ? createElement('p', { className: 'dshsb-backup-files-note' }, t('backupFiles.categoryTruncated', { count })) : null,
+      groupItems.length > 0 ? createElement('ul', {
         className: 'dshsb-backup-file-list',
         tabIndex: 0,
-        'aria-label': t(`backupFiles.group.${category}`),
+        'aria-label': label,
       }, ...groupItems.map(item => {
-        const attempt = item.included === true && shouldAttemptCategory
-        const statusKey = item.included !== true ? 'backupFiles.notIncluded' : attempt ? 'backupFiles.tryClean' : 'backupFiles.retain'
+        const attempt = !browsing && item.included === true && shouldAttemptCategory
+        const statusKey = browsing ? item.included === true ? null : 'backupFiles.excluded'
+          : item.included !== true ? 'backupFiles.notIncluded' : attempt ? 'backupFiles.tryClean' : 'backupFiles.retain'
+        const cleanup = browsing ? undefined : attempt ? 'attempt' : 'retain'
         const names = Array.isArray(item.names) && item.names.length > 0 ? item.names : [t('backupFiles.unnamed')]
-        const text = [t(`backupFiles.kind.${item.kind}`), ...names].join(' · ')
+        const text = names.join(' · ')
         return createElement('li', {
-          key: item.id,
+          key: `${item.category}:${item.id}`,
           className: 'dshsb-backup-file',
-          'data-cleanup': attempt ? 'attempt' : 'retain',
+          'data-cleanup': cleanup,
         },
         createElement('span', { className: 'dshsb-backup-file-name' },
           text,
-          Number.isSafeInteger(item.bytes) && item.bytes > 0 ? ` · ${formatBytes(item.bytes)}` : '',
+          item.kind === 'directory' ? ` · ${t('backupFiles.kind.directory')}` : '',
+          Number.isSafeInteger(item.bytes) && item.bytes >= 0 ? ` · ${formatBytes(item.bytes)}` : '',
           Number.isSafeInteger(item.moreNames) && item.moreNames > 0 ? ` · ${t('backupFiles.moreNames', { count: item.moreNames })}` : '',
         ),
-        createElement('span', { className: 'dshsb-backup-file-status', 'data-cleanup': attempt ? 'attempt' : 'retain' }, t(statusKey)),
+        statusKey ? createElement('span', { className: 'dshsb-backup-file-status', 'data-cleanup': cleanup }, t(statusKey)) : null,
+        createElement('div', { className: 'dshsb-backup-file-paths' },
+          ...[...new Set(Array.isArray(item.sourcePaths) ? item.sourcePaths.filter(path => typeof path === 'string' && path !== '') : [])].map(path =>
+            createElement('p', { key: path, className: 'dshsb-backup-file-path' },
+              t('backupFiles.sourcePath'), ' ', createElement('code', null, path))),
+          typeof item.backupPath === 'string' && item.backupPath !== ''
+            ? createElement('p', { className: 'dshsb-backup-file-path' },
+              t('backupFiles.backupPath'), ' ', createElement('code', null, item.backupPath)) : null,
+        ),
+        browsing && item.included === true && item.openable === true && item.kind !== 'directory'
+          && typeof item.id === 'string' && item.id.length > 0
+          && typeof item.itemToken === 'string' && item.itemToken.length > 0 && data.desktop?.available === true
+          ? createElement(BackupFileActions, { key: `${item.id}:${item.itemToken}`, backup, item, desktop: data.desktop, t, actions }) : null,
         )
-      })),
+      })) : null,
     )
   })
   const total = Object.values(data.counts ?? {}).reduce((sum, count) => sum + (Number.isSafeInteger(count) && count > 0 ? count : 0), 0)
   return section([
     ...(partial ? [createElement('p', { key: 'partial', className: 'dshsb-backup-files-note' }, t('backupFiles.partial'))] : []),
+    ...(browsing && data.desktop?.available === true && items.some(item => item.included === true && item.openable === true)
+      ? [createElement('p', { key: 'direct-open', className: 'dshsb-backup-files-note' }, t('backupFiles.directOpenHint'))] : []),
     ...groups,
     ...(data.truncated === true ? [createElement('p', { key: 'truncated', className: 'dshsb-backup-files-note' }, t('backupFiles.truncated', { count: total, shown: items.length }))] : []),
   ])
@@ -2588,16 +2686,21 @@ function BackupContents({ contents, backup, scope, t, actions }) {
 /** Read-only assessments expose only the limited follow-up actions offered by the Host. */
 function OperationHistory({ t, actions }) {
   const state = useStore()
-  const busy = backupManagerBusy(state)
+  const busy = backupManagerBusy(state) || state.operationsLoading
   const errors = Array.isArray(state.operationsReadErrors) ? state.operationsReadErrors : []
   const records = Array.isArray(state.operations) ? state.operations : []
   return createElement('div', { className: 'dshsb-operations', 'aria-busy': state.operationsLoading || busy },
     createElement(Button, { key: 'refresh-operations', size: 'sm', disabled: busy || state.operationsLoading,
       onClick: () => void actions.refreshOperations(), children: t('operations.refresh') }),
-    state.operationsLoading ? createElement('p', { role: 'status', className: 'dshsb-pending' }, t('operations.loading')) : null,
+    state.operationsLoading && !state.operationsNextCursor ? createElement('p', { role: 'status', className: 'dshsb-pending' }, t('operations.loading')) : null,
     state.operationsError ? createElement('p', { role: 'alert', className: 'dshsb-error' }, t('operations.error', { message: state.operationsError })) : null,
-    ...errors.map((issue, index) => createElement('p', { key: `read-error-${index}`, className: 'dshsb-error' },
-      t('operations.recordError', { message: String(issue?.reason ?? issue?.message ?? issue) }))),
+    // Read diagnostics arrive after a successful page load, so the live region
+    // has to exist before its text does; otherwise assistive technology has
+    // nothing to announce. It stays mounted and empty instead of appearing
+    // together with its first message.
+    createElement('div', { className: 'dshsb-diagnostics', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' },
+      ...errors.map((issue, index) => createElement('p', { key: `read-error-${index}`, className: 'dshsb-error' },
+        t('operations.recordError', { message: String(issue?.reason ?? issue?.message ?? issue) })))),
     records.length === 0 && !state.operationsLoading && !state.operationsError && errors.length === 0
       ? createElement('p', { className: 'dshsb-empty' }, t('operations.empty')) : null,
     createElement('ul', { className: 'dshsb-list' }, ...records.map(record => {
@@ -2605,6 +2708,8 @@ function OperationHistory({ t, actions }) {
       const assessment = state.operationAssessments?.[id]
       const issue = state.operationErrors?.[id]
       const working = state.operationBusy?.id === id
+      const receipt = backupRemovalReceipt({ path: record.path }, record.receipt, null, id)
+      const recordingWarning = recordingWarningOf(record)
       const status = ['running', 'completed', 'failed'].includes(record.status) ? t(`operations.status.${record.status}`) : String(record.status ?? '')
       const stageKey = `operations.stage.${record.stage}`
       const translatedStage = t(stageKey)
@@ -2613,8 +2718,6 @@ function OperationHistory({ t, actions }) {
       const authorizationDetails = authorization && typeof authorization === 'object' ? [
         ...(DELETION_SCOPES.includes(authorization.deletionScope) ? [t(`deleteScope.${authorization.deletionScope}`)] : []),
         ...(authorization.stopActivity === true ? [t('operations.stopActivity')] : []),
-        ...(typeof authorization.keepBackup === 'boolean'
-          ? [t(authorization.keepBackup ? 'operations.keepBackup' : 'operations.consumeBackup')] : []),
       ] : []
       const retry = (flag, label) => assessment?.[flag] === true ? createElement(Button, {
         key: flag, size: 'sm', disabled: busy, onClick: () => void actions.retryOperation(record), children: t(label),
@@ -2623,12 +2726,20 @@ function OperationHistory({ t, actions }) {
         createElement('div', { className: 'dshsb-itemMain' },
           createElement('span', { className: 'dshsb-itemTitle' }, t(`operations.kind.${record.kind}`), ' · ', status),
           createElement('span', { className: 'dshsb-itemMeta' }, formatWhen(record.updatedAt ?? record.createdAt)),
-          createElement('code', { className: 'dshsb-impact-path' }, String(record.sessionId ?? record.path ?? '')),
+          record.sessionId ? createElement('code', { className: 'dshsb-impact-path' }, String(record.sessionId)) : null,
+          record.path ? createElement('p', { className: 'dshsb-backup-location' },
+            t('operations.backupPath'), ' ', createElement('code', { className: 'dshsb-impact-path' }, String(record.path))) : null,
+          receipt.backupTrashed ? createElement(Fragment, null,
+            createElement('p', { className: 'dshsb-backup-location' }, t('operations.trashPath'), ' ',
+              createElement('code', { className: 'dshsb-impact-path' }, receipt.removed.trashPath)),
+            createElement('p', { className: 'dshsb-backup-files-note' }, t('operations.trashReceiptHint')),
+          ) : null,
           createElement('span', { className: 'dshsb-itemMeta' }, t('operations.id', { id })),
           createElement('span', { className: 'dshsb-itemMeta' }, t('operations.stage', { stage })),
           authorizationDetails.length > 0 ? createElement('span', { className: 'dshsb-itemMeta' },
             t('operations.authorization', { details: authorizationDetails.join(' · ') })) : null,
           record.error ? createElement('p', { className: 'dshsb-error' }, messageOf(record.error)) : null,
+          recordingWarning ? createElement('p', { className: 'dshsb-itemWarn' }, t('operations.recordingWarning', { id, message: recordingWarning })) : null,
           assessment ? createElement('p', { role: 'status', className: 'dshsb-status' }, assessment.summary) : null,
           issue ? createElement('p', { role: 'alert', className: 'dshsb-error' }, t('operations.actionError', { message: issue })) : null,
           assessment?.canRetryCaches === true || assessment?.canRetryAttachment === true || assessment?.canRecoverBackup === true
@@ -2644,6 +2755,15 @@ function OperationHistory({ t, actions }) {
         ),
       )
     })),
+    state.operationsNextCursor ? createElement('div', { className: 'dshsb-operation-pagination' },
+      state.operationsLoading ? createElement('p', { role: 'status', className: 'dshsb-pending' }, t('operations.moreLoading')) : null,
+      state.operationsAppendError ? createElement('p', { role: 'alert', className: 'dshsb-error' },
+        t('operations.moreError', { message: state.operationsAppendError })) : null,
+      createElement(Button, { key: 'load-more-operations', size: 'sm', disabled: busy,
+        onClick: () => void actions.loadMoreOperations(),
+        children: t(state.operationsLoading ? 'operations.moreLoading' : state.operationsAppendError ? 'operations.moreRetry' : 'operations.more'),
+      }),
+    ) : null,
   )
 }
 
@@ -2675,16 +2795,21 @@ function BackupSelectionToolbar({ t, actions }) {
     progress ? createElement('p', { className: 'dshsb-pending', role: 'status' },
       t(`dialog.backups.batchProgress.${progress.kind}`, { done: progress.done, total: progress.total })) : null,
     result ? createElement('section', { className: 'dshsb-backup-batch-results', 'data-kind': result.kind, role: 'status' },
-      createElement('p', null, t(`dialog.backups.batchResult.${result.kind}`, { succeeded: result.succeeded, failed: result.failed })),
+      createElement('p', null, t(`dialog.backups.batchResult.${result.unknown > 0 ? 'unconfirmed' : result.kind}`,
+        { succeeded: result.succeeded, failed: result.failed, unknown: result.unknown })),
       result.refreshError ? createElement('p', { className: 'dshsb-error' }, result.refreshError) : null,
       Array.isArray(result.items) && result.items.length > 0 ? createElement('details', { className: 'dshsb-backup-batch-details' },
         createElement('summary', null, t('dialog.backups.batchResult.details', { count: result.items.length })),
         createElement('ul', null, ...result.items.map((item, index) => createElement('li', { key: `${item.path ?? index}:${index}` },
           createElement('strong', null, item.title || item.path || ''), ' · ',
-          item.success === true && result.kind === 'remove' ? t('dialog.backups.batchResult.removed')
+          item.outcomeUnknown === true ? t('dialog.backups.batchResult.unknown')
+            : item.backupRetained === true ? t('error.backupRetained', { message: item.reason ?? item.error ?? '' })
+            : result.kind === 'remove' && item.backupTrashed === true ? t('status.backupTrashed')
+            + (item.success === true ? '' : ` · ${t('dialog.backups.batchResult.followUpFailed', { message: item.error ?? '' })}`)
+            : item.success === true && result.kind === 'remove' ? t('status.backupRemoved')
             : item.success !== true ? t('dialog.backups.batchResult.failed', { message: item.error ?? item.warning ?? '' }) : '',
-          item.operationId ? createElement('p', { className: 'dshsb-itemMeta' }, t('operations.failureId', { id: item.operationId })) : null,
-          item.warning ? createElement('p', { className: 'dshsb-itemWarn' }, item.warning) : null,
+          item.operationId && !item.warning ? createElement('p', { className: 'dshsb-itemMeta' }, t('operations.id', { id: item.operationId })) : null,
+          item.warning ? createElement('p', { className: 'dshsb-itemWarn' }, t('operations.recordingWarning', { id: item.operationId, message: item.warning })) : null,
           Array.isArray(item.details) ? item.details.map((detail, detailIndex) => createElement('p', { key: detailIndex, className: 'dshsb-itemMeta' },
             typeof detail === 'string' ? detail : t(detail.key, detail.params ?? {}))) : null,
         ))),
@@ -2714,14 +2839,15 @@ function BackupRemovalConfirmation({ t, actions }) {
   const confirm = () => {
     const current = store.getSnapshot()
     if (!Array.isArray(current.backupRemovalPending) || current.backupRemovalPending.length !== backups.length
-      || current.backupRemovalPending.some((backup, index) => backup.path !== backups[index].path)
-      || !Array.isArray(current.backups) || backups.some(backup => !current.backups.some(item => item.path === backup.path))) return
+      || current.backupRemovalPending.some((backup, index) => !sameBackupVersion(backup, backups[index]))
+      || !Array.isArray(current.backups) || backups.some(backup => !sameBackupVersion(backup, current.backups.find(item => item.path === backup.path)))) return
     const currentContents = backups.map(backup => current.backupContents?.[backup.path])
     if (currentContents.some(entry => !entry || entry.loading === true || entry.error != null || entry.data == null)) return
     void actions.removeSelectedBackups()
   }
   return createElement('section', { className: 'dshsb-backup-batch-remove', role: 'group', 'aria-label': t('dialog.backups.batchRemoveTitle', { count: backups.length }), 'aria-busy': busy || undefined },
     createElement('p', { className: 'dshsb-itemTitle' }, t('dialog.backups.batchRemoveTitle', { count: backups.length })),
+    createElement('p', { className: 'dshsb-pending' }, t('dialog.backups.removeDescription')),
     createElement(DeleteScopeOptions, { name: 'batch-backup-deletionScope', localePrefix: 'backupDeleteScope',
       value: scope, options, onChange: store.setRemoveScope, t, disabled: busy }),
     backups.map((backup, index) => {
@@ -2750,9 +2876,13 @@ function BackupRemovalConfirmation({ t, actions }) {
   )
 }
 
-/** One backup row: metadata, verification, restore, and an explicit scoped remove confirmation. */
+/** One backup row: session title, time, size, and backup actions. */
 function BackupRow({ backup, pending, t, actions }) {
   const state = useStore()
+  const [expanded, setExpanded] = useState(false)
+  useEffect(() => {
+    if (expanded && !pending) void actions.loadBackupContents(backup)
+  }, [expanded, pending, backup])
   const busy = backupManagerBusy(state)
   const batchPending = Array.isArray(state.backupRemovalPending)
   const blocked = busy || batchPending
@@ -2766,28 +2896,21 @@ function BackupRow({ backup, pending, t, actions }) {
   const contentsReady = contents !== undefined && contents.loading !== true && contents.error == null && contents.data != null
   const hasContents = !contentsReady || Object.values(options).some(option => option.count > 0 || option.unknown)
   const confirmationId = `dshsb-backup-remove-${encodeURIComponent(backup.path)}`
+  const contentsId = `dshsb-backup-contents-${encodeURIComponent(backup.path)}`
   const restore = () => {
     const snapshot = store.getSnapshot()
     if (backupManagerBusy(snapshot) || Array.isArray(snapshot.backupRemovalPending) || snapshot.removePending !== null || backup.restorable === false) return
     if (Array.isArray(snapshot.backups) && !snapshot.backups.includes(backup)) return
-    void actions.restoreOne(backup, { keepBackup: snapshot.restoreKeepBackup?.[backup.path] === true })
+    void actions.restoreOne(backup)
   }
   const confirm = () => {
     const snapshot = store.getSnapshot()
     const loaded = snapshot.backupContents?.[backup.path]
     if (backupManagerBusy(snapshot) || Array.isArray(snapshot.backupRemovalPending) || snapshot.removePending !== backup.path
       || loaded === undefined || loaded.loading === true || loaded.error != null || loaded.data == null) return
-    if (Array.isArray(snapshot.backups) && !snapshot.backups.some(item => item.path === backup.path)) return
+    if (Array.isArray(snapshot.backups) && !sameBackupVersion(backup, snapshot.backups.find(item => item.path === backup.path))) return
     void actions.removeOne(backup, backupDeletionScopeForFiles(snapshot.removeScope, backupFileOptions(snapshot, [backup.path])))
   }
-  const version = Number.isSafeInteger(backup.version) && backup.version > 0 ? backup.version : null
-  const payloadsKnown = ['generated', 'artifacts', 'attachments'].every(field => typeof backup.payloads?.[field] === 'boolean')
-  const capabilities = payloadsKnown ? [
-    ...(backup.payloads.generated ? ['generatedPayload'] : []),
-    ...(backup.payloads.artifacts ? ['artifactPayload'] : []),
-    ...(backup.payloads.attachments ? ['attachmentPayload'] : version === 3 ? ['attachmentReferences'] : version >= 4 ? ['attachmentMissing'] : []),
-  ] : ['payloadUnknown']
-  if (capabilities.length === 0) capabilities.push('noPayload')
   const inconsistent = Array.isArray(backup.inconsistent) ? backup.inconsistent.length : 0
   const notices = []
   if (backup.warning) notices.push(backup.warning)
@@ -2814,32 +2937,28 @@ function BackupRow({ backup, pending, t, actions }) {
         { className: 'dshsb-itemMeta' },
         `${formatWhen(backup.createdAt)} · ${formatBytes(backup.bytes)}`,
       ),
-      createElement('details', { className: 'dshsb-backup-metadata' },
-        createElement('summary', null, t('dialog.backups.metadata')) ,
-        createElement('span', { className: 'dshsb-itemMeta' },
-        version === null ? t('dialog.backups.versionUnknown') : t('dialog.backups.version', { version }),
-        ),
-        ...capabilities.map(capability => createElement('span', { key: capability, className: 'dshsb-itemMeta' }, t(`dialog.backups.${capability}`))),
-      ),
+      createElement('p', { className: 'dshsb-backup-location' },
+        t('backupFiles.location'), ' ', createElement('code', null, backup.path)),
       ...notices.map((notice, index) => createElement('p', { key: `backup-notice-${index}`, className: 'dshsb-itemWarn' }, notice)),
-      createElement('label', { className: 'dshsb-restore-keep' },
-        createElement('input', { type: 'checkbox', name: 'keepBackup', checked: state.restoreKeepBackup?.[backup.path] === true, disabled: rowActionsBlocked,
-          onChange: event => {
-            const current = store.getSnapshot()
-            if (!backupManagerBusy(current) && !Array.isArray(current.backupRemovalPending)) store.set({ restoreKeepBackup: { ...current.restoreKeepBackup, [backup.path]: event.target.checked === true } })
-          } }),
-        t('dialog.backups.keepBackup'),
-      ),
       verification?.data ? createElement('div', { className: 'dshsb-backup-verification' },
         createElement('p', { className: verification.data.status === 'invalid' ? 'dshsb-error' : 'dshsb-status', role: verification.data.status === 'invalid' ? 'alert' : 'status' },
           t('verification.summary', { status: t(`verification.${verification.data.status}`), time: formatWhen(verification.data.verifiedAt) })),
         verificationChecks.length + verificationErrors.length > 0 ? createElement('details', { className: 'dshsb-verification-details' },
           createElement('summary', null, t('verification.details', { count: verificationChecks.length + verificationErrors.length })),
-          ...verificationChecks.map(([part, check]) => createElement('p', { key: part, className: 'dshsb-itemMeta' },
-            t(`verification.part.${part}`), ' · ', t(`verification.${['healthy', 'invalid', 'unverified'].includes(check?.status) ? check.status : 'unverified'}`),
-            check?.legacy === true ? ` · ${t('verification.legacy')}` : '',
-            check?.reason ? ` · ${check.reason}` : '',
-          )),
+          ...verificationChecks.map(([part, check]) => {
+            const count = Number.isSafeInteger(check?.count) && check.count >= 0 ? check.count : null
+            const skipped = Number.isSafeInteger(check?.skipped) && check.skipped > 0 ? check.skipped : 0
+            let status = ['healthy', 'absent', 'limited', 'invalid', 'unverified'].includes(check?.status) ? check.status : 'unverified'
+            if (['healthy', 'absent'].includes(status) && skipped > 0) status = 'limited'
+            else if (status === 'healthy' && part !== 'logs' && count === 0) status = 'absent'
+            return createElement('p', { key: part, className: 'dshsb-itemMeta' },
+              t(`verification.part.${part}`), ' · ', t(`verification.${['healthy', 'limited'].includes(status) ? `check.${status}` : status}`),
+              count !== null ? ` · ${t('verification.count', { count })}` : '',
+              skipped > 0 ? ` · ${t('verification.skipped', { count: skipped })}` : '',
+              check?.legacy === true ? ` · ${t('verification.legacy')}` : '',
+              check?.reason ? ` · ${check.reason}` : '',
+            )
+          }),
           ...verificationErrors.map((issue, index) => createElement('p', { key: `verify-error-${index}`, className: 'dshsb-error' }, String(issue?.reason ?? issue?.message ?? issue))),
         ) : null,
       ) : null,
@@ -2879,6 +2998,14 @@ function BackupRow({ backup, pending, t, actions }) {
         children: t('dialog.backups.remove'),
       }),
     ),
+    !pending ? createElement('div', { className: 'dshsb-backup-inline-files' },
+      createElement('button', {
+        type: 'button', className: 'dshsb-files-toggle', disabled: busy,
+        'aria-expanded': expanded, 'aria-controls': contentsId,
+        onClick: () => { if (!backupManagerBusy(store.getSnapshot())) setExpanded(value => !value) },
+      }, t('backupFiles.details'), createElement('span', { 'aria-hidden': true }, expanded ? '−' : '+')),
+      expanded ? createElement('div', { id: contentsId }, createElement(BackupContents, { contents, backup, mode: 'browse', t, actions })) : null,
+    ) : null,
     pending ? createElement('div', { id: confirmationId, className: 'dshsb-backup-remove' },
       createElement('p', { className: 'dshsb-itemTitle' }, t('dialog.backups.removeTitle', { title: backup.title })),
       createElement('p', { className: 'dshsb-pending' }, t('dialog.backups.removeDescription')),
@@ -2889,7 +3016,7 @@ function BackupRow({ backup, pending, t, actions }) {
       }),
       hasContents ? createElement('details', { className: 'dshsb-backup-impact-details', open: !contentsReady ? true : undefined },
         createElement('summary', null, t('dialog.backups.removalDetails')),
-        createElement('p', { className: 'dshsb-backup-files-note' }, t('deleteImpact.backupRemoval')),
+        createElement('p', { className: 'dshsb-backup-files-note' }, t('backupDeleteScope.removalNotice')),
         createElement(BackupContents, { contents, backup, scope, t, actions }),
       ) : null,
        busy ? createElement('p', { className: 'dshsb-pending', role: 'status' }, t('dialog.backups.removing')) : null,
@@ -2954,7 +3081,6 @@ function BackupsDialog({ open, t, actions }) {
     if (!open) return
     if (view === 'backups') void actions.refreshBackups()
     else if (view === 'operations') void actions.refreshOperations()
-    else void actions.refreshCleanup()
   }, [open, view])
   const rows = (state.backups ?? []).map((backup) =>
     createElement(BackupRow, {
@@ -2989,20 +3115,24 @@ function BackupsDialog({ open, t, actions }) {
     contentClassName: 'dshsb-cleanup',
     children: createElement(Fragment, null,
       createElement('div', { className: 'dshsb-cleanup-views', role: 'group', 'aria-label': t('dialog.backups.viewLabel') },
-        ...[['backups', 'dialog.backups.viewBackups'], ['files', 'cleanup.viewFiles'], ['operations', 'dialog.backups.viewOperations']].map(([option, label]) => createElement('button', {
+        ...[['backups', 'dialog.backups.viewBackups'], ['operations', 'dialog.backups.viewOperations']].map(([option, label]) => createElement('button', {
           type: 'button', key: option, className: 'dshsb-cleanup-view', disabled: busy,
           'aria-pressed': view === option, 'aria-controls': `dshsb-backups-${option}`,
           onClick: () => store.setBackupView(option),
         }, t(label))),
       ),
-      state.operationWarning ? createElement('p', { className: 'dshsb-status', role: 'status' }, t('operations.recordingWarning', state.operationWarning)) : null,
+      ...operationWarningsOf(state).map(warning => createElement('p', {
+        key: `recording-${warning.id}`, className: 'dshsb-status', role: 'status',
+      }, t('operations.recordingWarning', warning))),
       createElement('section', { id: 'dshsb-backups-backups', className: 'dshsb-cleanup-panel', hidden: view !== 'backups', 'aria-label': t('dialog.backups.viewBackups') },
       createElement('div', { key: 'backup-status', role: 'status', 'aria-atomic': true },
         feedback ? createElement(Fragment, null,
           createElement('p', { className: 'dshsb-status' }, t(feedback.key, feedback.params ?? {})),
+          feedback.warning && !operationWarningsOf(state).some(warning => warning.id === feedback.operationId && warning.message === feedback.warning)
+            ? createElement('p', { className: 'dshsb-itemWarn' }, t('operations.recordingWarning', { id: feedback.operationId, message: feedback.warning })) : null,
           ...details.map((detail, index) => createElement('p', {
             key: `backup-detail-${index}`,
-            className: ['status.attachmentsFailed', 'status.artifactsFailed', 'status.backupCleanupWarning'].includes(detail?.key) ? 'dshsb-error' : 'dshsb-status',
+            className: ['status.attachmentsFailed', 'status.artifactsFailed', 'status.previewsFailed', 'status.backupCleanupWarning'].includes(detail?.key) ? 'dshsb-error' : 'dshsb-status',
           }, typeof detail === 'string' ? detail : t(detail.key, detail.params ?? {}))),
         ) : null,
       ),
@@ -3025,13 +3155,20 @@ function BackupsDialog({ open, t, actions }) {
         createElement('p', { className: 'dshsb-backup-files-note' }, t('dialog.backups.healthNote')),
       ),
       createElement(BackupHealthPanel, { t }),
-      createElement('p', { className: 'dshsb-pending' }, t('dialog.backups.payloadUnchecked')),
       view === 'backups' && (rows.length > 0 || state.backupBatchBusy || state.backupBatchResult) ? createElement(BackupSelectionToolbar, { t, actions }) : null,
       view === 'backups' ? createElement(BackupRemovalConfirmation, { t, actions }) : null,
       createElement('div', { 'aria-busy': busy || state.backupsLoading }, body),
+      createElement('section', { className: 'dshsb-associated-files', 'aria-label': t('cleanup.manageFiles') },
+        createElement('button', {
+          type: 'button', className: 'dshsb-files-toggle', disabled: busy,
+          'aria-expanded': state.backupFilesExpanded, 'aria-controls': 'dshsb-associated-files-content',
+          onClick: () => store.setBackupFilesExpanded(!store.getSnapshot().backupFilesExpanded),
+        }, t('cleanup.manageFiles'), createElement('span', { 'aria-hidden': true }, state.backupFilesExpanded ? '−' : '+')),
+        open && cleanupFileViewActive(state) ? createElement('div', { id: 'dshsb-associated-files-content' },
+          createElement('p', { className: 'dshsb-backup-files-note' }, t('cleanup.manageFilesHint')),
+          createElement(CleanupFileInventory, { revision: state.cleanupFileRevision, t, actions }),
+        ) : null,
       ),
-      createElement('section', { id: 'dshsb-backups-files', className: 'dshsb-cleanup-panel', hidden: view !== 'files', 'aria-label': t('cleanup.viewFiles') },
-        open && view === 'files' ? createElement(CleanupFileInventory, { revision: state.cleanupFileRevision, t, actions }) : null,
       ),
       createElement('section', { id: 'dshsb-backups-operations', className: 'dshsb-cleanup-panel', hidden: view !== 'operations', 'aria-label': t('dialog.backups.viewOperations') },
         open && view === 'operations' ? createElement(OperationHistory, { t, actions }) : null,
@@ -3097,7 +3234,7 @@ function CleanupSessionFiles({ group, revision = 0, detailRevision = 0, desktop,
   const [payload, setPayload] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
-  const [visible, setVisible] = useState(50)
+  const [visible, setVisible] = useState({ attachments: 50, generated: 50, other: 50 })
   const fingerprint = cleanupGroupFingerprint(group)
   useEffect(() => {
     if (!expanded) return
@@ -3116,7 +3253,7 @@ function CleanupSessionFiles({ group, revision = 0, detailRevision = 0, desktop,
       if (!Array.isArray(value?.files)) throw new Error('Invalid file inventory response')
       if (active) {
         setPayload(value)
-        setVisible(50)
+        setVisible({ attachments: 50, generated: 50, other: 50 })
         store.setCleanupFileDetails(group.sessionId, value, value.fingerprint, detailRevision)
         store.setCleanupFiles(group.sessionId, value.files)
       }
@@ -3154,32 +3291,41 @@ function CleanupSessionFiles({ group, revision = 0, detailRevision = 0, desktop,
       error ? createElement('p', { role: 'alert', className: 'dshsb-error' }, t('cleanup.filesError', { message: error })) : null,
       ...(payload?.errors ?? []).map((issue, index) => createElement('p', { key: index, role: 'alert', className: 'dshsb-error' }, t('cleanup.filesError', { message: `${issue.source}: ${issue.reason}` }))),
       !loading && !error && payload?.files.length === 0 && (payload.errors ?? []).length === 0 ? createElement('p', { className: 'dshsb-files-note' }, t('cleanup.filesGone')) : null,
-      createElement('ul', { className: 'dshsb-file-records' },
-        ...(payload?.files ?? []).slice(0, visible).map(file => createElement('li', { key: `${file.source}:${file.id}`, className: 'dshsb-file-record' },
-           createElement('h4', null, createElement('label', { className: 'dshsb-file-selection' },
-             createElement('input', {
-               type: 'checkbox',
-               'aria-label': `${t('cleanup.selectFile')}：${file.name || file.id}`,
-               checked: cleanupFileSelectable(file) && selection.cleanupSelection.includes(cleanupFileKey(file, group.sessionId)),
-               disabled: !cleanupFileSelectable(file) || selection.cleanupRemovalBusy,
-               title: !cleanupFileSelectable(file) ? t('cleanup.deliveredHint') : undefined,
-               onChange: () => store.toggleCleanupFile(file, group.sessionId),
-             }),
-             createElement('span', null, file.name || t('cleanup.fileUnnamed', { hash: (file.sha256 ?? file.id).slice(0, 12) })),
-           )),
-          createElement('p', { className: 'dshsb-file-state' }, `${t(`cleanup.fileKind.${file.kind}`)} · ${formatBytes(file.bytes)} · ${t(`cleanup.fileStatus.${statuses.includes(file.status) ? file.status : 'unknown'}`)}`),
-          !cleanupFileSelectable(file) ? createElement('p', { className: 'dshsb-file-state' }, t('cleanup.deliveredHint')) : null,
-          file.reason ? createElement('details', { className: 'dshsb-file-diagnostics' },
-            createElement('summary', null, t('cleanup.fileDiagnostics')),
-            createElement('p', { className: ['unsafe', 'unverified'].includes(file.status) ? 'dshsb-error' : 'dshsb-files-note' }, file.reason),
-          ) : null,
-          createElement('p', { className: 'dshsb-file-state' }, t('cleanup.filePaths')),
-          ...(file.paths ?? []).map(path => createElement(CleanupFilePath, { key: path, file, path, sessionId: group.sessionId, desktop, t, actions })),
-        )),
-      ),
-      (payload?.files.length ?? 0) > visible ? createElement('button', {
-        type: 'button', className: 'dshsb-file-button', onClick: () => setVisible(value => value + 50),
-      }, t('cleanup.filesMore', { count: payload.files.length - visible })) : null,
+      ...['attachments', 'generated', 'other'].map(category => {
+        const groupFiles = files.filter(file => sessionFileGroup(file.source) === category)
+        if (groupFiles.length === 0) return null
+        const label = t(`backupFiles.group.${category}`)
+        return createElement('section', { key: category, className: 'dshsb-file-group', 'data-file-group': category, 'aria-label': label },
+          createElement('h4', { className: 'dshsb-file-group-title' }, `${label} · ${groupFiles.length}`),
+          category === 'attachments' ? createElement('p', { className: 'dshsb-files-note' }, t('backupFiles.uploadHint')) : null,
+          createElement('ul', { className: 'dshsb-file-records' },
+            ...groupFiles.slice(0, visible[category]).map(file => createElement('li', { key: `${file.source}:${file.id}`, className: 'dshsb-file-record' },
+              createElement('h5', null, createElement('label', { className: 'dshsb-file-selection' },
+                createElement('input', {
+                  type: 'checkbox',
+                  'aria-label': `${t('cleanup.selectFile')}：${file.name || file.id}`,
+                  checked: cleanupFileSelectable(file) && selection.cleanupSelection.includes(cleanupFileKey(file, group.sessionId)),
+                  disabled: !cleanupFileSelectable(file) || selection.cleanupRemovalBusy,
+                  title: !cleanupFileSelectable(file) ? t('cleanup.deliveredHint') : undefined,
+                  onChange: () => store.toggleCleanupFile(file, group.sessionId),
+                }),
+                createElement('span', null, file.name || t('cleanup.fileUnnamed', { hash: (file.sha256 ?? file.id).slice(0, 12) })),
+              )),
+              createElement('p', { className: 'dshsb-file-state' },
+                ['directory', 'generated-directory'].includes(file.kind) ? `${t('backupFiles.kind.directory')} · ` : '',
+                `${formatBytes(file.bytes)} · ${t(`cleanup.fileStatus.${statuses.includes(file.status) ? file.status : 'unknown'}`)}`),
+              file.reason ? createElement('details', { className: 'dshsb-file-diagnostics' },
+                createElement('summary', null, t('cleanup.fileDiagnostics')),
+                createElement('p', { className: ['unsafe', 'unverified'].includes(file.status) ? 'dshsb-error' : 'dshsb-files-note' }, file.reason),
+              ) : null,
+              ...(file.paths ?? []).map(path => createElement(CleanupFilePath, { key: path, file, path, sessionId: group.sessionId, desktop, t, actions })),
+            )),
+          ),
+          groupFiles.length > visible[category] ? createElement('button', {
+            type: 'button', className: 'dshsb-file-button', onClick: () => setVisible(value => ({ ...value, [category]: value[category] + 50 })),
+          }, t('cleanup.filesMore', { count: groupFiles.length - visible[category] })) : null,
+        )
+      }),
     ) : null,
   )
 }
@@ -3203,17 +3349,18 @@ function CleanupFileInventory({ revision, t, actions }) {
     }).catch(issue => { if (active) setError(messageOf(issue)) }).finally(() => { if (active) setLoading(false) })
     return () => { active = false }
   }, [revision, refresh])
-  const settings = state.cleanupSettings ?? {}
-  const issues = [...new Map([
-    ...(payload?.errors ?? []),
-    ...(settings.pendingErrors ?? []).map(issue => ({ ...issue, source: 'artifacts' })),
-    ...(settings.attachmentPendingErrors ?? []).map(issue => ({ ...issue, source: 'attachments' })),
-  ].map(issue => ({ ...issue, source: issue.source === 'deliveries' ? 'delivered' : issue.source }))
+  const issues = [...new Map((payload?.errors ?? [])
+    .map(issue => ({ ...issue, source: issue.source === 'deliveries' ? 'delivered' : issue.source }))
     .map(issue => [`${issue.source}:${issue.sessionId}`, issue])).values()]
   const total = (payload?.groups ?? []).reduce((sum, group) => sum + (
     group.removable ?? (group.artifacts ?? 0) + (group.attachments ?? 0)
   ), 0)
   const removalBlocked = issues.some(issue => issue.source !== 'delivered')
+  const removalSummary = cleanupSummary(Array.isArray(state.cleanupRemovalResult?.results) ? state.cleanupRemovalResult.results : [])
+  const protectedNotices = artifactCleanupDetails(state.cleanupRemovalResult ? [state.cleanupRemovalResult] : [])
+    .filter(detail => ['status.artifactsShared', 'status.artifactsInput'].includes(detail.key))
+  const protectedCount = protectedNotices.reduce((sum, detail) => sum + detail.params.count, 0)
+  const otherRemovalRetained = Math.max(0, (state.cleanupRemovalResult?.retained ?? 0) - protectedCount)
   return createElement('section', { className: 'dshsb-files' },
     createElement('div', { className: 'dshsb-files-header' },
       createElement('h3', null, t('cleanup.filesTitle')),
@@ -3242,94 +3389,36 @@ function CleanupFileInventory({ revision, t, actions }) {
     ),
     loading ? createElement('p', { role: 'status', className: 'dshsb-files-note' }, t('cleanup.filesLoading')) : null,
     error ? createElement('p', { role: 'alert', className: 'dshsb-error' }, t('cleanup.filesError', { message: error })) : null,
-    ...[['pending', 'cleanup.pending'], ['attachmentPending', 'cleanup.attachmentPending']].map(([field, key]) => {
-      const pending = (settings[field] ?? []).filter(item => item.count > 0)
-      return pending.length ? createElement('p', { key, className: 'dshsb-files-note' }, t(key, { count: pending.length })) : null
-    }),
-    ...[['artifacts', 'cleanup.pendingErrors'], ['attachments', 'cleanup.attachmentPendingErrors'], ['delivered', 'cleanup.deliveredErrors']].map(([source, key]) => {
+    ...[['delivered', 'cleanup.deliveredErrors']].map(([source, key]) => {
       const failures = issues.filter(issue => issue.source === source)
       return failures.length ? createElement('section', { key, role: 'alert', className: 'dshsb-error' },
         createElement('p', null, t(key, { count: failures.length })),
         ...failures.map((issue, index) => createElement('p', { key: index }, t('cleanup.pendingError', { sessionId: issue.sessionId, reason: issue.reason }))),
       ) : null
     }),
-    state.cleanupStatus && state.cleanupStatus.key !== 'cleanup.saved' ? createElement('section', { role: 'status' },
-      createElement('p', null, t(state.cleanupStatus.key, state.cleanupStatus.params ?? {})),
-      ...(state.cleanupStatus.details ?? []).map((detail, index) => createElement('p', { key: index, role: detail.key === 'status.attachmentsFailed' ? 'alert' : 'status', className: detail.key === 'status.attachmentsFailed' ? 'dshsb-error' : undefined }, t(detail.key, detail.params ?? {}))),
-    ) : null,
-    state.cleanupError && !state.cleanupSettingsError ? createElement('p', { role: 'alert', className: 'dshsb-error' }, state.cleanupError) : null,
     payload ? createElement('p', { className: 'dshsb-files-note' }, t(payload.desktop?.available ? 'cleanup.openHost' : 'cleanup.openUnavailable', { name: payload.desktop?.name ?? '' })) : null,
      state.cleanupRemovalError ? createElement('p', { role: 'alert', className: 'dshsb-error' }, t('cleanup.removeError', { message: state.cleanupRemovalError })) : null,
      state.cleanupRemovalResult ? createElement('section', { className: 'dshsb-file-state', 'aria-label': t('cleanup.removeResult') },
        createElement('strong', null, t('cleanup.removeResult')),
-       state.cleanupRemovalResult.removed > 0 ? createElement('p', null, t('cleanup.removeResultRemoved', { count: state.cleanupRemovalResult.removed, bytes: formatBytes(state.cleanupRemovalResult.bytes) })) : null,
-       state.cleanupRemovalResult.retained > 0 ? createElement('p', null, t('cleanup.removeResultRetained', { count: state.cleanupRemovalResult.retained })) : null,
+        state.cleanupRemovalResult.removed > 0 ? createElement('p', null, t('cleanup.removeResultRemoved', { count: state.cleanupRemovalResult.removed, bytes: formatBytes(state.cleanupRemovalResult.bytes) })) : null,
+          otherRemovalRetained > 0 ? createElement('p', null, t('cleanup.removeResultRetained', { count: otherRemovalRetained })) : null,
+          ...protectedNotices.map(detail => createElement('p', { key: detail.key, role: 'status' }, t(detail.key, detail.params))),
+         removalSummary.missing > 0 ? createElement('p', null, t('cleanup.removeResultMissing', { count: removalSummary.missing })) : null,
+         removalSummary.deferred > removalSummary.restartRequired ? createElement('p', null, t('status.attachmentsDeferred', { count: removalSummary.deferred - removalSummary.restartRequired })) : null,
+         removalSummary.restartRequired > 0 ? createElement('p', null, t('status.attachmentsRestartRequired', { count: removalSummary.restartRequired })) : null,
+        ...previewCleanupDetails((state.cleanupRemovalResult.results ?? []).map(result => result.previews)).map((detail, index) => createElement('p', {
+          key: `preview-result-${index}`, role: detail.key === 'status.previewsFailed' ? 'alert' : 'status',
+          className: detail.key === 'status.previewsFailed' ? 'dshsb-error' : undefined,
+        }, t(detail.key, detail.params ?? {}))),
        Array.isArray(state.cleanupRemovalResult.failed) && state.cleanupRemovalResult.failed.length > 0 ? createElement(Fragment, null,
          createElement('p', { className: 'dshsb-error' }, t('cleanup.removeResultFailed', { count: state.cleanupRemovalResult.failed.length })),
          ...state.cleanupRemovalResult.failed.map((failure, index) => createElement('p', { key: `remove-failure-${index}`, className: 'dshsb-error' }, t('cleanup.removeResultFailure', { id: failure.id ?? failure.sessionId ?? 'unknown', reason: failure.reason ?? failure.code ?? 'Unknown error' }))),
          createElement('p', null, t('cleanup.removeResultRetry')),
-       ) : state.cleanupRemovalResult.removed === 0 ? createElement('p', null, t('cleanup.removeResultEmpty')) : null,
+        ) : state.cleanupRemovalResult.removed === 0 && state.cleanupRemovalResult.retained === 0 && removalSummary.missing === 0 && removalSummary.deferred === 0 && removalSummary.restartRequired === 0 ? createElement('p', null, t('cleanup.removeResultEmpty')) : null,
      ) : null,
 
     !error && payload?.groups.length === 0 && issues.length === 0 ? createElement('p', { className: 'dshsb-files-note' }, t('cleanup.filesEmpty')) : null,
     ...(payload?.groups ?? []).map(group => createElement(CleanupSessionFiles, { key: group.sessionId, revision: payload, detailRevision: revision, group, desktop: payload.desktop, t, actions })),
-  )
-}
-
-/** Host-backed cleanup policies retain their own dialog and independent permissions. */
-function CleanupDialog({ open, t, actions }) {
-  const state = useStore()
-  useEffect(() => { if (open) void actions.refreshCleanup() }, [open])
-  const busy = backupManagerBusy(state)
-  return createElement(Modal, {
-    open,
-    title: t('cleanup.viewSettings'),
-    closeLabel: t('dialog.close'),
-    onClose: () => store.closeDialog(),
-    className: 'dshsb-cleanup-dialog',
-    contentClassName: 'dshsb-cleanup',
-    children: createElement(CleanupSettings, { t, actions }),
-    footer: createElement(Button, { disabled: busy, onClick: () => store.closeDialog(), children: t('dialog.close') }),
-  })
-}
-
-function CleanupSettings({ t, actions }) {
-  const state = useStore()
-  const settings = state.cleanupSettings
-  return createElement(Fragment, null,
-      state.cleanupLoading ? createElement('p', { role: 'status' }, t('cleanup.loading')) : null,
-      settings === null ? null : createElement(Fragment, null,
-        createElement('label', { className: 'dshsb-cleanup-setting' },
-          createElement('input', {
-            type: 'checkbox',
-            name: 'cleanupOnDelete',
-            checked: settings.cleanupOnDelete === true,
-            disabled: !settings.editable || state.cleanupSaving || state.cleanupLoading,
-            onChange: event => void actions.saveCleanup(event.target.checked),
-          }),
-          createElement('span', null, t('cleanup.enabled'), createElement('small', null, t('cleanup.artifactHint'))),
-        ),
-        createElement('label', { className: 'dshsb-cleanup-setting' },
-          createElement('input', {
-            type: 'checkbox',
-            name: 'cleanupAttachmentsOnDelete',
-            checked: settings.cleanupAttachmentsOnDelete === true,
-            disabled: !settings.editable || state.cleanupSaving || state.cleanupLoading,
-            onChange: event => void actions.saveAttachmentCleanup(event.target.checked),
-          }),
-          createElement('span', null, t('cleanup.attachmentsEnabled'), createElement('small', null, t('cleanup.attachmentHint'))),
-        ),
-        createElement('p', { className: 'dshsb-files-note' }, t('cleanup.default')),
-        createElement('details', { className: 'dshsb-cleanup-rules' },
-          createElement('summary', null, t('cleanup.rules')),
-          createElement('p', null, t('cleanup.description')),
-          createElement('p', null, t('cleanup.attachmentsDescription')),
-        ),
-        !settings.editable ? createElement('p', null, t('cleanup.readOnly')) : null,
-      ),
-      state.cleanupSaving ? createElement('p', { role: 'status' }, t('cleanup.saving')) : null,
-      state.cleanupStatus?.key === 'cleanup.saved' ? createElement('p', { role: 'status' }, t('cleanup.saved')) : null,
-      state.cleanupSettingsError ? createElement('p', { role: 'alert', className: 'dshsb-error' }, state.cleanupSettingsError) : null,
   )
 }
 
@@ -3409,7 +3498,6 @@ function BackupOverlay({ t, actions }) {
     createElement(DeleteOneDialog, { t, actions, open: state.dialog === 'deleteOne' }),
     createElement(ConfirmDeleteDialog, { t, actions, open: state.dialog === 'confirmDelete' }),
     createElement(BackupsDialog, { t, actions, open: state.dialog === 'backups' }),
-    createElement(CleanupDialog, { t, actions, open: state.dialog === 'cleanup' }),
     createElement(CleanupRemovalDialog, { t, actions, open: cleanupFileViewActive(state) }),
     createElement(ErrorDialog, { t, open: state.error !== null }),
   )
@@ -3420,11 +3508,13 @@ function BackupOverlay({ t, actions }) {
  * this entry shadows theirs at a lower priority and exactly one row renders;
  * on upstream rc.2 (no built-in delete row) it is simply the delete row. */
 function DeleteMenuRow({ sessionId, displayTitle, t, useMenuOpenState }) {
+  const state = useStore()
   // The slot injects this hook exactly as it does the kernel's own row (both
   // alpha.3 and rc.2 declare it), so it is called unconditionally.
   const [, setMenuOpen] = useMenuOpenState()
   return createElement(MenuItemButton, {
     danger: true,
+    disabled: backupManagerBusy(state),
     separatorBefore: true,
     icon: createElement(IconTrashOutlineRegular, { size: 14 }),
     onSelect: () => {
@@ -3445,6 +3535,7 @@ function DeleteMenuRow({ sessionId, displayTitle, t, useMenuOpenState }) {
 function DeleteOneDialog({ open, t, actions }) {
   const state = useStore()
   const request = state.deleteReq
+  const pending = useRef(false)
   const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState(null)
   const [operationId, setOperationId] = useState(null)
@@ -3455,62 +3546,43 @@ function DeleteOneDialog({ open, t, actions }) {
   if (request === null || request === undefined) return null
   const busy = Array.isArray(request.activity) && request.activity.length > 0
   const close = () => {
-    if (deleting) return
+    if (pending.current || deleting) return
     store.closeDeleteOne()
   }
-  const options = deletionFileOptions(state, [request.sessionId])
-  const scope = deletionScopeForFiles(request.deletionScope, options)
   const confirm = () => {
     const snapshot = store.getSnapshot()
-    if (deleting || snapshot.deleteReq !== request) return
-    const scope = deletionScopeForFiles(snapshot.deleteReq.deletionScope, deletionFileOptions(snapshot, [request.sessionId]))
-    if (deletionPreviewSummary(snapshot, [request.sessionId], scope).blocked) {
-      void actions.loadDeletionPreview([request.sessionId], { force: true })
-      return
-    }
+    if (pending.current || deleting || backupManagerBusy(snapshot) || snapshot.deleteReq !== request || snapshot.dialog !== 'deleteOne') return
+    pending.current = true
     setOperationId(null)
     setDeleting(true)
     setError(null)
     actions
       .deleteOne(request.sessionId, {
-        deletionScope: scope,
-        ...(scope !== 'session' ? { previewToken: snapshot.deletionPreviews[request.sessionId].data.token } : {}),
         ...(busy ? { stopActivity: true } : {}),
       })
       .then((result) => {
+        pending.current = false
         setDeleting(false)
+        if (result === null) return
+        store.removeIds([request.sessionId])
         if (store.getSnapshot().deleteReq === request) store.closeDeleteOne()
-        const count = (result.cleanup?.removed ?? 0) + (result.attachments?.removed ?? 0)
-        const key = (result.cleanup?.failed?.length ?? 0) > 0 || (result.attachments?.failed?.length ?? 0) > 0
-          ? 'status.deletedCleanupPending' : count > 0 ? 'status.deletedOneCleaned' : 'status.deletedOne'
-        const warnings = [
-          ...(Array.isArray(result.warnings) ? result.warnings : []),
-        ].map((warning) => String(warning ?? '').trim()).filter(Boolean)
-        const details = [
-          ...(warnings.length > 0 ? [{ key: 'status.deleteWarning', params: { message: warnings.join('; ') } }] : []),
-          ...artifactCleanupDetails([result.cleanup]),
-          ...attachmentCleanupDetails([result.attachments]),
-          ...(result.cleanupSkipped?.code === 'preview-stale' ? [{ key: 'status.deleteCleanupChanged', params: { sessionId: request.sessionId, message: result.cleanupSkipped.reason ?? '' } }] : []),
-        ]
+        const feedback = deletionFeedback()
+        feedback.add(result)
+        const details = feedback.details(false)
         store.setStatus({
-          key,
-          params: { title: request.displayTitle, count },
+          key: 'status.deletedOne',
+          params: { title: request.displayTitle },
           ...(details.length > 0 ? { details } : {}),
         })
         refreshList()
         leaveIfCurrent(request.sessionId)
       })
       .catch((reason) => {
+        pending.current = false
         setDeleting(false)
         if (store.getSnapshot().deleteReq !== request) return
         const cause = reason?.cause ?? reason
         setOperationId(typeof reason?.operationId === 'string' ? reason.operationId : null)
-        if (cause?.code === 'session-backup/preview-stale') {
-          const current = store.getSnapshot().deletionPreviews ?? {}
-          store.set({ deletionPreviews: { ...current, [request.sessionId]: { loading: false, data: null, error: t('deleteImpact.changed'), errorKey: 'deleteImpact.changed' } } })
-          setError({ sessionId: request.sessionId, message: t('deleteImpact.changed'), operationId: reason?.operationId })
-          return
-        }
         const activity = busyActivityOf(cause)
         if (activity !== null) {
           // Upgrade this dialog to the stop-first variant; the user confirms again.
@@ -3529,11 +3601,16 @@ function DeleteOneDialog({ open, t, actions }) {
       })
   }
   const visibleError = error?.sessionId === request.sessionId ? error.message : null
+  const [descriptionBefore, descriptionAfter] = t('deleteOne.desc', { title: '{title}' }).split('{title}')
   return createElement(Modal, {
     open: open === true,
     onClose: close,
     title: t(busy ? 'deleteOne.stopTitle' : 'deleteOne.title'),
-    description: t('deleteOne.desc', { title: request.displayTitle }),
+    description: createElement(Fragment, null,
+      descriptionBefore,
+      createElement('span', { className: 'dshsb-delete-title' }, request.displayTitle),
+      descriptionAfter,
+    ),
     closeLabel: t('dialog.close'),
     footer: createElement(
       Fragment,
@@ -3543,22 +3620,14 @@ function DeleteOneDialog({ open, t, actions }) {
         key: 'confirm',
         variant: 'outline',
         className: 'dshsb-danger',
-        disabled: deleting || deletionPreviewSummary(state, [request.sessionId], scope).blocked,
+        disabled: deleting || backupManagerBusy(state),
         onClick: confirm,
-        children: deletionActionLabel(state, [request.sessionId], scope, t, busy),
+        children: t(busy ? 'deleteOne.stopAction' : 'deleteOne.action'),
       }),
     ),
     children: createElement(
       Fragment,
       null,
-      createElement(DeleteScopeOptions, {
-        name: 'single-deletionScope',
-        value: scope, options,
-        onChange: store.setDeleteScope,
-        t,
-        disabled: deleting,
-      }),
-      createElement(DeletionImpact, { sessionIds: [request.sessionId], scope, t, actions, open }),
       busy
         ? createElement(
             'ul',
@@ -3593,7 +3662,7 @@ function activityLineOf(entry) {
  */
 export function apply(ctx) {
   hostCtx = ctx
-  const actions = createActions(ctx)
+  const actions = createActions()
   injectStyles()
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'session-backup: locale')
   ctx.slots.inject('sidebar.session.row.leading', () =>

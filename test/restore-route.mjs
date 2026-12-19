@@ -13,6 +13,7 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, stat as fsstat, writeFil
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { apply, createBackup } from '../index.js'
+import { fixtureTrash, fixtureTrashItem } from './fixtures/trash.mjs'
 import { SessionArtifactStore } from '../artifacts.js'
 
 const SESSION = 'session-restore-1'
@@ -98,7 +99,7 @@ async function post(routes, path, body) {
 async function runUngroupedAndConsume() {
   const home = await makeHome('ungrouped')
   const { ctx, routes } = fakeCtx(undefined)
-  apply(ctx, { home: home.home })
+  apply(ctx, { home: home.home }, { trashBackup: fixtureTrash, trashItem: fixtureTrashItem })
 
   let res = await post(routes, '/api/session.backup.restore', { path: home.backupDir })
   assert.equal(res.status, 200, `restore answers 200 (got ${res.status})`)
@@ -157,7 +158,7 @@ async function runAttached() {
     pinSession: async (sessionId) => calls.push(`pin:${sessionId}`),
   }
   const { ctx, routes } = fakeCtx(registry)
-  apply(ctx, { home: home.home })
+  apply(ctx, { home: home.home }, { trashBackup: fixtureTrash, trashItem: fixtureTrashItem })
 
   const res = await post(routes, '/api/session.backup.restore', { path: home.backupDir })
   assert.equal(res.status, 200)
@@ -175,6 +176,38 @@ async function runAttached() {
   await rm(home.home, { recursive: true, force: true })
 }
 
+/** Retired retention requests cannot silently consume an old client's copy. */
+async function runRemovedRetentionPolicy() {
+  const home = await makeHome('retention-policy')
+  const { ctx, routes } = fakeCtx(undefined)
+  apply(ctx, { home: home.home }, { trashBackup: fixtureTrash, trashItem: fixtureTrashItem })
+  try {
+    const log = await readFile(join(home.backupDir, 'session.v4.jsonl.zstd'))
+    const manifest = await readFile(join(home.backupDir, 'backup.json'))
+    for (const keepBackup of [true, null, 'true', 1]) {
+      const response = await post(routes, '/api/session.backup.restore', { path: home.backupDir, keepBackup })
+      assert.equal(response.status, 400, `unsupported keepBackup=${JSON.stringify(keepBackup)} is rejected`)
+      assert.equal((await response.json()).error.code, 'session-backup/bad-request')
+      assert.equal(await exists(home.dest), false, 'rejected retention requests never restore a session')
+      assert.deepEqual(await readFile(join(home.backupDir, 'session.v4.jsonl.zstd')), log)
+      assert.deepEqual(await readFile(join(home.backupDir, 'backup.json')), manifest)
+    }
+    const response = await post(routes, '/api/session.backup.restore', { path: home.backupDir, keepBackup: false })
+    assert.equal(response.status, 200, 'legacy false remains compatible with consume-on-success')
+    const { restored } = await response.json()
+    assert.equal(restored.backupConsumed, true)
+    assert.equal(Object.hasOwn(restored, 'backupRetained'), false)
+    assert.equal(await exists(home.backupDir), false)
+    assert.equal(await exists(home.dest), true)
+    ok('[restore policy] retention requests refused without mutations; legacy false still consumes the backup')
+  } finally {
+    const target = await realpath(home.home)
+    assert.equal(dirname(target), await realpath(tmpdir()))
+    assert.ok(basename(target).startsWith('dsh-sb-restore-retention-policy-'))
+    await rm(target, { recursive: true, force: true })
+  }
+}
+
 /** A refused pin must never fail an already-successful restore. */
 async function runPinRefused() {
   const home = await makeHome('pin-refused')
@@ -184,7 +217,7 @@ async function runPinRefused() {
     pinSession: async () => { throw new Error('session is archived') },
   }
   const { ctx, routes } = fakeCtx(registry)
-  apply(ctx, { home: home.home })
+  apply(ctx, { home: home.home }, { trashBackup: fixtureTrash, trashItem: fixtureTrashItem })
 
   const res = await post(routes, '/api/session.backup.restore', { path: home.backupDir })
   assert.equal(res.status, 200, `pin refusal keeps restore successful (got ${res.status})`)
@@ -244,12 +277,12 @@ async function runV3ArtifactRestore() {
     const entry = manifest.artifactFiles.entries.find(entry => entry.id === artifact.id)
     assert.ok(entry)
     assert.deepEqual(await readFile(join(backup.path, entry.payload)), bytes)
-    await store.markPending(SESSION)
-    assert.equal((await store.cleanup(SESSION)).removed, 1)
+    await rm(artifact.path)
+    await rm(join(home, 'session-artifacts', 'registry', `${SESSION}.json`))
     assert.equal(await exists(artifact.path), false)
     assert.equal(await exists(join(home, 'session-artifacts', 'registry', `${SESSION}.json`)), false)
     await rm(await owned(dest), { recursive: true })
-    apply(ctx, { home })
+    apply(ctx, { home }, { trashBackup: fixtureTrash, trashItem: fixtureTrashItem })
     const response = await post(routes, '/api/session.backup.restore', { path: backup.path })
     assert.equal(response.status, 200)
     const { restored } = await response.json()
@@ -262,7 +295,6 @@ async function runV3ArtifactRestore() {
     assert.equal(await exists(join(dest, '.artifact-files')), false)
     assert.equal(await exists(join(dest, '.generated-files')), false)
     assert.equal(await exists(backup.path), false)
-    assert.deepEqual(await store.pending(), [])
     ok('[v4] artifact bytes and original id/path restored before attachment; payload consumed')
   } finally {
     const target = await realpath(home)
@@ -277,6 +309,7 @@ async function runV3ArtifactRestore() {
 
 await runUngroupedAndConsume()
 await runAttached()
+await runRemovedRetentionPolicy()
 await runPinRefused()
 await runV3ArtifactRestore()
 console.log(process.exitCode ? '✗ FAIL' : '✓ all restore-route tests passed')

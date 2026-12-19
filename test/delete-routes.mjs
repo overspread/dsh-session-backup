@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { apply, backupRoot, listBackups } from '../index.js'
+import { fixtureTrash, fixtureTrashItem } from './fixtures/trash.mjs'
 
 const SESSION = 'test-session-1'
 const PROJ = '--Users-overspread-projects-demo--'
@@ -186,29 +187,28 @@ async function runMode(kind) {
   // calls.push used by fakes as an array-like recorder
   calls.push = Object.assign((name) => record(name), { routes: calls.routes, warnings: calls.warnings })
 
-  apply(ctx, { home: home.home })
+  apply(ctx, { home: home.home }, { trashBackup: fixtureTrash, trashItem: fixtureTrashItem })
   assert.deepEqual([...calls.routes.keys()].sort(), [
+    '/api/session.backup.backup-file-action',
     '/api/session.backup.cleanup-file-action',
     '/api/session.backup.cleanup-files',
     '/api/session.backup.cleanup-inventory',
     '/api/session.backup.cleanup-remove',
     '/api/session.backup.cleanup-remove-preview',
-    '/api/session.backup.cleanup-retry',
-    '/api/session.backup.cleanup-settings',
     '/api/session.backup.contents',
     '/api/session.backup.create',
     '/api/session.backup.delete',
-    '/api/session.backup.delete-preview',
     '/api/session.backup.health',
     '/api/session.backup.list',
     '/api/session.backup.operation-check',
     '/api/session.backup.operation-retry',
     '/api/session.backup.operations',
     '/api/session.backup.remove',
+    '/api/session.backup.remove-batch',
     '/api/session.backup.restore',
     '/api/session.backup.verify',
   ])
-  ok(`[${kind}] 19 routes registered`)
+  ok(`[${kind}] 20 routes registered`)
 
   // 1. idle deletion removes the log and workspace membership; its final backup protects derived caches.
   let res = await post(calls.routes, '/api/session.backup.delete', { sessionId: SESSION })
@@ -243,6 +243,8 @@ async function runMode(kind) {
   operationResponse = await post(calls.routes, '/api/session.backup.delete', { sessionId: SESSION, operationId: firstOperationId })
   assert.equal(operationResponse.status, 200, 'same completed operation is safely replayed')
   assert.equal((await operationResponse.json()).deleted.operationId, firstOperationId)
+  operationResponse = await post(calls.routes, '/api/session.backup.delete', { sessionId: SESSION, operationId: firstOperationId, deletionScope: 'invalid' })
+  assert.equal(operationResponse.status, 400, 'invalid legacy scope is rejected before replaying a completed operation')
   const listRoute = calls.routes.get('/api/session.backup.operations')
   operationResponse = await listRoute.fetch(new Request('http://127.0.0.1/api/session.backup.operations'))
   assert.equal(operationResponse.status, 200)
@@ -258,6 +260,14 @@ async function runMode(kind) {
   assert.equal(payload.deleted.deleted, true)
   assert.ok(!seen.includes('persistence.remove') && !seen.includes('schedule.deleteSessionTasks'), 'no repeated durable removal')
   assert.ok(!seen.includes('spill.removeSession') && !seen.includes('projection.invalidate'), 'repeat deletion also honors the retained backup')
+  const repeatOperationId = payload.deleted.operationId
+  assert.notEqual(repeatOperationId, firstOperationId)
+  operationResponse = await post(calls.routes, '/api/session.backup.operation-check', { operationId: repeatOperationId })
+  operationPayload = await operationResponse.json()
+  assert.equal(operationResponse.status, 200)
+  assert.equal(operationPayload.operation.status, 'completed')
+  assert.equal(operationPayload.assessment.status, 'completed', 'a successful idempotent request has its own complete receipt')
+  assert.equal(operationPayload.assessment.canRetryCaches, false)
   ok(`[${kind}] repeat delete is idempotent`)
 
   // 3. The last backup removal runs the original version-specific cache seams.
@@ -285,7 +295,7 @@ async function runBusyAndNotFound() {
   const mode = { kind: 'alpha3', dir: home.dir, spillRoot: home.spillRoot, activity: [{ kind: 'turn' }] }
   const ctx = fakeCtx(mode, calls)
   calls.push = Object.assign(() => {}, { routes: calls.routes, warnings: calls.warnings })
-  apply(ctx, { home: home.home })
+  apply(ctx, { home: home.home }, { trashBackup: fixtureTrash, trashItem: fixtureTrashItem })
 
   // busy refusal carries the archive code + activity details, destroys nothing
   let res = await post(calls.routes, '/api/session.backup.delete', { sessionId: SESSION })
@@ -353,7 +363,7 @@ async function runLeaseRefusal() {
   }
   const ctx = fakeCtx(mode, calls)
   calls.push = Object.assign((name) => seen.push(name), { routes: calls.routes, warnings: calls.warnings })
-  apply(ctx, { home: home.home })
+  apply(ctx, { home: home.home }, { trashBackup: fixtureTrash, trashItem: fixtureTrashItem })
 
   const res = await post(calls.routes, '/api/session.backup.delete', { sessionId: SESSION })
   assert.equal(res.status, 200, `idle delete must succeed under a store-held lease (got ${res.status})`)
@@ -498,7 +508,7 @@ async function runScheduleCompatibility() {
       const mode = { kind: 'alpha3', dir: home.dir, spillRoot: home.spillRoot, schedule: scenario.schedule }
       const ctx = fakeCtx(mode, calls)
       calls.push = name => seen.push(name)
-      apply(ctx, { home: home.home })
+      apply(ctx, { home: home.home }, { trashBackup: fixtureTrash, trashItem: fixtureTrashItem })
       const res = await post(calls.routes, '/api/session.backup.delete', { sessionId: SESSION })
       const payload = await res.json()
       assert.equal(res.status, 500, `${scenario.label}: deletion must be refused`)
@@ -551,7 +561,7 @@ async function runScheduleCompatibility() {
       const mode = { kind: 'alpha3', dir: home.dir, spillRoot: home.spillRoot, schedule: scenario.schedule }
       const ctx = fakeCtx(mode, calls)
       calls.push = name => seen.push(name)
-      apply(ctx, { home: home.home })
+      apply(ctx, { home: home.home }, { trashBackup: fixtureTrash, trashItem: fixtureTrashItem })
       const res = await post(calls.routes, '/api/session.backup.delete', { sessionId: SESSION })
       assert.equal(res.status, 200, scenario.label)
       assert.equal((await res.json()).deleted.deleted, true, scenario.label)

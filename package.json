@@ -30,7 +30,9 @@
   "files": [
     "index.js",
     "operations.js",
-    "deletion-preview.js",
+    "backup-previews.js",
+    "backup-trash.js",
+    "trash-macos.applescript",
     "attachment-observer.js",
     "artifacts.js",
     "attachments.js",
@@ -58,7 +60,7 @@
   },
   "scripts": {
     "build": "node scripts/build-client.mjs",
-    "test": "node test/delete-routes.mjs && node test/restore-route.mjs && node test/reuse-backup.mjs && node test/backup-delete-regression.mjs && node test/client-delete-flow.mjs && node test/artifacts.mjs && node test/cleanup-routes.mjs && node test/client-cleanup-flow.mjs && node test/attachments.mjs && node test/attachment-routes.mjs && node --test test/operations.mjs test/backup-verification.mjs test/cleanup-concurrency.mjs test/cleanup-inventory-stores.mjs test/file-inventory-routes.mjs test/selected-file-removal.mjs test/backup-retention.mjs test/delivered-files.mjs test/delivered-file-routes.mjs test/generated-files.mjs test/artifact-backup.mjs test/generated-lifecycle.mjs test/deletion-scopes.mjs test/generated-observer.mjs test/backup-deletion-scopes.mjs test/attachment-payload.mjs test/deletion-preview.mjs test/backup-library-health.mjs"
+    "test": "node test/delete-routes.mjs && node test/restore-route.mjs && node test/reuse-backup.mjs && node test/backup-delete-regression.mjs && node test/client-delete-flow.mjs && node test/client-cleanup-flow.mjs && node --test test/operations.mjs test/backup-verification.mjs test/cleanup-concurrency.mjs test/file-inventory-routes.mjs test/selected-file-removal.mjs test/backup-retention.mjs test/delivered-files.mjs test/delivered-file-routes.mjs test/generated-files.mjs test/artifact-backup.mjs test/generated-lifecycle.mjs test/generated-observer.mjs test/backup-deletion-scopes.mjs test/attachment-payload.mjs test/backup-library-health.mjs test/backup-previews.mjs test/backup-trash.mjs test/deletion-admission.mjs test/artifact-recovery-safety.mjs test/damaged-history.mjs test/generated-safety.mjs test/reference-admission.mjs test/generated-restore-admission.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.0.5-alpha.2"

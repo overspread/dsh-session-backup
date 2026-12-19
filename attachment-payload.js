@@ -7,7 +7,7 @@
  * file-name aliases without touching the user's original files.
  */
 import { constants, lstatSync, unlinkSync } from 'node:fs'
-import { lstat, mkdir, open, readdir, readFile, rm, link, unlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, readdir, rm, link, unlink, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { dirname, basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import * as zlib from 'node:zlib'

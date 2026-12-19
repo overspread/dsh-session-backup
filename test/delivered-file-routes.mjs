@@ -6,6 +6,7 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } fro
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { apply, backupRoot } from '../index.js'
+import { fixtureTrash, fixtureTrashItem } from './fixtures/trash.mjs'
 import { SessionArtifactStore } from '../artifacts.js'
 
 const PREFIX = 'dsh-delivered-file-routes-'
@@ -75,7 +76,7 @@ async function fixture(run) {
       return () => routes.delete(route.path)
     } } },
   }
-  apply(ctx, { home })
+  apply(ctx, { home }, { trashBackup: fixtureTrash, trashItem: fixtureTrashItem })
   const request = async (action, body) => {
     const path = `/api/session.backup.${action}`
     const route = routes.get(path)
@@ -103,8 +104,12 @@ async function fixture(run) {
     await writeFile(path, contents, { mode: 0o600 })
     return path
   }
-  const live = (id, events, revision = 1) => {
-    records.set(id, { header: { id, cwd: workspace }, events, revision })
+  const live = async (id, events, revision = 1) => {
+    const directory = join(home, 'sessions', 'fixture-project', id)
+    await mkdir(directory, { recursive: true, mode: 0o700 })
+    const header = { type: 'session', id, cwd: workspace, version: 4, createdAt: 1, isSeeded: false, delegationDepth: 0 }
+    await writeFile(join(directory, 'session.v4.jsonl'), jsonl([header, ...events]), { mode: 0o600 })
+    records.set(id, { header, events, revision })
     return records.get(id)
   }
   const backup = async (id, events, raw) => {
@@ -142,7 +147,7 @@ test('routes list live and backup present events as external read-only originals
   const original = await f.file('final-report.docx', 'delivered document')
   const backed = await f.file('backup-report.pdf', 'backup report')
   const ignored = await f.file('ordinary-chat.txt', 'not delivered')
-  f.live('session-live', [presented(original, 'final-report.docx'), { type: 'assistant/message', data: { text: ignored } }, { type: 'tool/result', data: { event: presented(ignored) } }])
+  await f.live('session-live', [presented(original, 'final-report.docx'), { type: 'assistant/message', data: { text: ignored } }, { type: 'tool/result', data: { event: presented(ignored) } }])
   await f.backup('session-backed', [presented('backup-report.pdf')])
   const snapshot = await f.request('cleanup-inventory')
   assert.equal(snapshot.status, 200)
@@ -169,7 +174,7 @@ test('routes list live and backup present events as external read-only originals
 test('open/reveal recheck exact path membership and current source events before calling the desktop', () => fixture(async f => {
   const original = await f.file('openable.txt', 'presented')
   const unregistered = await f.file('not-presented.txt', 'private')
-  f.live('session-actions', [presented(original)])
+  await f.live('session-actions', [presented(original)])
   const [row] = await details(f, 'session-actions')
   const ref = refOf('session-actions', row)
   for (const action of ['open', 'reveal']) {
@@ -185,10 +190,10 @@ test('open/reveal recheck exact path membership and current source events before
     assert.ok(result.status === 400 || result.status === 409, JSON.stringify(result.data))
   }
   assert.equal(f.calls.length, successful)
-  f.live('session-actions', [], 2)
+  await f.live('session-actions', [], 2)
   assert.equal((await f.request('cleanup-file-action', { ...ref, action: 'reveal' })).status, 409)
   assert.equal(f.calls.length, successful, 'a former delivery is not membership after its source changes')
-  f.live('session-actions', [presented(original)], 3)
+  await f.live('session-actions', [presented(original)], 3)
   await f.remove(original)
   assert.equal((await f.request('cleanup-file-action', { ...ref, action: 'open' })).status, 409)
   assert.equal((await details(f, 'session-actions'))[0].status, 'missing')
@@ -216,7 +221,7 @@ test('backup delivery actions re-read the backup source and reject removed prese
 
 test('selected removal explicitly rejects delivered refs, including a mixed selection with a removable copy', () => fixture(async f => {
   const original = await f.file('selected-original.txt', 'never delete original')
-  f.live('session-selected', [presented(original)])
+  await f.live('session-selected', [presented(original)])
   const copy = await f.artifacts.save('session-selected', 'owned-copy.txt', 'owned temporary copy')
   const rows = await details(f, 'session-selected')
   const delivered = rows.find(row => row.source === 'delivered')
@@ -234,7 +239,7 @@ test('selected removal explicitly rejects delivered refs, including a mixed sele
 test('all preview freezes only registered cleanable copies and confirmed deletion preserves every delivered original', () => fixture(async f => {
   const original = await f.file('all-original.txt', 'original document')
   const backed = await f.file('all-backed-original.txt', 'backed original document')
-  f.live('session-all', [presented(original)])
+  await f.live('session-all', [presented(original)])
   await f.backup('session-all-backed', [presented(backed)])
   const first = await f.artifacts.save('session-all', 'copy-of-original.txt', await readFile(original))
   const second = await f.artifacts.save('session-other-copy', 'another-copy.txt', 'temporary copy two')
@@ -267,7 +272,7 @@ test('all preview freezes only registered cleanable copies and confirmed deletio
 
 test('an inventory containing only delivered originals cannot produce an all-removal plan', () => fixture(async f => {
   const original = await f.file('only-delivered.txt', 'keep original')
-  f.live('session-only-delivered', [presented(original)])
+  await f.live('session-only-delivered', [presented(original)])
   const response = await f.request('cleanup-remove-preview', { scope: 'all' })
   assert.equal(response.status, 409, JSON.stringify(response.data))
   assert.equal(response.data.plan, undefined)
@@ -276,9 +281,9 @@ test('an inventory containing only delivered originals cannot produce an all-rem
   assert.equal((await details(f, 'session-only-delivered'))[0].readOnly, true)
 }))
 
-test('delivered-source read errors block all-removal but preserve explicit removal of healthy registered copies', () => fixture(async f => {
+test('unreadable delivery references block all-removal and retain explicitly selected registered copies', () => fixture(async f => {
   const original = await f.file('error-original.txt', 'never remove this')
-  const bad = f.live('session-bad-delivery', [presented(original)])
+  const bad = await f.live('session-bad-delivery', [presented(original)])
   bad.readError = Object.assign(new Error('fixture delivered source read failed'), { code: 'FIXTURE_DELIVERED_READ' })
   await f.backup('session-bad-backup', [], '{invalid backup log}\n')
   const copy = await f.artifacts.save('session-bad-delivery', 'safe-to-remove.txt', 'temporary fixture copy')
@@ -286,7 +291,10 @@ test('delivered-source read errors block all-removal but preserve explicit remov
   assert.equal(snapshot.status, 200)
   assert.ok(snapshot.data.errors.some(issue => issue.source === 'delivered' && issue.sessionId === 'session-bad-delivery' && issue.code === 'FIXTURE_DELIVERED_READ'))
   assert.ok(snapshot.data.errors.some(issue => issue.source === 'delivered' && issue.sessionId === 'session-bad-backup'))
-  assert.ok(snapshot.data.errors.every(issue => issue.source === 'delivered'))
+  assert.ok(snapshot.data.errors.some(issue => issue.source === 'attachments' && issue.sessionId === 'session-bad-backup'),
+    'backup-derived upload discovery reports the same malformed log rather than claiming an empty upload list')
+  assert.ok(snapshot.data.errors.every(issue => issue.source === 'delivered'
+    || (issue.source === 'attachments' && issue.sessionId === 'session-bad-backup')))
   const detail = await f.request('cleanup-files', { sessionId: 'session-bad-delivery' })
   assert.equal(detail.status, 200)
   assert.ok(detail.data.errors.some(issue => issue.source === 'delivered' && issue.sessionId === 'session-bad-delivery' && issue.code === 'FIXTURE_DELIVERED_READ'))
@@ -298,6 +306,7 @@ test('delivered-source read errors block all-removal but preserve explicit remov
   const backupDetail = await f.request('cleanup-files', { sessionId: 'session-bad-backup' })
   assert.equal(backupDetail.status, 200)
   assert.ok(backupDetail.data.errors.some(issue => issue.source === 'delivered' && issue.sessionId === 'session-bad-backup'))
+  assert.ok(backupDetail.data.errors.some(issue => issue.source === 'attachments'))
   assert.deepEqual(backupDetail.data.files, [])
   const allPreview = await f.request('cleanup-remove-preview', { scope: 'all' })
   assert.equal(allPreview.status, 409, JSON.stringify(allPreview.data))
@@ -312,8 +321,10 @@ test('delivered-source read errors block all-removal but preserve explicit remov
   assert.equal(preview.data.plan.files[0].source, 'artifacts')
   const confirmed = await f.request('cleanup-remove', { token: preview.data.plan.token, confirmed: true })
   assert.equal(confirmed.status, 200)
-  assert.equal(confirmed.data.result.removed, 1)
-  await assert.rejects(lstat(copy.path), { code: 'ENOENT' })
+  assert.equal(confirmed.data.result.removed, 0)
+  assert.equal(confirmed.data.result.retained, 1)
+  assert.match(confirmed.data.result.failed[0].reason, /references cannot be verified/i)
+  assert.equal(await readFile(copy.path, 'utf8'), 'temporary fixture copy')
   assert.equal(await readFile(original, 'utf8'), 'never remove this')
   assert.ok(f.source.closes.includes('session-bad-delivery'), 'failed delivery readers still close')
 }))

@@ -1,6 +1,6 @@
 /** Session-owned temporary files. Only save() allocates deletion-owned paths. */
-import { constants } from 'node:fs'
-import { lstat, mkdir, open, readdir, realpath, rename, unlink } from 'node:fs/promises'
+import { constants, lstatSync, unlinkSync } from 'node:fs'
+import { access, lstat, mkdir, open, readdir, realpath, rename, unlink } from 'node:fs/promises'
 import { createHash, randomBytes } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
@@ -271,16 +271,33 @@ async function verifiedEntry(paths, sessionId, entry, use = path => path) {
   } finally { await handle?.close() }
 }
 
-/** Check identity and bytes through a non-following descriptor, then check again before unlink. */
-async function removeEntry(paths, sessionId, entry) {
+/**
+ * Check identity and bytes through a non-following descriptor, then hand the entry to Trash.
+ * `rollback` is only for discarding copies created by the current unpublished operation.
+ */
+async function removeEntry(paths, sessionId, entry, { verifyBackup, checkReferences, trashItem, rollback = false } = {}) {
+  let verified = false
   try {
     return await verifiedEntry(paths, sessionId, entry, async path => {
-      await unlink(path)
-      await syncDirectory(dirname(path))
+      verified = true
+      // Every asynchronous path/content check has finished. Keep the reference
+      // guard, backup proof, final identity check, and unlink in one Host turn.
+      checkReferences?.()
+      verifyBackup?.()
+      const last = lstatSync(path, { bigint: true })
+      regular(last)
+      if (!same(entry.stat, last)) throw fail('Registered file changed before removal')
+      if (typeof trashItem === 'function') await trashItem(path, { expected: last })
+      else if (rollback === true) unlinkSync(path)
+      else throw fail('A Trash adapter is required to remove registered files; the file was retained', 'ARTIFACTS_TRASH_UNAVAILABLE')
+      try { await syncDirectory(dirname(path)) }
+      catch (error) { error.artifactUnlinked = true; throw error }
       return true
     })
   } catch (error) {
-    if (missing(error)) return false // A previous interrupted cleanup may already have unlinked it.
+    // A guard may itself report ENOENT for an unavailable reference/backup.
+    // Only absence during object verification proves a prior unlink happened.
+    if (missing(error) && !verified) return false
     throw error
   }
 }
@@ -510,7 +527,7 @@ export class SessionArtifactStore {
         await handle?.close()
         handle = undefined
         if (entry !== undefined && !published) {
-          try { await removeEntry(paths, sessionId, entry) } catch { /* Preserve changed/unregistered files. */ }
+          try { await removeEntry(paths, sessionId, entry, { rollback: true }) } catch { /* Preserve changed/unregistered files. */ }
         }
         throw error
       } finally { await handle?.close() }
@@ -609,8 +626,11 @@ export class SessionArtifactStore {
   }
 
   /** Restore only after every source, ledger entry, and destination passed preflight. */
-  async restoreBackup(sessionId, backupDir, payload) {
+  async restoreBackup(sessionId, backupDir, payload, options = {}) {
     sessionIdOf(sessionId)
+    if (options === null || typeof options !== 'object' || Array.isArray(options)) throw fail('Artifact restore options must be an object', 'ARTIFACTS_INVALID')
+    const prepareRollback = options.prepareRollback
+    if (prepareRollback !== undefined && typeof prepareRollback !== 'function') throw fail('prepareRollback must be a function', 'ARTIFACTS_INVALID')
     const manifest = backupManifest(payload)
     if (manifest === null) return { restored: 0, existing: 0, rollback: async () => {} }
     const root = await backupRoot(backupDir)
@@ -619,7 +639,19 @@ export class SessionArtifactStore {
     return await this.run(true, () => undefined, async paths => {
       const previous = await readLedger(paths, sessionId)
       const originals = new Map((previous?.value.entries ?? []).map(entry => [entry.id, entry]))
-      for (const entry of originals.values()) await verifiedEntry(paths, sessionId, entry)
+      const backedUp = new Map(manifest.entries.map(entry => [entry.id, entry]))
+      const missingOriginals = new Set()
+      for (const entry of originals.values()) {
+        const backup = backedUp.get(entry.id)
+        if (backup !== undefined && !matchingArtifact(entry, backup)) throw fail('An existing artifact id conflicts with the backup', 'ARTIFACTS_CONFLICT')
+        try { await verifiedEntry(paths, sessionId, entry) }
+        catch (error) {
+          // Cleanup may have unlinked the object before ledger publication
+          // failed. Only its exact verified backup can replace this stale stat.
+          if (!missing(error) || backup === undefined) throw error
+          missingOriginals.add(entry.id)
+        }
+      }
       const session = inside(paths.objects, join(paths.objects, sessionId))
       try { await directory(session) } catch (error) { if (!missing(error)) throw error }
       const additions = []
@@ -627,8 +659,8 @@ export class SessionArtifactStore {
       for (const entry of manifest.entries) {
         const current = originals.get(entry.id)
         if (current !== undefined) {
-          if (!matchingArtifact(current, entry)) throw fail('An existing artifact id conflicts with the backup', 'ARTIFACTS_CONFLICT')
-          existing += 1
+          if (missingOriginals.has(entry.id)) additions.push(entry)
+          else existing += 1
         } else {
           const target = inside(session, join(session, `${entry.id}-${entry.name}`))
           try {
@@ -639,7 +671,7 @@ export class SessionArtifactStore {
         }
       }
       await expectLedger(paths, sessionId, previous?.stat ?? null)
-      const state = { created: [], next: undefined, published: false, ledger: undefined, baseline: previous?.stat ?? null, active: true }
+      const state = { created: [], completed: new Set(), next: undefined, published: false, ledger: undefined, baseline: previous?.stat ?? null, active: true }
       const rollbackNow = async currentPaths => {
         if (!state.active) return
         let current
@@ -648,7 +680,25 @@ export class SessionArtifactStore {
           if (current === null || JSON.stringify(current.value) !== JSON.stringify(state.next)
             || (state.ledger !== undefined && !same(state.ledger.stat, current.stat))) throw fail('Restored artifact ledger changed; rollback refused', 'ARTIFACTS_CONFLICT')
         } else await expectLedger(currentPaths, sessionId, state.baseline)
-        for (const entry of state.created) await verifiedEntry(currentPaths, sessionId, entry)
+        // Keep the original creation count, but do not re-prepare or verify
+        // objects a partially completed rollback has already removed.
+        const pending = state.created.filter(entry => !state.completed.has(entry.id))
+        const rollbackChecks = new Map()
+        if (prepareRollback !== undefined) {
+          for (const entry of pending) {
+            // Prepare at rollback time: another Session may have adopted an
+            // already published object while the outer restore was running.
+            const ticket = await prepareRollback(await objectPath(currentPaths, sessionId, entry))
+            if (ticket === null || typeof ticket !== 'object' || Array.isArray(ticket)) throw fail('Invalid artifact rollback protection ticket', 'ARTIFACTS_INVALID')
+            if (ticket.reason !== undefined) throw fail(`Restored artifact retained during rollback: ${String(ticket.reason?.reason ?? ticket.reason)}`, 'ARTIFACTS_CONFLICT')
+            if (typeof ticket.check !== 'function') throw fail('Artifact rollback references could not be verified; restored files retained', 'ARTIFACTS_CONFLICT')
+            rollbackChecks.set(entry.id, ticket.check)
+          }
+        }
+        for (const entry of pending) await verifiedEntry(currentPaths, sessionId, entry)
+        // Refuse before reverting the ledger if any preparation or subsequent
+        // asynchronous identity check invalidated an earlier reference proof.
+        for (const check of rollbackChecks.values()) check()
         const errors = []
         if (state.published) {
           try {
@@ -667,12 +717,16 @@ export class SessionArtifactStore {
           }
           state.published = false
         }
-        let retained = false
-        for (const entry of [...state.created].reverse()) {
-          try { await removeEntry(currentPaths, sessionId, entry) }
-          catch (error) { retained = true; errors.push(error) }
+        for (const entry of [...pending].reverse()) {
+          try {
+            await removeEntry(currentPaths, sessionId, entry, { rollback: true, checkReferences: rollbackChecks.get(entry.id) })
+            state.completed.add(entry.id)
+          } catch (error) {
+            if (error.artifactUnlinked === true) state.completed.add(entry.id)
+            errors.push(error)
+          }
         }
-        state.active = retained
+        state.active = state.completed.size < state.created.length
         if (errors.length > 0) throw new AggregateError(errors, 'Artifact restore rollback reported an error')
       }
       try {
@@ -683,9 +737,11 @@ export class SessionArtifactStore {
           const copied = await copyVerifiedFile(source, entry, () => backupPath(root, entry), target, () => objectPath(paths, sessionId, entry))
           state.created.push({ id: entry.id, name: entry.name, bytes: entry.bytes, sha256: entry.sha256, stat: copied.stat })
         }
-        for (const entry of originals.values()) await verifiedEntry(paths, sessionId, entry)
+        const nextEntries = new Map(originals)
+        for (const entry of state.created) nextEntries.set(entry.id, entry)
+        for (const entry of nextEntries.values()) await verifiedEntry(paths, sessionId, entry)
         if (state.created.length > 0 || previous?.value.pending) {
-          state.next = { version: 1, sessionId, pending: false, entries: [...originals.values(), ...state.created] }
+          state.next = { version: 1, sessionId, pending: false, entries: [...nextEntries.values()] }
           state.ledger = await writeLedger(paths, state.next, previous?.stat ?? null, () => { state.published = true })
         }
         return {
@@ -708,64 +764,14 @@ export class SessionArtifactStore {
     return await this.run(false, () => false, async paths => (await readLedger(paths, sessionId))?.value.entries.length > 0)
   }
 
-  async markPending(sessionId) {
-    return await this.setPending(sessionId, true)
-  }
-
-  /** Persist explicit generated-source cleanup intent even without registered objects. */
-  async markGeneratedPending(sessionId) {
-    sessionIdOf(sessionId)
-    return await this.run(true, () => undefined, async paths => {
-      const ledger = await readLedger(paths, sessionId)
-      if (ledger === null) {
-        await writeLedger(paths, { version: 1, sessionId, pending: true, entries: [] }, null)
-      } else if (!ledger.value.pending) {
-        await writeLedger(paths, { ...ledger.value, pending: true }, ledger.stat)
-      }
-    })
-  }
-
+  /** Revoke an older cleanup intent left in a legacy ledger. */
   async cancelPending(sessionId) {
-    return await this.setPending(sessionId, false)
-  }
-
-  /** Recheck authorization after acquiring the session's shared cleanup lock. */
-  async isPending(sessionId) {
-    sessionIdOf(sessionId)
-    return await this.run(false, () => false, async paths => (await readLedger(paths, sessionId))?.value.pending === true)
-  }
-
-  async setPending(sessionId, pending) {
     sessionIdOf(sessionId)
     return await this.run(false, () => undefined, async paths => {
       const ledger = await readLedger(paths, sessionId)
-      if (ledger !== null && ledger.value.pending !== pending) {
-        await writeLedger(paths, { ...ledger.value, pending }, ledger.stat)
+      if (ledger !== null && ledger.value.pending) {
+        await writeLedger(paths, { ...ledger.value, pending: false }, ledger.stat)
       }
-    })
-  }
-
-  /** Discover healthy pending inventories; report and retain unreadable ledgers individually. */
-  async pending({ onError } = {}) {
-    if (onError !== undefined && typeof onError !== 'function') {
-      throw fail('onError must be a function', 'ARTIFACTS_INVALID')
-    }
-    return await this.run(false, () => [], async paths => {
-      const result = []
-      for (const file of (await readdir(paths.registry)).sort()) {
-        if (!file.endsWith('.json')) continue
-        const sessionId = file.slice(0, -5)
-        try { sessionIdOf(sessionId) } catch { continue }
-        try {
-          const ledger = await readLedger(paths, sessionId)
-          if (ledger?.value.pending) result.push({ sessionId, count: ledger.value.entries.length })
-        } catch (error) {
-          // A damaged or unsafe inventory must neither hide healthy sessions nor
-          // be rewritten/deleted just because it cannot be read safely.
-          onError?.({ sessionId, code: error?.code ?? 'ARTIFACTS_INVALID', reason: String(error?.message ?? error) })
-        }
-      }
-      return result
     })
   }
 
@@ -837,6 +843,10 @@ export class SessionArtifactStore {
     if (options === null || typeof options !== 'object' || Array.isArray(options)) {
       throw fail('Artifact removal options must be an object', 'ARTIFACTS_INVALID')
     }
+    const preflight = options.preflight ?? false
+    if (typeof preflight !== 'boolean') throw fail('preflight must be a boolean', 'ARTIFACTS_INVALID')
+    const checkReferences = options.checkReferences
+    if (checkReferences !== undefined && typeof checkReferences !== 'function') throw fail('checkReferences must be a function', 'ARTIFACTS_INVALID')
     const requested = new Set(ids)
     return await this.run(false, emptyResult, async paths => {
       const ledger = await readLedger(paths, sessionId)
@@ -854,13 +864,27 @@ export class SessionArtifactStore {
           continue
         }
         try {
-          if (await removeEntry(paths, sessionId, entry)) {
+          if (preflight) {
+            try {
+              await verifiedEntry(paths, sessionId, entry, path => access(dirname(path), constants.W_OK | constants.X_OK))
+              result.ready = (result.ready ?? 0) + 1
+            } catch (error) {
+              if (!missing(error)) throw error
+              result.missing += 1
+            }
+            continue
+          }
+          if (await removeEntry(paths, sessionId, entry, { verifyBackup: options.verifyBackup, checkReferences, trashItem: options.trashItem })) {
             result.removed += 1
             result.bytes += entry.bytes
           } else result.missing += 1
           changed = true
         } catch (error) {
-          retained.add(id)
+          if (error.artifactUnlinked === true) {
+            result.removed += 1
+            result.bytes += entry.bytes
+            changed = true
+          } else retained.add(id)
           result.failed.push({ id, reason: String(error?.message ?? error) })
         }
       }
@@ -880,35 +904,4 @@ export class SessionArtifactStore {
     }, false)
   }
 
-  async cleanup(sessionId) {
-    sessionIdOf(sessionId)
-    return await this.run(false, emptyResult, async paths => {
-      let ledger = await readLedger(paths, sessionId)
-      if (ledger === null) return emptyResult()
-      if (!ledger.value.pending) ledger = await writeLedger(paths, { ...ledger.value, pending: true }, ledger.stat)
-      const result = emptyResult()
-      const retained = []
-      for (const entry of ledger.value.entries) {
-        try {
-          if (await removeEntry(paths, sessionId, entry)) {
-            result.removed += 1
-            result.bytes += entry.bytes
-          }
-        } catch (error) {
-          retained.push(entry)
-          result.failed.push({ id: entry.id, reason: String(error?.message ?? error) })
-        }
-      }
-      result.retained = retained.length
-      if (retained.length > 0) {
-        await writeLedger(paths, { ...ledger.value, entries: retained }, ledger.stat)
-      } else {
-        const path = await expectLedger(paths, sessionId, ledger.stat)
-        await unlink(path)
-        await syncDirectory(paths.registry)
-      }
-      // Never recursively remove objects directories: unregistered files survive.
-      return result
-    })
-  }
 }
