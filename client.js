@@ -3353,8 +3353,12 @@ function CleanupFileInventory({ revision, t, actions }) {
   const issues = [...new Map((payload?.errors ?? [])
     .map(issue => ({ ...issue, source: issue.source === 'deliveries' ? 'delivered' : issue.source }))
     .map(issue => [`${issue.source}:${issue.sessionId}`, issue])).values()]
-  const total = (payload?.groups ?? []).reduce((sum, group) => sum + (
-    group.removable ?? (group.artifacts ?? 0) + (group.attachments ?? 0)
+  // Upload copies are verified per session only when a preview is built; their
+  // declared totals are not removable counts, but still enable "all" so the
+  // Host can resolve the eligible subset.
+  const total = (payload?.groups ?? []).reduce((sum, group) => sum + Math.max(
+    group.removable ?? (group.artifacts ?? 0) + (group.attachments ?? 0),
+    group.attachments ?? 0,
   ), 0)
   const removalBlocked = issues.some(issue => issue.source !== 'delivered')
   const removalSummary = cleanupSummary(Array.isArray(state.cleanupRemovalResult?.results) ? state.cleanupRemovalResult.results : [])

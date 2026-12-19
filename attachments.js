@@ -16,6 +16,13 @@ const NOFOLLOW = constants.O_NOFOLLOW ?? 0
 const MAX_LEDGER = 16 * 1024 * 1024
 const MAX_LINE = 64 * 1024 * 1024
 const USE_GUARD = Symbol.for('dsh-session-backup.attachment-use.v1')
+// Parsed reference rows per unchanged log identity. The full log identity
+// (device, inode, size, mtime, ctime, mode) is the cache key: an appended,
+// rewritten, replaced, or permission-changed log is always parsed again, and
+// every scan still verifies its complete stamp set before trusting a result.
+const REFERENCE_CACHE_LIMIT = 4096
+const logReferences = new Map()
+const logReferenceStats = { hits: 0, misses: 0 }
 const queues = new Map()
 const scope = new AsyncLocalStorage()
 const fields = ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs', 'mode']
@@ -206,12 +213,46 @@ export function observeAttachmentUse(ctx, home, { webPending = false } = {}) {
   return guard
 }
 
+/** Diagnostic counters for the process-local, identity-keyed log reference cache. */
+export function attachmentReferenceCacheStats() {
+  return { entries: logReferences.size, hits: logReferenceStats.hits, misses: logReferenceStats.misses }
+}
+
+function mergeLogReferences(cached, refs, coverage) {
+  for (const entry of cached.entries) {
+    refs.set(keyOf(entry), { kind: entry.kind, sha256: entry.sha256, bytes: entry.bytes })
+  }
+  if (coverage !== undefined) {
+    for (const [key, details] of cached.coverage) {
+      const target = coverage.get(key) ?? { bytes: new Set(), names: new Set() }
+      for (const bytes of details.bytes) target.bytes.add(bytes)
+      for (const name of details.names) target.names.add(name)
+      coverage.set(key, target)
+    }
+  }
+}
+
 async function scanLog(path, refs, stamps, coverage) {
   const before = await lstat(path, { bigint: true })
   if (!before.isFile() || before.isSymbolicLink()) throw fail(`Unsafe session log: ${path}`)
+  const expected = identity(before)
+  const cached = logReferences.get(path)
+  if (cached !== undefined && cached.identity === expected) {
+    logReferenceStats.hits += 1
+    logReferences.delete(path)
+    logReferences.set(path, cached)
+    stamp(stamps, path, expected)
+    mergeLogReferences(cached, refs, coverage)
+    return
+  }
+  logReferenceStats.misses += 1
   const handle = await open(path, constants.O_RDONLY | NOFOLLOW)
   try {
     if (identity(before) !== identity(await handle.stat({ bigint: true }))) throw fail('Session log changed while opening')
+    const localRefs = new Map()
+    // Coverage is always captured so one cached entry can serve both the
+    // reference-only session scan and the independent-backup proof.
+    const localCoverage = new Map()
     const decoder = new StringDecoder('utf8')
     let pending = ''
     const consume = text => {
@@ -221,7 +262,7 @@ async function scanLog(path, refs, stamps, coverage) {
         const line = pending.slice(0, cut)
         pending = pending.slice(cut + 1)
         if (line.length > MAX_LINE) throw fail('Session log record is too large to prove attachment references')
-        if (line.trim() !== '') attachmentRefs(JSON.parse(line), refs, coverage)
+        if (line.trim() !== '') attachmentRefs(JSON.parse(line), localRefs, localCoverage)
       }
       if (pending.length > MAX_LINE) throw fail('Session log record is too large to prove attachment references')
     }
@@ -233,7 +274,16 @@ async function scanLog(path, refs, stamps, coverage) {
     } else await pipeline(source, sink)
     if (pending.trim() !== '') throw fail(`Incomplete session log retained: ${path}`)
     if (identity(before) !== identity(await handle.stat({ bigint: true }))) throw fail('Session log changed while reading')
-    stamp(stamps, path, identity(before))
+    stamp(stamps, path, expected)
+    const cached = {
+      identity: expected,
+      entries: [...localRefs.values()].map(entry => ({ kind: entry.kind, sha256: entry.sha256, bytes: entry.bytes })),
+      coverage: [...localCoverage].map(([key, details]) => [key, { bytes: [...details.bytes], names: [...details.names] }]),
+    }
+    mergeLogReferences(cached, refs, coverage)
+    logReferences.delete(path)
+    logReferences.set(path, cached)
+    while (logReferences.size > REFERENCE_CACHE_LIMIT) logReferences.delete(logReferences.keys().next().value)
   } finally { await handle.close() }
 }
 
@@ -793,6 +843,14 @@ export class AttachmentCleanupStore {
             }
           }
         }
+      }
+      // Only a row whose references, use protection and object contents were
+      // all verified in this call may be offered for selection. Everything
+      // else (missing/unsafe/referenced/deferred/restart-required/unverified,
+      // or an unassessed listing) is displayed as read-only; removal still
+      // rechecks every condition before moving anything to the Trash.
+      for (const item of result) {
+        item.readOnly = !(assessReferences && item.available && ['pending', 'backed-up'].includes(item.status))
       }
       // These statuses are a read-only observation, never a promise to unlink.
       await unchanged(candidates.stamps)

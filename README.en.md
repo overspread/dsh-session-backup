@@ -84,6 +84,7 @@ Directory ownership additionally requires the observer to see the parent directo
 - A source with status `backed-up` can be selected for deletion after a second confirmation when current reference and safety checks pass.
 - `backup-only` means the source was cleaned and only the backup copy remains. This row is read-only: restoring its backup recovers the contents, and manually deleting that backup moves these copies to the system Trash with it.
 - Changed, unsafe, external, and unbacked rows are read-only. Legacy backups without physical-file contents cannot authorize source cleanup either.
+- Upload copies are selectable (`pending` or `backed-up`) only when the current reference scan, use protection, and object-content checks all pass. Rows that are still referenced by another session or backup, deferred, waiting for an observer restart, currently unverifiable, confirmed missing, or unsafe stay read-only with their reason. Upload-copy inventory counts are declared associations, not removable counts; a removal preview includes only rows that pass its own checks.
 
 Viewing the inventory grants no deletion authority and does not automatically register workspace files, historical orphans, or unrelated caches. Upload names not recorded in the ledger are shown with a digest identifier; named aliases of the same content are listed by path while their size is counted once, and a shared object can appear under several sessions. Sizes shown are current or recorded sizes and do not represent reclaimable space.
 

@@ -3129,7 +3129,7 @@ function createCleanupRemovalService(stores, inventory, guardOf, { now = Date.no
         for (const source of Object.keys(stores)) if (group[source] > 0) await readGroup(group.sessionId, source)
       }
     }
-    if (files.length === 0) throw conflict('No registered files remain; refresh the file list')
+    if (files.length === 0) throw conflict('No removable files are currently available; protected or unverified files were excluded from this preview')
     const plan = {
       token: randomUUID(), scope: request.scope, count: files.length,
       bytes: files.reduce((sum, file) => sum + file.bytes, 0),
@@ -3261,7 +3261,11 @@ export function createCleanupFileService(ctx, paths, artifacts, uploads, guardOf
         () => removeBackedArtifacts(ctx, sessionId, paths, artifacts, ids, undefined, { trashItem: paths.trashItem }))),
     },
     attachments: {
-      inventory: options => uploads.inventory({ ...options, includeBackups: true, includeFingerprint: true, guard: guardOf() }),
+      // Declared totals never advertise upload copies as removable: only the
+      // assessed files() rows decide that, once references, use protection and
+      // object contents have been verified for the requested session.
+      inventory: async options => (await uploads.inventory({ ...options, includeBackups: true, includeFingerprint: true, guard: guardOf() }))
+        .map(row => ({ ...row, removable: 0 })),
       files: (sessionId, options) => uploads.files(sessionId, { ...options, includeBackups: true }),
       removeSelected: (sessionId, ids, options) => lock(sessionId, async () => {
         const result = await uploads.removeSelected(sessionId, ids, { ...options, includeBackups: true })

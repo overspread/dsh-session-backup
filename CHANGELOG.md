@@ -65,6 +65,8 @@ Starting with this preview release, each release preserves its entries under the
 
 ### Bug 修复 / Fixed
 
+- 手动“关联文件管理”的附件上传副本行仅在引用、使用保护与对象内容都核验通过时可选；被引用、被使用保护、未核验、缺失或不安全的行保持只读并显示原因，不再进入删除确认清单。清单不再把上传副本声明为可清理数量，删除全部继续可用并由预览只纳入当次通过检查的行。引用扫描按日志完整身份复用解析结果：未变化的日志不再重复解压解析，日志追加、改写或替换后重新读取，扫描期间变化仍标记未核验并保留。
+- Manual associated-file upload rows are selectable only after reference, use-protection, and object-content checks all pass. Referenced, use-protected, unverified, missing, or unsafe rows stay read-only with their reason and no longer enter the deletion confirmation list. Inventory stops advertising upload copies as removable counts; delete-all remains available and its preview includes only rows that pass its own checks. Reference scans reuse parsed rows by full log identity: unchanged logs are not decompressed and parsed again, appended, rewritten, or replaced logs are reread, and changes during a scan still retain files as unverified.
 - 封闭生成文件与登记对象在异步准备后新增共享引用的删除窗口：最终引用、备份证明、文件身份与同步移除在同一 Host 执行段核验；引用变化保留原件，不宣称跨进程锁。
 - Close the shared-reference window after asynchronous preparation for generated files and registered objects: final reference, backup-proof, identity, and synchronous removal checks run in one Host turn. Changed references retain originals; this is not a cross-process lock.
 - 落盘引用证明覆盖检查后新建会话、未加载会话追加及加载后再次卸载的变化；恢复回滚重新准备引用票据，新引用或无法核验时保留本次重建文件并明确报告，不误报完整回滚。

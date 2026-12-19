@@ -3985,3 +3985,24 @@ test('Backup success live region is mounted empty before results and remains sep
   const footer = f.render('FooterActions')({ t: translate, actions: f.actions })
   assert.equal(nodes(footer).some(node => ['status', 'alert'].includes(node.props.role)), false)
 })
+
+test('delete-all stays available for declared upload copies even though inventory advertises no removable count', async () => {
+  const attachmentGroup = {
+    sessionId: 'session-uploads', count: 2, bytes: 20, artifacts: 0, attachments: 2, delivered: 0, removable: 0,
+    fingerprint: null, title: 'Uploads',
+  }
+  const externalGroups = [
+    { sessionId: 'session-external', count: 1, bytes: 10, artifacts: 0, attachments: 0, delivered: 1, removable: 0, title: 'External' },
+    { sessionId: 'session-readonly', count: 1, bytes: 10, artifacts: 1, attachments: 0, delivered: 0, removable: 0, title: 'Read only' },
+  ]
+  for (const [groups, disabled] of [[[attachmentGroup], false], [externalGroups, true], [[], true]]) {
+    const f = fixture(async () => ({ groups, errors: [], desktop: { available: false } }))
+    const render = f.render('CleanupFileInventory', true)
+    const props = { revision: 0, t: translate, actions: f.actions }
+    render(props); await flush()
+    const tree = render(props)
+    const button = nodes(tree).find(node => node.type === 'button' && textOf(node).includes('cleanup.removeAll'))
+    assert.ok(button, 'the delete-all button must render')
+    assert.equal(button.props.disabled, disabled, JSON.stringify(groups))
+  }
+})
