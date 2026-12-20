@@ -70,7 +70,7 @@ function fixture(respond) {
   for (const name of ['backupManagerBusy', 'sameBackupVersion', 'absoluteBackupPath', 'backupRemovalReceipt', 'recordingWarningOf', 'operationWarningsOf', 'cleanupFileViewActive', 'sessionFileGroup']) {
     context[name] = new Script(`${declaration(name)}\n${name}`).runInContext(context)
   }
-  for (const name of ['deletionFeedback', 'formatBytes', 'backupFileOptions', 'backupDeletionScopeForFiles']) {
+  for (const name of ['deletionFeedback', 'formatBytes', 'backupFileOptions', 'backupFileSummaryText', 'backupDeletionScopeForFiles']) {
     context[name] = new Script(`${declaration(name)}\n${name}`).runInContext(context)
   }
   store = new Script(`${declaration('createStore')}\ncreateStore()`).runInContext(context)
@@ -190,6 +190,136 @@ test('backup cleanup choices use included contents and distinguish empty, skippe
   for (const entry of [undefined, { loading: true }, { loading: false, error: 'cannot read manifest', data: null }]) {
     const detected = f.context.backupFileOptions({ backupContents: { [path]: entry } }, [path])
     assert.ok(Object.values(detected).every(option => option.unknown), 'unavailable content cannot be treated as an empty manifest')
+  }
+})
+
+const archiveSummaryCases = [
+  ['files only', { state: 'complete', files: 3, directories: 0, skipped: 0 }, '含 3 个归档文件', 'Archived files: 3'],
+  ['files folders and skipped', { state: 'complete', files: 2, directories: 1, skipped: 1 }, '含 2 个归档文件、1 个文件夹，另有 1 项未收录', 'Archived files: 2, folders: 1; 1 skipped'],
+  ['folders only', { state: 'complete', files: 0, directories: 2, skipped: 0 }, '含 2 个文件夹', 'Archived folders: 2'],
+  ['all records skipped', { state: 'complete', files: 0, directories: 0, skipped: 2 }, '无归档文件（2 项未收录）', 'No archived files (2 skipped)'],
+  ['session only', { state: 'empty', files: 0, directories: 0, skipped: 0 }, '仅含会话记录（无归档文件）', 'Session records only (no archived files)'],
+  ['missing list', { state: 'unknown', files: null, directories: null, skipped: null }, '无法判断（缺少文件清单）', 'Unknown (file list missing)'],
+  ['partial without known items', { state: 'partial', files: 0, directories: 0, skipped: 0 }, '无法完整判断（部分类别无清单）', 'Cannot fully determine (some file lists missing)'],
+  ['partial with known items', { state: 'partial', files: 2, directories: 1, skipped: 0 }, '已知含 3 项归档内容（部分类别无清单）', 'Known archived items: 3 (some lists missing)'],
+]
+
+test('collapsed file details show the archived count or an explicit unknown reason on the right', () => {
+  for (const [name, fileSummary, zh, en] of archiveSummaryCases) {
+    const backup = { path: `session-summary/${name}`, title: name, createdAt: '2026-12-20T00:00:00.000Z', bytes: 100, fileSummary }
+    for (const [locale, expected] of [['zh', zh], ['en', en]]) {
+      const f = fixture(async () => ({}))
+      f.set({ backups: [backup] })
+      const t = translationFor(locale)
+      const tree = f.render('BackupRow')({ backup, pending: false, t, actions: f.actions })
+      const toggle = nodes(tree).find(node => node.props.className === 'dshsb-files-toggle')
+      assert.ok(toggle, `${name}: file-details toggle must render`)
+      assert.equal(toggle.props['aria-expanded'], false, `${name}: starts collapsed`)
+      assert.equal(textOf(toggle.children[0]), t('backupFiles.details'))
+      const side = toggle.children.find(child => child?.props?.className === 'dshsb-files-toggle-side')
+      assert.ok(side, `${name}: summary must live in the right-side wrapper`)
+      const summary = side.children.find(child => child?.props?.className === 'dshsb-files-summary')
+      assert.equal(textOf(summary), expected, `${name}:${locale}`)
+      assert.equal(side.children.at(-1).props['aria-hidden'], true, 'the expand indicator stays after the summary')
+    }
+  }
+  // A Host that does not provide the summary must not get an invented count.
+  const f = fixture(async () => ({}))
+  const backup = { path: 'session-summary/no-summary', title: 'Old Host', createdAt: '2026-12-20T00:00:00.000Z' }
+  f.set({ backups: [backup] })
+  const tree = f.render('BackupRow')({ backup, pending: false, t: translationFor('zh'), actions: f.actions })
+  const toggle = nodes(tree).find(node => node.props.className === 'dshsb-files-toggle')
+  assert.equal(nodes(toggle).some(node => node.props.className === 'dshsb-files-summary'), false)
+})
+
+test('expanding file details keeps the right-side archive summary', () => {
+  const backup = {
+    path: 'session-summary/expand', title: 'Expand', createdAt: '2026-12-20T00:00:00.000Z',
+    fileSummary: { state: 'complete', files: 2, directories: 1, skipped: 1 },
+  }
+  const f = fixture(async action => action === 'contents'
+    ? { contents: backupContentsWith([backupItem('generated'), backupItem('artifacts'), backupItem('attachments')]) }
+    : {})
+  f.store.openDialog('backups')
+  f.set({ backups: [backup] })
+  const render = f.render('BackupRow', true)
+  const t = translationFor('zh')
+  let tree = render({ backup, pending: false, t, actions: f.actions })
+  let toggle = nodes(tree).find(node => node.props.className === 'dshsb-files-toggle')
+  toggle.props.onClick()
+  tree = render({ backup, pending: false, t, actions: f.actions })
+  toggle = nodes(tree).find(node => node.props.className === 'dshsb-files-toggle')
+  assert.equal(toggle.props['aria-expanded'], true)
+  const summary = nodes(toggle).find(node => node.props.className === 'dshsb-files-summary')
+  assert.equal(textOf(summary), '含 2 个归档文件、1 个文件夹，另有 1 项未收录')
+})
+
+test('backup manager explains what the per-backup count covers and why some lists are unknown', () => {
+  const backups = [{
+    path: 'session-explain/unknown', title: 'Unknown', createdAt: '2026-12-20T00:00:00.000Z',
+    fileSummary: { state: 'unknown', files: null, directories: null, skipped: null },
+  }]
+  for (const locale of ['zh', 'en']) {
+    const t = translationFor(locale)
+    const f = fixture(async action => action === 'list' ? { backups } : {})
+    f.store.openDialog('backups')
+    f.set({ backups })
+    const tree = f.render('BackupsDialog')({ open: true, t, actions: f.actions })
+    const text = textOf(tree)
+    if (locale === 'zh') {
+      assert.ok(text.includes('“文件明细”右侧显示这份备份实际归档的文件数量'))
+      assert.ok(text.includes('不代表会话没有关联文件'))
+      assert.ok(text.includes('关联文件管理'))
+      assert.ok(text.includes('会显示无法判断的原因'))
+    } else {
+      assert.ok(text.includes('The count beside “File details” covers files actually archived in this backup'))
+      assert.ok(text.includes('does not mean the session has no associated files'))
+      assert.ok(text.includes('Associated file management'))
+      assert.ok(text.includes('say why they cannot be determined'))
+    }
+    assert.doesNotMatch(text, /\{(?:count|files|directories|skipped|base)\}/)
+  }
+})
+
+test('expanded file details explain session-only backups and missing lists in both locales', () => {
+  const emptyData = {
+    available: true, declared: { generated: true, artifacts: true, attachments: true },
+    counts: { generated: 0, artifacts: 0, attachments: 0 },
+    includedCounts: { generated: 0, artifacts: 0, attachments: 0 }, items: [], truncated: false,
+  }
+  const missingData = {
+    available: false, declared: { generated: false, artifacts: false, attachments: false },
+    counts: { generated: 0, artifacts: 0, attachments: 0 },
+    includedCounts: { generated: 0, artifacts: 0, attachments: 0 }, items: [], truncated: false,
+  }
+  for (const locale of ['zh', 'en']) {
+    const t = translationFor(locale)
+    const f = fixture(async () => ({}))
+    const emptyText = textOf(f.render('BackupContents')({
+      contents: { loading: false, error: null, data: emptyData }, backup: { path: 'session-explain/empty' },
+      mode: 'browse', t, actions: f.actions,
+    }))
+    const missingText = textOf(f.render('BackupContents')({
+      contents: { loading: false, error: null, data: missingData }, backup: { path: 'session-explain/missing' },
+      mode: 'browse', t, actions: f.actions,
+    }))
+    if (locale === 'zh') {
+      assert.ok(emptyText.includes('此备份仅含会话日志'))
+      assert.ok(emptyText.includes('没有归档生成文件、登记对象或上传副本'))
+      assert.ok(emptyText.includes('不代表会话没有关联文件'))
+      assert.ok(emptyText.includes('关联文件管理'))
+      assert.ok(missingText.includes('此备份缺少文件清单'))
+      assert.ok(missingText.includes('无法判断里面有哪些文件'))
+      assert.ok(missingText.includes('不显示文件数量'))
+    } else {
+      assert.ok(emptyText.includes('This backup contains only session logs'))
+      assert.ok(emptyText.includes('no generated files, registered objects, or upload copies were archived'))
+      assert.ok(emptyText.includes('does not mean the session has no associated files'))
+      assert.ok(emptyText.includes('Associated file management'))
+      assert.ok(missingText.includes('This backup has no readable file list'))
+      assert.ok(missingText.includes('no file count is shown'))
+    }
+    assert.doesNotMatch(emptyText + missingText, /\{(?:count|files|directories|skipped|base)\}/)
   }
 })
 

@@ -354,9 +354,19 @@ const zh = {
   'backupFiles.location': '备份目录：',
   'backupFiles.included': '已收录',
   'backupFiles.excluded': '未收录',
-  'backupFiles.sessionOnly': '仅含会话记录。',
+  'backupFiles.sessionOnly': '此备份仅含会话日志，没有归档生成文件、登记对象或上传副本；这不代表会话没有关联文件，会话当前关联的文件见下方“关联文件管理”。',
+  'backupFiles.countFiles': '含 {count} 个归档文件',
+  'backupFiles.countFilesDirs': '含 {files} 个归档文件、{directories} 个文件夹',
+  'backupFiles.countDirs': '含 {count} 个文件夹',
+  'backupFiles.countWithSkipped': '{base}，另有 {count} 项未收录',
+  'backupFiles.countNoFilesSkipped': '无归档文件（{count} 项未收录）',
+  'backupFiles.countSessionOnly': '仅含会话记录（无归档文件）',
+  'backupFiles.countUnknown': '无法判断（缺少文件清单）',
+  'backupFiles.countPartial': '无法完整判断（部分类别无清单）',
+  'backupFiles.countPartialKnown': '已知含 {count} 项归档内容（部分类别无清单）',
+  'backupFiles.listHint': '“文件明细”右侧显示这份备份实际归档的文件数量；仅含会话记录表示这份备份没有归档文件副本，不代表会话没有关联文件（会话当前关联文件见下方“关联文件管理”）。缺少文件清单或清单不完整的旧备份会显示无法判断的原因。',
   'backupFiles.browseLoadFailed': '无法读取文件清单：{message}',
-  'backupFiles.browseUnavailable': '此备份缺少文件清单，无法确认包含哪些文件。',
+  'backupFiles.browseUnavailable': '此备份缺少文件清单（旧备份或清单缺失），无法判断里面有哪些文件，因此不显示文件数量。',
   'backupFiles.loading': '读取文件清单…',
   'backupFiles.loadFailed': '无法读取清单：{message}。请重试后再确认。',
   'backupFiles.retry': '重试',
@@ -724,9 +734,19 @@ const en = {
   'backupFiles.location': 'Backup directory:',
   'backupFiles.included': 'Included',
   'backupFiles.excluded': 'Not included',
-  'backupFiles.sessionOnly': 'Contains session records only.',
+  'backupFiles.sessionOnly': 'This backup contains only session logs; no generated files, registered objects, or upload copies were archived in it. That does not mean the session has no associated files — see Associated file management below.',
+  'backupFiles.countFiles': 'Archived files: {count}',
+  'backupFiles.countFilesDirs': 'Archived files: {files}, folders: {directories}',
+  'backupFiles.countDirs': 'Archived folders: {count}',
+  'backupFiles.countWithSkipped': '{base}; {count} skipped',
+  'backupFiles.countNoFilesSkipped': 'No archived files ({count} skipped)',
+  'backupFiles.countSessionOnly': 'Session records only (no archived files)',
+  'backupFiles.countUnknown': 'Unknown (file list missing)',
+  'backupFiles.countPartial': 'Cannot fully determine (some file lists missing)',
+  'backupFiles.countPartialKnown': 'Known archived items: {count} (some lists missing)',
+  'backupFiles.listHint': 'The count beside “File details” covers files actually archived in this backup. “Session records only” means this backup contains no archived file copies — it does not mean the session has no associated files (see Associated file management below). Older backups with a missing or incomplete list say why they cannot be determined.',
   'backupFiles.browseLoadFailed': 'Could not read the file list: {message}',
-  'backupFiles.browseUnavailable': 'This backup has no file list; its file contents are unknown.',
+  'backupFiles.browseUnavailable': 'This backup has no readable file list (an older backup or a missing list), so its files cannot be determined and no file count is shown.',
   'backupFiles.loading': 'Loading file list…',
   'backupFiles.loadFailed': 'Could not read the list: {message}. Retry before confirming.',
   'backupFiles.retry': 'Retry',
@@ -878,7 +898,10 @@ const CSS = `
 .dshsb-backup-remove > .dshsb-itemTitle { margin: 0; }
 .dshsb-backup-inline-files { flex: 1 1 100%; min-width: 0; border-top: 1px solid var(--dsw-alias-border-l1); }
 .dshsb-files-toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; min-height: 44px; padding: 8px 0; border: 0; border-radius: 4px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12px; text-align: start; cursor: pointer; overflow-wrap: anywhere; }
-.dshsb-files-toggle > span { flex: none; }
+.dshsb-files-toggle > span[aria-hidden="true"] { flex: none; }
+.dshsb-files-toggle-label { flex: none; }
+.dshsb-files-toggle-side { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; flex: 0 1 auto; min-width: 0; }
+.dshsb-files-summary { min-width: 0; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; text-align: end; }
 .dshsb-files-toggle:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
 .dshsb-files-toggle:disabled { cursor: default; opacity: .5; }
 .dshsb-associated-files { margin-top: 16px; border-top: 1px solid var(--dsw-alias-border-l1); min-width: 0; }
@@ -2475,6 +2498,25 @@ function backupFileOptions(state, paths) {
   return options
 }
 
+/** Render a backup's manifest summary; unknown and partial lists stay explicit. */
+function backupFileSummaryText(summary, t) {
+  if (summary === null || typeof summary !== 'object' || typeof summary.state !== 'string') return ''
+  if (summary.state === 'unknown') return t('backupFiles.countUnknown')
+  if (summary.state === 'empty') return t('backupFiles.countSessionOnly')
+  const files = Number.isSafeInteger(summary.files) && summary.files > 0 ? summary.files : 0
+  const directories = Number.isSafeInteger(summary.directories) && summary.directories > 0 ? summary.directories : 0
+  const skipped = Number.isSafeInteger(summary.skipped) && summary.skipped > 0 ? summary.skipped : 0
+  if (summary.state === 'partial') {
+    return files + directories > 0 ? t('backupFiles.countPartialKnown', { count: files + directories }) : t('backupFiles.countPartial')
+  }
+  let base = ''
+  if (files > 0 && directories > 0) base = t('backupFiles.countFilesDirs', { files, directories })
+  else if (files > 0) base = t('backupFiles.countFiles', { count: files })
+  else if (directories > 0) base = t('backupFiles.countDirs', { count: directories })
+  if (skipped > 0) return base ? t('backupFiles.countWithSkipped', { base, count: skipped }) : t('backupFiles.countNoFilesSkipped', { count: skipped })
+  return base
+}
+
 /** Additional source cleanup needs a known, nonempty category in each backup. */
 function backupDeletionScopeForFiles(value, options) {
   const included = kind => (value === kind || value === 'all') && options[kind].count > 0 && !options[kind].unknown
@@ -2897,6 +2939,7 @@ function BackupRow({ backup, pending, t, actions }) {
   const hasContents = !contentsReady || Object.values(options).some(option => option.count > 0 || option.unknown)
   const confirmationId = `dshsb-backup-remove-${encodeURIComponent(backup.path)}`
   const contentsId = `dshsb-backup-contents-${encodeURIComponent(backup.path)}`
+  const summaryText = backupFileSummaryText(backup.fileSummary, t)
   const restore = () => {
     const snapshot = store.getSnapshot()
     if (backupManagerBusy(snapshot) || Array.isArray(snapshot.backupRemovalPending) || snapshot.removePending !== null || backup.restorable === false) return
@@ -3003,7 +3046,13 @@ function BackupRow({ backup, pending, t, actions }) {
         type: 'button', className: 'dshsb-files-toggle', disabled: busy,
         'aria-expanded': expanded, 'aria-controls': contentsId,
         onClick: () => { if (!backupManagerBusy(store.getSnapshot())) setExpanded(value => !value) },
-      }, t('backupFiles.details'), createElement('span', { 'aria-hidden': true }, expanded ? '−' : '+')),
+      },
+        createElement('span', { className: 'dshsb-files-toggle-label' }, t('backupFiles.details')),
+        createElement('span', { className: 'dshsb-files-toggle-side' },
+          summaryText ? createElement('span', { className: 'dshsb-files-summary' }, summaryText) : null,
+          createElement('span', { 'aria-hidden': true }, expanded ? '−' : '+'),
+        ),
+      ),
       expanded ? createElement('div', { id: contentsId }, createElement(BackupContents, { contents, backup, mode: 'browse', t, actions })) : null,
     ) : null,
     pending ? createElement('div', { id: confirmationId, className: 'dshsb-backup-remove' },
@@ -3157,6 +3206,7 @@ function BackupsDialog({ open, t, actions }) {
       createElement(BackupHealthPanel, { t }),
       view === 'backups' && (rows.length > 0 || state.backupBatchBusy || state.backupBatchResult) ? createElement(BackupSelectionToolbar, { t, actions }) : null,
       view === 'backups' ? createElement(BackupRemovalConfirmation, { t, actions }) : null,
+      view === 'backups' && rows.length > 0 ? createElement('p', { className: 'dshsb-backup-files-note' }, t('backupFiles.listHint')) : null,
       createElement('div', { 'aria-busy': busy || state.backupsLoading }, body),
       createElement('section', { className: 'dshsb-associated-files', 'aria-label': t('cleanup.manageFiles') },
         createElement('button', {

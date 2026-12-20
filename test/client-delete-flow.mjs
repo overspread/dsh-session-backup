@@ -68,7 +68,7 @@ function fixture(respond = () => ({ deleted: { deleted: true } })) {
     store[method] = value => { records.push(plain(value)); original(value) }
   }
   context.store = store
-  for (const name of ['formatBytes', 'cleanupSummary', 'artifactCleanupDetails', 'attachmentCleanupDetails', 'previewCleanupDetails', 'backupFileOptions', 'backupDeletionScopeForFiles']) {
+  for (const name of ['formatBytes', 'cleanupSummary', 'artifactCleanupDetails', 'attachmentCleanupDetails', 'previewCleanupDetails', 'backupFileOptions', 'backupFileSummaryText', 'backupDeletionScopeForFiles']) {
     context[name] = new Script(`${declaration(name)}\n${name}`).runInContext(context)
   }
   const createActions = script.runInContext(context)

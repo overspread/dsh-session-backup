@@ -59,7 +59,7 @@ Host 将会话删除的实际范围固定为 `session`。旧客户端即使提�
 
 生成文件与登记对象的引用保护同时核对已加载会话和落盘日志、备份目录；检查期间新增日志、卸载前已写入的新引用或目录身份变化，都会使本次删除凭据失效并保留文件。此保证限于单个受支持的 Host，不提供跨进程锁。
 
-备份删除的本次范围选择不依赖任何全局清理开关。侧栏底部从 **备份** 进入，每条备份下可直接展开 **文件明细**，查看该份备份的文件名称、类型、大小与收录状态；清单不等于内容校验结果。展开时读取，备份未变化时复用清单，读取失败可重试。备份页下方的 **关联文件管理** 可展开查看全部会话当前关联的文件，保留打开、勾选和清理操作，无需切换标签。操作执行中禁止切换、折叠管理区和关闭；收起管理区或切换视图会使原文件删除确认失效，需重新预览。清理仅通过删除备份时选择范围，或在关联文件管理中手动勾选、预览并二次确认授权，不提供全局清理开关或后台自动重试。
+备份删除的本次范围选择不依赖任何全局清理开关。侧栏底部从 **备份** 进入，每条备份下可直接展开 **文件明细**，查看该份备份的文件名称、类型、大小与收录状态；清单不等于内容校验结果。展开时读取，备份未变化时复用清单，读取失败可重试。“文件明细”右侧不展开时也显示这份备份实际归档的文件/文件夹数量及未收录项；只显示“仅含会话记录（无归档文件）”表示这份备份没有归档生成文件、登记对象或上传副本的副本，不代表会话没有关联文件（会话当前关联的文件在下方 **关联文件管理** 中查看）；旧备份缺少文件清单或清单不完整时显示无法判断的原因，不会当作 0 个文件。备份页下方的 **关联文件管理** 可展开查看全部会话当前关联的文件，保留打开、勾选和清理操作，无需切换标签。操作执行中禁止切换、折叠管理区和关闭；收起管理区或切换视图会使原文件删除确认失效，需重新预览。清理仅通过删除备份时选择范围，或在关联文件管理中手动勾选、预览并二次确认授权，不提供全局清理开关或后台自动重试。
 
 
 
@@ -187,7 +187,7 @@ schedule 服务未配置时，该可选清理步骤跳过；服务存在时，�
 
 | 方法 | 路径 | 请求体 | 响应 |
 | --- | --- | --- | --- |
-| `GET` | `/api/session.backup.list` | — | `{ backups: [...] }`，最新的在前；每项含 `version` 与 `payloads: { generated, artifacts, attachments }`，仅表示清单声明的恢复能力，内容完整性在恢复时验证 |
+| `GET` | `/api/session.backup.list` | — | `{ backups: [...] }`，最新的在前；每项含 `version`、`payloads: { generated, artifacts, attachments }`（仅表示清单声明的恢复能力，内容完整性在恢复时验证）与 `fileSummary: { state, files, directories, skipped }`（该份备份清单声明的归档文件数、文件夹数、未收录项数；`state` 为 `complete` / `empty` / `partial` / `unknown`，只计数不读取 payload 字节） |
 | `POST` | `/api/session.backup.create` | `{ sessionId, beforeDelete? }` | `{ backup }`，含 `path`、`title`、`dirName`、`bytes`、`consistent`、`reused`（完全相同则复用）、`updated`（内容变化则更新原目录）；默认更新最新备份，显式 `beforeDelete: false` 才保留为独立历史快照 |
 | `POST` | `/api/session.backup.delete` | `{ sessionId, stopActivity? }`；兼容旧合法 `deletionScope`（`session` / `generated` / `attachments` / `all`）与 `previewToken`，始终按 `session` 执行 | `{ deleted }`，含 `deleted.deletionScope: 'session'`，不含 `deleted.cleanup` / `deleted.attachments`。先自动备份再仅删会话，保留原位置文件、撤销旧待清理意图，不新增文件清理任务。非法范围 400，活动闸门拒绝时 409 + `details.activity`，同会话停止授权冲突 409 `session-backup/conflict`，未知 id 404，schedule 清理失败 500 `gateway/internal` |
 | `POST` | `/api/session.backup.restore` | `{ path }` | `{ restored }`，含 `generatedFiles`、`artifactFiles`、`attachmentFiles` 的 `restored` / `existing` 统计，`attachmentFiles.legacy` 标记旧备份无上传 payload；另含 `attached`、`placement`、`workspaceId` / `reason`、`backupConsumed`、`pinned`。会话已存在返回 409；实体目标冲突或不安全时拒绝、回滚本次创建项并保留备份 |

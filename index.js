@@ -830,6 +830,35 @@ async function createBackupNow(ctx, sessionId, options) {
   }
 }
 
+/**
+ * Compact archive summary for backup lists. Counts only declared manifest
+ * entries and never reads payload bytes; `skipped` items were not archived.
+ */
+function backupFileSummary(manifest) {
+  if (manifest === null || typeof manifest !== 'object') {
+    return { state: 'unknown', files: null, directories: null, skipped: null }
+  }
+  const countEntries = value => Array.isArray(value) ? value.filter(item => item !== null && typeof item === 'object').length : 0
+  const declared = {
+    generated: Array.isArray(manifest.generatedFiles?.entries),
+    artifacts: Array.isArray(manifest.artifactFiles?.entries),
+    attachments: Array.isArray(manifest.attachmentFiles?.entries),
+  }
+  const files = (declared.generated ? countEntries(manifest.generatedFiles.entries) : 0)
+    + (declared.artifacts ? countEntries(manifest.artifactFiles.entries) : 0)
+    + (declared.attachments ? countEntries(manifest.attachmentFiles.entries) : 0)
+  const directories = declared.generated ? countEntries(manifest.generatedFiles.directories) : 0
+  const skipped = (declared.generated ? countEntries(manifest.generatedFiles.skipped) : 0)
+    + (declared.artifacts ? countEntries(manifest.artifactFiles.skipped) : 0)
+  if (!declared.generated || !declared.artifacts || !declared.attachments) {
+    return { state: 'partial', files, directories, skipped }
+  }
+  if (files === 0 && directories === 0 && skipped === 0) {
+    return { state: 'empty', files: 0, directories: 0, skipped: 0 }
+  }
+  return { state: 'complete', files, directories, skipped }
+}
+
 /** Every backup on disk, newest first. */
 export async function listBackups(root) {
   const backups = []
@@ -873,6 +902,9 @@ export async function listBackups(root) {
           artifacts: Array.isArray(manifest?.artifactFiles?.entries),
           attachments: Array.isArray(manifest?.attachmentFiles?.entries),
         },
+        // Declared archive contents for the collapsed file-details summary;
+        // this is a manifest count, not a verification of payload bytes.
+        fileSummary: backupFileSummary(manifest),
         consistent: warning === undefined && (manifest?.consistent ?? true),
         restorable: warning === undefined && manifest !== undefined && typeof manifest.sourcePath === 'string',
         ...(warning === undefined ? {} : { warning }),
