@@ -216,7 +216,7 @@ test('remove and restore cannot consume a final backup while deletion is saving 
   const entry = { session, announcement: 'complete', appending: false, detachRequested: false,
     detach() { live = false } }
   const sessions = { get: () => live ? session : undefined,
-    store: { get: () => live ? entry : undefined }, flush: async () => { entered(); await barrier } }
+    store: { get: () => live ? entry : undefined }, flush: async () => { entered(); await barrier; return true } }
   const agent = { session, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, runMaintenance: run => run() }
   f.ctx.get = name => name === 'sessions'
     ? sessions
@@ -319,7 +319,7 @@ for (const stopActivity of [false, true]) {
     const seen = []
     const baseGet = f.ctx.get
     f.ctx.get = name => name === 'schedule'
-      ? { deleteSessionTasks: async () => seen.push('schedule') }
+      ? { catalog: async () => { seen.push('schedule'); return [] }, edit: async () => assert.fail() }
       : name === 'workspaceRegistry'
         ? { unaccountSession: async () => seen.push('workspace') }
         : baseGet(name)
@@ -344,7 +344,7 @@ test('an initial persistence read error aborts without falsely deleting or unacc
   persistence.remove = async () => seen.push('remove')
   f.ctx.get = name => name === 'sessionPersistence' ? persistence
     : name === 'workspaceRegistry' ? { list: () => [{ sessionIds: [f.id] }], unaccountSession: async () => seen.push('workspace') }
-      : name === 'schedule' ? { deleteSessionTasks: async () => seen.push('schedule') } : baseGet(name)
+      : name === 'schedule' ? { catalog: async () => { seen.push('schedule'); return [] }, edit: async () => assert.fail() } : baseGet(name)
   f.ctx.parallel = async () => seen.push('stop')
   f.ctx.emit = () => seen.push('removed')
   const result = await f.postRaw('delete', { sessionId: f.id })

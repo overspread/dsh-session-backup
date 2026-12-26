@@ -70,7 +70,7 @@ async function fixture(run, cleanupOnDelete = true) {
     async remove(id) { await remove(sessions.get(id).dir, { recursive: true }) },
   }
   services.set('sessionPersistence', persistence)
-  services.set('sessionQuery', { readTitle: async () => 'Generated lifecycle fixture' })
+  services.set('sessionQuery', { readTitle: async () => ({ title: 'Generated lifecycle fixture' }) })
   const ctx = {
     get: key => services.get(key), provide: (key, value) => services.set(key, value),
     logger: { warn() {}, error() {} }, waterfall: async () => [], parallel: async () => {}, emit() {},
@@ -343,6 +343,7 @@ for (const refused of [false, true]) {
         consumer.events = [presented(output)]
         consumer.revision++
         await writeFile(consumer.log, [consumer.header, ...consumer.events].map(JSON.stringify).join('\n') + '\n', { mode: 0o600 })
+        return true
       },
     })
     const deleted = (await f.success('delete', { sessionId: producer.id, deletionScope: 'generated' })).deleted

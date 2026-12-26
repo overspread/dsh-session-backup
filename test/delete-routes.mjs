@@ -1,7 +1,7 @@
 /**
  * Route-level tests for the delete engine: drive `apply()` against a fake
  * connection and a fake host ctx, in both seam shapes (alpha.3: `remove()` +
- * `deleteSessionTasks` + `invalidate` + `unaccountSession`; rc.2: none of
+ * `invalidate` + `unaccountSession`; rc.2: none of
  * those, located directory + `list`/`delete` + file paths + per-workspace
  * calls), plus modern Host-wide `catalog`/`edit` scheduling.
  * Runs with plain `node test/delete-routes.mjs`.
@@ -33,7 +33,7 @@ const exists = (p) =>
 /** Fake host ctx with the full seam surface both versions use. */
 function fakeCtx(mode, calls) {
   const dir = mode.dir
-  const scheduledRows = [{ id: 'task-1' }]
+  const scheduledRows = [{ id: 'task-1', target: { kind: 'session', sessionId: SESSION } }]
   const ctx = {
     logger: { warn: (m) => calls.warnings.push(m), error: (m) => calls.warnings.push(m) },
     get: (name) => {
@@ -73,17 +73,13 @@ function fakeCtx(mode, calls) {
       }
       if (name === 'schedule') {
         if (Object.hasOwn(mode, 'schedule')) return mode.schedule
-        if (mode.kind === 'alpha3') return { deleteSessionTasks: async () => calls.push('schedule.deleteSessionTasks') }
         return {
-          list: async ({ sessionId }) => {
-            assert.equal(sessionId, SESSION)
-            calls.push('schedule.list')
-            return [...scheduledRows]
-          },
-          delete: async (req) => {
-            assert.deepEqual(req, { sessionId: SESSION, id: 'task-1' })
-            calls.push('schedule.delete')
+          catalog: async () => [...scheduledRows],
+          edit: async request => {
+            assert.deepEqual(request, { id: 'task-1', action: 'delete', expectedUpdatedAt: null })
+            calls.push('schedule.edit')
             scheduledRows.splice(0)
+            return { id: request.id, deleted: true }
           },
         }
       }
@@ -119,7 +115,7 @@ function fakeCtx(mode, calls) {
     },
     parallel: async (name, req) => {
       assert.equal(name, 'workspace/session-stop')
-      assert.equal(req.sessionId, SESSION)
+      assert.deepEqual(req, { sessionIds: [SESSION] })
       calls.push('session.stop')
       mode.stopped = true
     },
@@ -230,10 +226,10 @@ async function runMode(kind) {
   assert.deepEqual(manifest.generatedFiles.entries, [])
   assert.ok(seen.includes('activity.ask'), 'activity gate asked')
   assert.ok(!seen.includes('session.stop'), 'idle deletion does not stop providers before the final backup')
-  assert.ok(seen.includes(kind === 'alpha3' ? 'schedule.deleteSessionTasks' : 'schedule.delete'), 'scheduled rows are purged before log removal')
+  assert.ok(seen.includes('schedule.edit'), 'scheduled rows are purged before log removal')
   assert.ok(seen.includes('emit.removed'), 'removed event emitted')
   assert.ok(seen.indexOf('activity.ask') < seen.indexOf('emit.removed'), 'gate before emit')
-  assert.ok(seen.includes(kind === 'alpha3' ? 'persistence.remove' : 'schedule.delete'), 'version-native removal')
+  assert.ok(seen.includes(kind === 'alpha3' ? 'persistence.remove' : 'schedule.edit'), 'version-native removal')
   const firstOperationId = payload.deleted.operationId
   let operationResponse = await post(calls.routes, '/api/session.backup.operation-check', { operationId: firstOperationId })
   assert.equal(operationResponse.status, 200)
@@ -258,7 +254,7 @@ async function runMode(kind) {
   assert.equal(res.status, 200)
   payload = await res.json()
   assert.equal(payload.deleted.deleted, true)
-  assert.ok(!seen.includes('persistence.remove') && !seen.includes('schedule.deleteSessionTasks'), 'no repeated durable removal')
+  assert.ok(!seen.includes('persistence.remove') && !seen.includes('schedule.edit'), 'no repeated durable removal')
   assert.ok(!seen.includes('spill.removeSession') && !seen.includes('projection.invalidate'), 'repeat deletion also honors the retained backup')
   const repeatOperationId = payload.deleted.operationId
   assert.notEqual(repeatOperationId, firstOperationId)
@@ -435,13 +431,11 @@ async function runScheduleCompatibility() {
   })
   const blocked = [
     { label: 'no supported purge API', schedule: {} },
-    { label: 'list without delete', schedule: { list: async () => [] } },
-    { label: 'delete without list', schedule: { delete: async () => {} } },
-    { label: 'non-array task list', schedule: { list: async () => ({ tasks: [] }), delete: async () => {} } },
-    { label: 'missing task list', schedule: { list: async () => undefined, delete: async () => {} } },
-    { label: 'fallback purge leaves a task', schedule: { list: async () => [{ id: 'task-1' }], delete: async () => {} } },
-    { label: 'native purge leaves a task', schedule: { deleteSessionTasks: async () => {}, list: async () => [{ id: 'task-1' }] } },
-    { label: 'native verification returns a non-array', schedule: { deleteSessionTasks: async () => {}, list: async () => null } },
+    { label: 'catalog without edit', schedule: { catalog: async () => [] } },
+    { label: 'edit without catalog', schedule: { edit: async () => {} } },
+    { label: 'obsolete task APIs cannot remove reminders', schedule: {
+      list: async () => [], delete: async () => assert.fail(), deleteSessionTasks: async () => assert.fail(),
+    } },
     ...[
       ['modern non-array catalog', { items: [] }],
       ['modern missing task entry', [null]],
@@ -529,7 +523,6 @@ async function runScheduleCompatibility() {
   const allowed = [
     { label: 'optional schedule service absent', schedule: undefined },
     { label: 'optional schedule service null', schedule: null },
-    { label: 'native purge verified empty', schedule: { deleteSessionTasks: async () => {}, list: async () => [] } },
     {
       label: 'modern catalog with six unrelated tasks and no target tasks', schedule: emptyTarget.schedule,
       verify() {

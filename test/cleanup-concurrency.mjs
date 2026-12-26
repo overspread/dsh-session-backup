@@ -125,7 +125,7 @@ async function fixture(run) {
     const sessions = {
       get: sessionId => { assertFixtureId(sessionId); return live.get(sessionId) },
       list: () => [...live.values()],
-      flush: async session => assert.equal(session.id, id),
+      flush: async session => { assert.equal(session.id, id); return true },
       store: { get: sessionId => {
         assertFixtureId(sessionId)
         const session = live.get(sessionId)
@@ -252,6 +252,7 @@ test('queued restore precedes delete existence checks and native removal under t
     assert.equal(session.id, f.id)
     entered.resolve()
     await release.promise
+    return true
   }
   const holder = observe(createBackup(f.ctx, f.id, f.paths))
   try {

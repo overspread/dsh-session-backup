@@ -105,7 +105,7 @@ async function fixture(run) {
   })
   services.set('sessions', {
     get: id => live.get(id), list: () => [...live.values()],
-    async flush(session) { assert.ok(records.has(session.id)) },
+    async flush(session) { assert.ok(records.has(session.id)); return true },
     store: { get(id) {
       const session = live.get(id)
       if (session === undefined) return undefined
@@ -124,7 +124,7 @@ async function fixture(run) {
     })
     return sessionAgents.get(id)
   } })
-  services.set('sessionQuery', { readTitle: async () => 'Trash contract fixture' })
+  services.set('sessionQuery', { readTitle: async () => ({ title: 'Trash contract fixture' }) })
   services.set('spillStore', { async removeSession(id) { assert.ok(records.has(id)); state.cacheCalls.push(['spill', id]) } })
   services.set('sessionProjectionCache', { async invalidate(id) { assert.ok(records.has(id)); state.cacheCalls.push(['projection', id]) } })
   const attachmentRoot = join(home, 'attachments', 'v1')

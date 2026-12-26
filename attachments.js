@@ -415,7 +415,7 @@ async function scanBackupEntry(home, path, sessionId, refs, stamps, candidates, 
     if (manifest?.supported && manifest.payload !== undefined
         && (declared.size > 0 || [...localRefs.keys()].some(key => candidates.has(key)))) {
       await attachmentProofStamps(home, path, proof, budget)
-      const checked = await validateAttachmentPayload(path, manifest.payload, { home })
+      const checked = await validateAttachmentPayload(path, manifest.payload)
       const entries = new Map(checked.entries.map(entry => [entry.id, entry]))
       const complete = !checked.legacy && entries.size === localRefs.size
         && [...coverage].every(([key, details]) => {
@@ -879,7 +879,7 @@ export class AttachmentCleanupStore {
       const fromBackups = includeBackups
       if (!fromBackups && !ledger?.value.entries.length) return result
       const candidates = await this.#candidates(sessionId, ledger, fromBackups)
-      const outcome = await this.#collectCandidates(sessionId, candidates.entries, guard, prepareLive, selection, candidates.stamps, preflight, verifyBackup)
+      const outcome = await this.#collectCandidates(candidates.entries, guard, prepareLive, selection, candidates.stamps, preflight, verifyBackup)
       if (preflight || !outcome.persist) return outcome.result
       const collected = outcome.result
       if (ledger === null) return collected
@@ -907,7 +907,7 @@ export class AttachmentCleanupStore {
     })
   }
 
-  async #collectCandidates(sessionId, entries, guard, prepareLive, selection, candidateStamps, preflight, verifyBackup) {
+  async #collectCandidates(entries, guard, prepareLive, selection, candidateStamps, preflight, verifyBackup) {
     const result = { ...empty(), missing: 0 }
     const selected = entries.filter(entry => selection.has(keyOf(entry)))
     const known = new Set(selected.map(keyOf))

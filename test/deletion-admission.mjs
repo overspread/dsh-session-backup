@@ -52,7 +52,7 @@ async function fixture(run) {
     const sessions = {
       get: () => state.live ? session : undefined,
       list: () => state.live ? [session] : [],
-      flush: async () => { state.flushes++; return state.onFlush?.() },
+      flush: async () => { state.flushes++; return (await state.onFlush?.()) ?? true },
       store: { get: () => state.live ? storeEntry : undefined },
     }
     const services = new Map([['sessionPersistence', persistence], ['sessions', sessions], ['agents', {
@@ -569,4 +569,14 @@ test('operations GET forwards page size and nextCursor without repeating prior e
     assert.equal(response.status, 400)
     assert.equal((await response.json()).error.code, 'session-backup/bad-request')
   }
+}))
+
+test('a flush without an explicit success result keeps the live session and its log', () => fixture(async f => {
+  f.sessions.flush = async () => undefined
+  await assert.rejects(deleteSessionCascade(f.ctx, f.id, { paths: f.paths, stopActivity: true }),
+    error => error.status === 500 && /flush listener/.test(error.cause?.message))
+  assert.equal(f.state.stops, 0)
+  assert.equal(f.state.removes, 0)
+  assert.equal(f.sessions.get(f.id), f.session)
+  assert.equal(await exists(f.log), true)
 }))

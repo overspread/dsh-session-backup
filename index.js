@@ -356,8 +356,7 @@ export async function flushLiveSession(ctx, sessionId) {
 }
 
 async function flushStoredEvents(store, session) {
-  // SessionStore returns false without a listener. Older hosts may resolve void.
-  if (await store.flush(session) === false) throw new Error('No session flush listener is available')
+  if (await store.flush(session) !== true) throw new Error('No session flush listener is available')
 }
 
 /** Read the session's current title, or undefined when it cannot be read. */
@@ -365,10 +364,7 @@ export async function readSessionTitle(ctx, sessionId) {
   const query = ctx?.get?.('sessionQuery')
   if (query === undefined || typeof query.readTitle !== 'function') return undefined
   try {
-    const result = await query.readTitle(sessionId)
-    // Depending on the installed query service this is either the bare title or
-    // a snapshot record (`{ title, source, eventSeq, … }`) from the title provider.
-    const title = typeof result === 'string' ? result : result?.title
+    const title = (await query.readTitle(sessionId))?.title
     return typeof title === 'string' && title.trim() !== '' ? title : undefined
   } catch {
     return undefined
@@ -525,7 +521,7 @@ export async function verifyBackup(path, options = {}) {
     for (const [part, key, required, validate] of [
       ['generated', 'generatedFiles', manifest.version === 3 || manifest.version === MANIFEST_VERSION, () => validateGeneratedFiles(target, manifest.generatedFiles, { home })],
       ['artifacts', 'artifactFiles', manifest.version === 3 || manifest.version === MANIFEST_VERSION, () => store.validateBackup(manifest.sessionId, target, manifest.artifactFiles)],
-      ['attachments', 'attachmentFiles', manifest.version === MANIFEST_VERSION, () => validateAttachmentPayload(target, manifest.attachmentFiles, { home })],
+      ['attachments', 'attachmentFiles', manifest.version === MANIFEST_VERSION, () => validateAttachmentPayload(target, manifest.attachmentFiles)],
     ]) {
       await check(part, async () => {
         if (manifest[key] === undefined) {
@@ -600,7 +596,7 @@ async function inspectBackupHistory(copies, sessionId, home, artifactStore) {
     for (const [part, key, directory, required, validate] of [
       ['generated', 'generatedFiles', GENERATED_DIRECTORY, copy.version === 3 || copy.version === MANIFEST_VERSION, () => validateGeneratedFiles(copy.path, copy.generatedFiles, { home })],
       ['artifacts', 'artifactFiles', ARTIFACT_BACKUP_DIRECTORY, copy.version === 3 || copy.version === MANIFEST_VERSION, () => artifactStore.validateBackup(sessionId, copy.path, copy.artifactFiles)],
-      ['attachments', 'attachmentFiles', ATTACHMENT_BACKUP_DIRECTORY, copy.version === MANIFEST_VERSION, () => validateAttachmentPayload(copy.path, copy.attachmentFiles, { home })],
+      ['attachments', 'attachmentFiles', ATTACHMENT_BACKUP_DIRECTORY, copy.version === MANIFEST_VERSION, () => validateAttachmentPayload(copy.path, copy.attachmentFiles)],
     ]) {
       await check(part, async () => {
         if (copy[key] === undefined && (required || await pathExists(join(copy.path, directory)))) {
@@ -759,7 +755,7 @@ async function createBackupNow(ctx, sessionId, options) {
       try {
         await validateGeneratedFiles(copy.path, copy.generatedFiles, { home })
         await artifactStore.validateBackup(sessionId, copy.path, copy.artifactFiles)
-        await validateAttachmentPayload(copy.path, copy.attachmentFiles, attachmentPaths)
+        await validateAttachmentPayload(copy.path, copy.attachmentFiles)
         const stored = await inventoryOf(copy.path, copy.logInventoryPolicy, copy.inventory)
         if (JSON.stringify(stored) !== JSON.stringify(copy.inventory)) continue
         if (stored.length === inventory.length && stored.every((line, index) => line === inventory[index])) {
@@ -1139,19 +1135,15 @@ export async function listBackupContents(path, root) {
 
 function fileDesktop(ctx) {
   try {
-    const desktopFiles = ctx.get('desktopFiles')
-    const value = desktopFiles ? desktopFiles.hostDesktop?.() : ctx.get('sessionController')?.workspaceDesktop?.()
+    const value = ctx.get('desktopFiles')?.hostDesktop()
     if (value && typeof value.available === 'boolean') return value
   } catch { /* Desktop capability is optional; backup lists remain readable. */ }
   return { name: '', available: false, fileManager: null }
 }
 
-/** Current DSH owns desktop actions separately; retain support for older Hosts. */
 function fileDesktopOpener(ctx) {
-  const desktopFiles = ctx.get('desktopFiles')
-  if (desktopFiles) return typeof desktopFiles.open === 'function' ? desktopFiles.open.bind(desktopFiles) : undefined
-  const controller = ctx.get('sessionController')
-  return typeof controller?.openWorkspacePath === 'function' ? controller.openWorkspacePath.bind(controller) : undefined
+  const files = ctx.get('desktopFiles')
+  return files?.open?.bind(files)
 }
 
 /** Open or reveal the same validated archived payload without creating copies. */
@@ -1312,7 +1304,7 @@ async function restoreBackupNow(path, options) {
   }
   await validateGeneratedFiles(source, manifest.generatedFiles, { home })
   await artifactStore.validateBackup(sessionId, source, manifest.artifactFiles)
-  await validateAttachmentPayload(source, manifest.attachmentFiles, attachmentPaths)
+  await validateAttachmentPayload(source, manifest.attachmentFiles)
   await operationCheckpoint(options, 'restore-validated', { source, destination, sessionId })
   let generatedRestore
   let artifactRestore
@@ -1680,7 +1672,7 @@ async function performBackupRemovals(contexts, paths, referenceCopies = paths.re
     if (selectsAttachments(current)) {
       try {
         if (!Array.isArray(current.copy.attachmentFiles?.entries)) throw conflict('The selected backup has no attachment manifest')
-        await validateAttachmentPayload(current.copy.path, current.copy.attachmentFiles, { home: paths.home })
+        await validateAttachmentPayload(current.copy.path, current.copy.attachmentFiles)
         current.partial.attachments = await attachments(current, true)
       } catch (error) { current.partial.attachments = { ...emptySourceCleanup(), retained: null, deferred: 0, failed: [{ id: current.sessionId, reason: String(error?.message ?? error) }] } }
     }
@@ -2019,7 +2011,7 @@ async function askActivity(ctx, sessionId, { requireAnswer = false } = {}) {
 async function stopSessionActivity(ctx, sessionId) {
   if (typeof ctx.parallel === 'function') {
     try {
-      await ctx.parallel('workspace/session-stop', { sessionId })
+      await ctx.parallel('workspace/session-stop', { sessionIds: [sessionId] })
     } catch (error) {
       ctx.logger?.warn?.(`session-backup: session-stop providers failed for '${sessionId}': ${String(error)}`)
       const activity = await askActivity(ctx, sessionId, { requireAnswer: true })
@@ -2033,59 +2025,36 @@ async function purgeSchedule(ctx, sessionId) {
   const schedule = ctx.get('schedule')
   if (schedule === undefined || schedule === null) return
   try {
-    if (typeof schedule.catalog === 'function' && typeof schedule.edit === 'function') {
-      const sessionTasks = async () => {
-        // Modern list() is Host-wide and paginated; catalog() includes every task.
-        const rows = await schedule.catalog()
-        if (!Array.isArray(rows)) throw new Error('The schedule service returned an invalid task catalog')
-        const ids = new Set()
-        for (const row of rows) {
-          const target = row?.target
-          if (typeof row?.id !== 'string' || row.id === '' || ids.has(row.id)
-            || !['session', 'new_once', 'new'].includes(target?.kind)
-            || (target.kind !== 'new' && (typeof target.sessionId !== 'string' || target.sessionId === ''))
-            || (row.updatedAt != null && typeof row.updatedAt !== 'string')) {
-            throw new Error('The schedule service returned an invalid task entry')
-          }
-          ids.add(row.id)
-        }
-        // Historical involvement and prior deliveries do not determine the target.
-        return rows.filter(row => row.target.kind !== 'new' && row.target.sessionId === sessionId)
-      }
-      for (const row of await sessionTasks()) {
-        const result = await schedule.edit({ id: row.id, action: 'delete', expectedUpdatedAt: row.updatedAt ?? null })
-        if (result?.id !== row.id || (result.deleted !== true && result.code !== 'schedule_not_found')) {
-          throw new Error(result?.code === 'schedule_conflict'
-            ? 'A scheduled reminder changed during removal; retry deletion'
-            : 'The schedule service did not confirm task removal')
-        }
-      }
-      if ((await sessionTasks()).length > 0) throw new Error('Scheduled reminders remain after removal')
-      return
-    }
-    const listTasks = async () => {
-      const rows = await schedule.list({ sessionId })
-      if (!Array.isArray(rows)) throw new Error('The schedule service returned an invalid task list')
-      return rows
-    }
-    if (typeof schedule.deleteSessionTasks === 'function') {
-      await schedule.deleteSessionTasks(sessionId)
-    } else if (typeof schedule.list === 'function' && typeof schedule.delete === 'function') {
-      const rows = await listTasks()
-      if (rows.some(row => row === null || typeof row !== 'object' || typeof row.id !== 'string' || row.id === '')) {
-        throw new Error('The schedule service returned an invalid task entry')
-      }
-      for (const row of rows) {
-        await schedule.delete({ sessionId, id: row.id })
-      }
-    } else {
+    if (typeof schedule.catalog !== 'function' || typeof schedule.edit !== 'function') {
       throw new Error('The schedule service does not support removing session tasks')
     }
-    // Native-only services guarantee their purge contract. Query-capable
-    // services must also prove the session has no armed reminders left.
-    if (typeof schedule.list === 'function' && (await listTasks()).length > 0) {
-      throw new Error('Scheduled reminders remain after removal')
+    const sessionTasks = async () => {
+      // Modern list() is Host-wide and paginated; catalog() includes every task.
+      const rows = await schedule.catalog()
+      if (!Array.isArray(rows)) throw new Error('The schedule service returned an invalid task catalog')
+      const ids = new Set()
+      for (const row of rows) {
+        const target = row?.target
+        if (typeof row?.id !== 'string' || row.id === '' || ids.has(row.id)
+          || !['session', 'new_once', 'new'].includes(target?.kind)
+          || (target.kind !== 'new' && (typeof target.sessionId !== 'string' || target.sessionId === ''))
+          || (row.updatedAt != null && typeof row.updatedAt !== 'string')) {
+          throw new Error('The schedule service returned an invalid task entry')
+        }
+        ids.add(row.id)
+      }
+      // Historical involvement and prior deliveries do not determine the target.
+      return rows.filter(row => row.target.kind !== 'new' && row.target.sessionId === sessionId)
     }
+    for (const row of await sessionTasks()) {
+      const result = await schedule.edit({ id: row.id, action: 'delete', expectedUpdatedAt: row.updatedAt ?? null })
+      if (result?.id !== row.id || (result.deleted !== true && result.code !== 'schedule_not_found')) {
+        throw new Error(result?.code === 'schedule_conflict'
+          ? 'A scheduled reminder changed during removal; retry deletion'
+          : 'The schedule service did not confirm task removal')
+      }
+    }
+    if ((await sessionTasks()).length > 0) throw new Error('Scheduled reminders remain after removal')
   } catch (error) {
     throw internalError(sessionId, 'its scheduled reminders could not be removed', error)
   }
@@ -2791,7 +2760,7 @@ async function prepareGeneratedLiveCheck(ctx, persistence, paths) {
   }
   const versions = live.map(session => session.seq)
   for (const session of live) {
-    if (await sessions.flush(session) === false) throw conflict('Loaded Session references could not be flushed')
+    if (await sessions.flush(session) !== true) throw conflict('Loaded Session references could not be flushed')
   }
   const checkPersisted = await prepareGeneratedReferenceCheck(paths)
   return () => {
@@ -3053,7 +3022,7 @@ async function prepareAttachmentLiveCheck(ctx, paths, guard) {
   }
   const versions = live.map(session => session.seq)
   for (const session of live) {
-    if (await sessions.flush(session) === false) throw conflict('Live Session durability could not be verified; uploaded files were retained')
+    if (await sessions.flush(session) !== true) throw conflict('Live Session durability could not be verified; uploaded files were retained')
   }
   const check = () => {
     const currentSessions = ctx?.get?.('sessions')

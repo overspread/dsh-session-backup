@@ -132,6 +132,7 @@ async function fixture(run, flags = {}) {
     async flush(session) {
       assert.ok(records.has(session.id))
       await state.beforeFlush?.(session)
+      return true
     },
     store: { get(id) {
       const session = live.get(id)
@@ -158,7 +159,7 @@ async function fixture(run, flags = {}) {
     })
     return sessionAgents.get(id)
   } })
-  services.set('sessionQuery', { readTitle: async id => records.has(id) ? 'Fixture session' : undefined })
+  services.set('sessionQuery', { readTitle: async id => records.has(id) ? { title: 'Fixture session' } : undefined })
   services.set('workspaceRegistry', {
     list: () => [workspaceRecord],
     async readSessionHeader(id) {
@@ -277,7 +278,7 @@ async function assertUploadPayload(f, backup, upload, data = 'fixture upload') {
   assert.ok(entry, 'the backup contains the uploaded image independently of its public object')
   assert.equal(entry.bytes, upload.ref.bytes)
   assert.equal(entry.sha256, createHash('sha256').update(data).digest('hex'))
-  const checked = await validateAttachmentPayload(backup.path, manifest.attachmentFiles, { home: f.home })
+  const checked = await validateAttachmentPayload(backup.path, manifest.attachmentFiles)
   assert.equal(checked.legacy, false)
   const path = join(backup.path, entry.payload)
   assert.deepEqual(await readFile(path), Buffer.from(data))

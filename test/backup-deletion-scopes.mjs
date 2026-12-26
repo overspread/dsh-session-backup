@@ -113,7 +113,7 @@ async function fixture(run, flags = {}) {
   services.set('sessionPersistence', persistence)
   services.set('sessions', {
     get: id => live.get(id), list: () => [...live.values()],
-    async flush(session) { assert.ok(records.has(session.id)); calls.push('flush') },
+    async flush(session) { assert.ok(records.has(session.id)); calls.push('flush'); return true },
     store: { get(id) {
       const session = live.get(id)
       if (session === undefined) return undefined
@@ -132,7 +132,7 @@ async function fixture(run, flags = {}) {
     })
     return sessionAgents.get(id)
   } })
-  services.set('sessionQuery', { readTitle: async () => 'Backup deletion scope fixture' })
+  services.set('sessionQuery', { readTitle: async () => ({ title: 'Backup deletion scope fixture' }) })
   const attachmentRoot = join(home, 'attachments', 'v1')
   services.set('attachments', {
     root: attachmentRoot,
@@ -141,7 +141,7 @@ async function fixture(run, flags = {}) {
     async saveImage(ref) { return ref }, async saveFile(ref) { return ref },
   })
   services.set('webServer', { port: undefined })
-  services.set('schedule', { async deleteSessionTasks(id) { assert.ok(records.has(id)); calls.push('schedule') } })
+  services.set('schedule', { async catalog() { calls.push('schedule'); return [] }, async edit() { assert.fail() } })
   const entry = { id: `backup-scope-fixture-${randomUUID()}`, config: { home, ...flags } }
   services.set('configEditor', { async edit(target, update) { assert.equal(target, entry); entry.config = update(structuredClone(entry.config)) } })
   const ctx = {

@@ -58,10 +58,10 @@ async function fixture(run) {
   const routes = new Map()
   const services = new Map([
     ['sessionPersistence', persistence],
-    ['sessionQuery', { readTitle: async id => `Fixture ${id}` }],
-    ['sessionController', {
-      workspaceDesktop: () => ({ name: 'fixture-desktop', available: true, fileManager: 'finder' }),
-      openWorkspacePath: async request => { calls.push({ action: 'open', ...request }); return { opened: true } },
+    ['sessionQuery', { readTitle: async id => ({ title: `Fixture ${id}` }) }],
+    ['desktopFiles', {
+      hostDesktop: () => ({ name: 'fixture-desktop', available: true, fileManager: 'finder' }),
+      open: async request => { calls.push({ action: 'open', ...request }); return { opened: true } },
     }],
   ])
   const effects = []

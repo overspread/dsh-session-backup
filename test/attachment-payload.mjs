@@ -59,7 +59,7 @@ await test('captures canonical image/file objects and referenced Unicode aliases
   assert.equal(ATTACHMENT_BACKUP_DIRECTORY, '.attachment-files'); assert.equal(manifest.version, 1); assert.equal(manifest.entries.length, 2)
   const imageEntry = entry(manifest, 'image'); const fileEntry = entry(manifest, 'file')
   assert.equal(imageEntry.aliases.length, 0); assert.deepEqual(fileEntry.aliases.map(alias => alias.name), [file.name])
-  await validateAttachmentPayload(f.backup, manifest, { home: f.home })
+  await validateAttachmentPayload(f.backup, manifest)
   assert.deepEqual(await readFile(join(f.backup, imageEntry.payload)), Buffer.from(image.data))
   assert.deepEqual(await readFile(join(f.backup, fileEntry.payload)), Buffer.from(file.data))
   assert.deepEqual(await readFile(join(f.backup, fileEntry.aliases[0].payload)), Buffer.from(file.data))
@@ -76,7 +76,7 @@ await test('restores deleted public objects and aliases, reuses identical object
 }))
 
 await test('legacy undefined payload is a no-op with an explicit legacy marker', () => fixture(async f => {
-  const result = await restoreAttachmentPayload(f.backup, undefined, { home: f.home }); assert.deepEqual({ restored: result.restored, existing: result.existing, legacy: result.legacy }, { restored: 0, existing: 0, legacy: true }); assert.deepEqual(await validateAttachmentPayload(f.backup, undefined, { home: f.home }), { legacy: true, entries: [] })
+  const result = await restoreAttachmentPayload(f.backup, undefined, { home: f.home }); assert.deepEqual({ restored: result.restored, existing: result.existing, legacy: result.legacy }, { restored: 0, existing: 0, legacy: true }); assert.deepEqual(await validateAttachmentPayload(f.backup, undefined), { legacy: true, entries: [] })
 }))
 
 await test('capture fails closed when a referenced object is missing or changed', () => fixture(async f => {
@@ -86,10 +86,10 @@ await test('capture fails closed when a referenced object is missing or changed'
 
 await test('validation rejects corruption, symlinks, unexpected members, and traversal', () => fixture(async f => {
   const image = await putImage(f, 'unsafe-payload'); await makeLog(f, [image]); const manifest = await captureAttachmentPayload(f.session, f.backup, { home: f.home }); const payload = join(f.backup, manifest.entries[0].payload)
-  await writeFile(payload, 'corrupt', { mode: 0o600 }); await assert.rejects(validateAttachmentPayload(f.backup, manifest, { home: f.home })); await writeFile(payload, image.data, { mode: 0o600 })
-  const moved = join(f.root, 'payload-outside'); await rename(payload, moved); await symlink(moved, payload); await assert.rejects(validateAttachmentPayload(f.backup, manifest, { home: f.home })); await unlink(payload); await rename(moved, payload)
-  await writeFile(join(f.backup, ATTACHMENT_BACKUP_DIRECTORY, 'unexpected'), 'x', { mode: 0o600 }); await assert.rejects(validateAttachmentPayload(f.backup, manifest, { home: f.home }))
-  const traversal = structuredClone(manifest); traversal.entries[0].payload = `${ATTACHMENT_BACKUP_DIRECTORY}/../escape`; await assert.rejects(validateAttachmentPayload(f.backup, traversal, { home: f.home }), { code: 'ATTACHMENT_PAYLOAD_INVALID' })
+  await writeFile(payload, 'corrupt', { mode: 0o600 }); await assert.rejects(validateAttachmentPayload(f.backup, manifest)); await writeFile(payload, image.data, { mode: 0o600 })
+  const moved = join(f.root, 'payload-outside'); await rename(payload, moved); await symlink(moved, payload); await assert.rejects(validateAttachmentPayload(f.backup, manifest)); await unlink(payload); await rename(moved, payload)
+  await writeFile(join(f.backup, ATTACHMENT_BACKUP_DIRECTORY, 'unexpected'), 'x', { mode: 0o600 }); await assert.rejects(validateAttachmentPayload(f.backup, manifest))
+  const traversal = structuredClone(manifest); traversal.entries[0].payload = `${ATTACHMENT_BACKUP_DIRECTORY}/../escape`; await assert.rejects(validateAttachmentPayload(f.backup, traversal), { code: 'ATTACHMENT_PAYLOAD_INVALID' })
 }))
 
 await test('restore rejects a different existing object without overwriting it', () => fixture(async f => {
@@ -100,7 +100,7 @@ await test('restore rejects a different existing object without overwriting it',
 await test('archives maximum-length ASCII and Unicode alias names with fixed payload member lengths', () => fixture(async f => {
   const ascii = await putFile(f, 'ascii-long', 'a'.repeat(255)); const unicode = await putFile(f, 'unicode-long', '界'.repeat(80)); await makeLog(f, [ascii, unicode]); const manifest = await captureAttachmentPayload(f.session, f.backup, { home: f.home })
   for (const item of manifest.entries.filter(entry => entry.kind === 'file')) { assert.equal(item.aliases.length, 1); assert.ok(basename(item.aliases[0].payload).length < 255) }
-  await validateAttachmentPayload(f.backup, manifest, { home: f.home })
+  await validateAttachmentPayload(f.backup, manifest)
 }))
 
 await test('validation requires exact log references and aliases even with intact payload members', () => fixture(async f => {
@@ -110,10 +110,10 @@ await test('validation requires exact log references and aliases even with intac
   const manifest = await captureAttachmentPayload(f.session, f.backup, { home: f.home })
   for (const refs of [[image], [], [image, { ...file, ref: { ...file.ref, name: 'unarchived-name.txt' } }]]) {
     await makeLog(f, refs)
-    await assert.rejects(validateAttachmentPayload(f.backup, manifest, { home: f.home }), { code: 'ATTACHMENT_PAYLOAD_INVALID' })
+    await assert.rejects(validateAttachmentPayload(f.backup, manifest), { code: 'ATTACHMENT_PAYLOAD_INVALID' })
   }
   await makeLog(f, [image, file])
-  await validateAttachmentPayload(f.backup, manifest, { home: f.home })
+  await validateAttachmentPayload(f.backup, manifest)
 }))
 
 await test('an empty manifest cannot conceal referenced uploads after its payload is removed', () => fixture(async f => {
@@ -125,7 +125,7 @@ await test('an empty manifest cannot conceal referenced uploads after its payloa
   const moved = await f.owned(join(f.root, 'moved-payload'))
   await rename(payload, moved)
   const omitted = { version: 1, entries: [] }
-  await assert.rejects(validateAttachmentPayload(f.backup, omitted, { home: f.home }), { code: 'ATTACHMENT_PAYLOAD_INVALID' })
+  await assert.rejects(validateAttachmentPayload(f.backup, omitted), { code: 'ATTACHMENT_PAYLOAD_INVALID' })
   await assert.rejects(restoreAttachmentPayload(f.backup, omitted, { home: f.home }), { code: 'ATTACHMENT_PAYLOAD_INVALID' })
   assert.equal(await exists(image.path), false)
   assert.equal(await exists(moved), true)

@@ -169,7 +169,7 @@ Concurrent requests for the same session share an outcome when `stopActivity` ma
 
 Idle deletion returns 409 while a loaded Session is still initializing without a published Agent whose maintenance can be reserved. Retry after initialization completes. A failed log removal may leave the original idle Agent in place; retry can proceed under the same maintenance, log-version, and empty-inbox checks. New input or changed state still refuses deletion.
 
-When no schedule service is configured, this optional cleanup step is skipped. A configured service preferentially uses `catalog` and `edit`, matches the session only through each task's current target, guards concurrent changes with `expectedUpdatedAt`, and verifies deletion receipts and an empty post-purge result. Native `deleteSessionTasks` and the legacy `list`/`delete` pair remain supported; legacy `list` also provides post-purge verification. Incompatible APIs, invalid query results, version conflicts, purge failures, or failed verification abort log deletion. A native `deleteSessionTasks` without a query API is trusted to honor its successful-return cleanup contract.
+If the schedule service is absent, cleanup skips this step. A configured service must provide `catalog` and `edit`. The plugin checks each task’s current target, guards concurrent changes with `expectedUpdatedAt`, verifies deletion receipts and checks the catalog again. Missing APIs, invalid results, conflicts or unconfirmed cleanup prevent log deletion.
 
 Semantics of a failed backup:
 

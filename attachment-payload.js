@@ -454,7 +454,7 @@ export async function captureAttachmentPayload(sessionDirectory, backupDirectory
       await copyVerified(canonicalPath(root, entry), join(backup, entry.payload), entry.bytes, entry.sha256)
       for (const alias of entry.aliases) await copyVerified(join(aliasesDirectory(root, entry), alias.name), join(backup, alias.payload), entry.bytes, entry.sha256)
     }
-    await validateAttachmentPayload(backup, manifest, { home: base })
+    await validateAttachmentPayload(backup, manifest)
     return manifest
   } catch (error) {
     await rm(payloadRoot, { recursive: true, force: true }).catch(() => {})
@@ -463,7 +463,7 @@ export async function captureAttachmentPayload(sessionDirectory, backupDirectory
 }
 
 /** Validate only the backup's manifest and payload bytes; public objects are not read. */
-export async function validateAttachmentPayload(backupDirectory, manifest, { home } = {}) {
+export async function validateAttachmentPayload(backupDirectory, manifest) {
   const state = validateManifestShape(manifest)
   if (state.legacy) return { legacy: true, entries: [] }
   await validatePayloadMembers(backupDirectory, state)
@@ -528,7 +528,7 @@ async function removeCreated(created, canRollback, home) {
 
 /** Restore canonical objects and file aliases, with an idempotent rollback handle. */
 export async function restoreAttachmentPayload(backupDirectory, manifest, { home, storagesRoot, canRollback } = {}) {
-  const checked = await validateAttachmentPayload(backupDirectory, manifest, { home })
+  const checked = await validateAttachmentPayload(backupDirectory, manifest)
   if (checked.legacy) return { restored: 0, existing: 0, rollback: async () => {}, legacy: true }
   const state = { legacy: false, entries: checked.entries }
   if (state.entries.length === 0) return { restored: 0, existing: 0, rollback: async () => {} }

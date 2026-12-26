@@ -24,12 +24,12 @@ async function fixture(run, available = true, dependencies = { trashBackup: fixt
   const routes = new Map()
   const services = new Map()
   const records = new Map()
-  const controller = {
-    workspaceDesktop: () => ({ name: 'fixture-host', available, fileManager: 'finder' }),
-    openWorkspacePath: async request => { calls.push({ action: 'open', ...request }); return { opened: true } },
+  const filesService = {
+    hostDesktop: () => ({ name: 'fixture-host', available, fileManager: 'finder' }),
+    open: async request => { calls.push({ action: 'open', ...request }); return { opened: true } },
   }
-  services.set('sessionController', controller)
-  services.set('sessionQuery', { readTitle: async id => `Title ${id}` })
+  services.set('desktopFiles', filesService)
+  services.set('sessionQuery', { readTitle: async id => ({ title: `Title ${id}` }) })
   services.set('sessionPersistence', {
     async list() { return [...records.values()].map(row => ({ header: row.header })) },
     async open(id, mode) {
@@ -66,7 +66,7 @@ async function fixture(run, available = true, dependencies = { trashBackup: fixt
     assert.equal(response.headers.get('cache-control'), 'no-store')
     return { status: response.status, data: await response.json() }
   }
-  try { await run({ root, home, request, services, records, calls, controller, artifacts: new SessionArtifactStore(home) }) }
+  try { await run({ root, home, request, services, records, calls, filesService, artifacts: new SessionArtifactStore(home) }) }
   finally {
     for (const dispose of disposers.reverse()) await dispose()
     const target = await realpath(root)
@@ -362,7 +362,7 @@ test('backup opening rejects arbitrary paths, stale tokens, skipped files and mi
   const missing = (await f.request('contents', { path: row.backup.path })).data.contents.items.find(item => item.included === false)
   assert.equal(missing.openable, false)
   assert.equal((await openBackupItem(f, row, missing)).status, 409)
-  f.controller.openWorkspacePath = async () => ({ opened: false })
+  f.filesService.open = async () => ({ opened: false })
   assert.equal((await openBackupItem(f, row, item)).status, 409)
 }))
 
@@ -390,7 +390,7 @@ for (const category of ['generated', 'artifacts', 'attachments']) test(`${catego
 test('a native default-open failure never falls back to creating a preview copy', () => fixture(async f => {
   const row = await backupWithFiles(f, { image: true })
   const item = row.contents.items.find(item => item.kind === 'image')
-  f.controller.openWorkspacePath = async request => {
+  f.filesService.open = async request => {
     f.calls.push(request)
     throw new Error('No default application for this archived filename')
   }
@@ -495,7 +495,6 @@ test('file actions use the exact registered path for default open and reveal', (
 test('current DSH desktop service locates an exact registered inventory file', () => fixture(async f => {
   const id = sessionId()
   const item = await f.artifacts.save(id, 'registered.txt', 'registered inventory file')
-  f.services.delete('sessionController')
   const desktop = { name: 'current-host', available: true, fileManager: 'finder' }
   const desktopFiles = {
     hostDesktop() { return desktop },
@@ -523,7 +522,7 @@ test('current DSH desktop service locates an exact registered inventory file', (
   assert.equal(await readFile(item.path, 'utf8'), 'registered inventory file')
 }))
 
-test('current desktop capability takes precedence over the legacy controller', () => fixture(async f => {
+test('disabled desktop capability prevents native file actions', () => fixture(async f => {
   const id = sessionId()
   const item = await f.artifacts.save(id, 'registered.txt', 'retained inventory file')
   const desktop = { name: 'current-host', available: false, fileManager: null }
@@ -535,11 +534,10 @@ test('current desktop capability takes precedence over the legacy controller', (
     sessionId: id, source: 'artifacts', id: item.id, path: item.path, action: 'reveal',
   })
   assert.equal(result.status, 409)
-  assert.deepEqual(f.calls, [], 'the legacy opener cannot override current desktop availability')
+  assert.deepEqual(f.calls, [], 'a disabled desktop cannot open files')
 }))
 
 test('current desktop service locates archived copies through the same native opener', () => fixture(async f => {
-  f.services.delete('sessionController')
   f.services.set('desktopFiles', {
     hostDesktop: () => ({ name: 'current-host', available: true, fileManager: 'finder' }),
     open: async request => { f.calls.push(request); return { opened: true } },
