@@ -418,13 +418,28 @@ async function validatePayloadMembers(backupDirectory, state) {
 }
 
 /** Capture referenced public attachment objects into a backup payload. */
-export async function captureAttachmentPayload(sessionDirectory, backupDirectory, { home, storagesRoot } = {}) {
+export function captureAttachmentPayload(sessionDirectory, backupDirectory, options = {}) {
+  return captureTrashAttachments(sessionDirectory, backupDirectory, options, [])
+}
+
+// Only the trash transaction supplies omissions, never a backup manifest or
+// a client-provided list. Match each one to the copied log before filtering.
+function excludeReviewedUploads(refs, omitted) {
+  for (const { id, bytes, reason } of omitted) {
+    const ref = refs.get(id)
+    if (!ref || ref.bytes !== bytes || reason !== 'missing-upload') throw changed('Missing upload review differs from the session log')
+    refs.delete(id)
+  }
+}
+
+export async function captureTrashAttachments(sessionDirectory, backupDirectory, { home, storagesRoot }, omitted) {
   const session = absoluteDirectory(sessionDirectory, 'sessionDirectory')
   const backup = absoluteDirectory(backupDirectory, 'backupDirectory')
   const base = absoluteDirectory(home, 'home')
   await checkChain(base, session)
   await checkChain(base, backup)
   const refs = await scanSessionTree(session)
+  excludeReviewedUploads(refs, omitted)
   const root = await chooseAttachmentRoot(base, storagesRoot)
   const entries = [...refs.values()].map(manifestEntry).sort((left, right) => left.id.localeCompare(right.id))
   const manifest = { version: 1, entries }
@@ -454,7 +469,7 @@ export async function captureAttachmentPayload(sessionDirectory, backupDirectory
       await copyVerified(canonicalPath(root, entry), join(backup, entry.payload), entry.bytes, entry.sha256)
       for (const alias of entry.aliases) await copyVerified(join(aliasesDirectory(root, entry), alias.name), join(backup, alias.payload), entry.bytes, entry.sha256)
     }
-    await validateAttachmentPayload(backup, manifest)
+    await validateTrashAttachments(backup, manifest, omitted)
     return manifest
   } catch (error) {
     await rm(payloadRoot, { recursive: true, force: true }).catch(() => {})
@@ -463,11 +478,16 @@ export async function captureAttachmentPayload(sessionDirectory, backupDirectory
 }
 
 /** Validate only the backup's manifest and payload bytes; public objects are not read. */
-export async function validateAttachmentPayload(backupDirectory, manifest) {
+export function validateAttachmentPayload(backupDirectory, manifest) {
+  return validateTrashAttachments(backupDirectory, manifest, [])
+}
+
+export async function validateTrashAttachments(backupDirectory, manifest, omitted) {
   const state = validateManifestShape(manifest)
   if (state.legacy) return { legacy: true, entries: [] }
   await validatePayloadMembers(backupDirectory, state)
   const refs = await scanSessionTree(absoluteDirectory(backupDirectory, 'backupDirectory'))
+  excludeReviewedUploads(refs, omitted)
   assertReferenceCoverage(refs, state)
   return { legacy: false, entries: state.entries }
 }

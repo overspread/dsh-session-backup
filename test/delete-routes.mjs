@@ -202,9 +202,18 @@ async function runMode(kind) {
     '/api/session.backup.remove',
     '/api/session.backup.remove-batch',
     '/api/session.backup.restore',
+    '/api/session.backup.trash-delete',
+    '/api/session.backup.trash-delete-preview',
+    '/api/session.backup.trash-file-reveal',
+    '/api/session.backup.trash-files',
+    '/api/session.backup.trash-group',
+    '/api/session.backup.trash-interrupted-reveal',
+    '/api/session.backup.trash-list',
+    '/api/session.backup.trash-purge',
+    '/api/session.backup.trash-restore',
     '/api/session.backup.verify',
   ])
-  ok(`[${kind}] 20 routes registered`)
+  ok(`[${kind}] 29 routes registered`)
 
   // 1. idle deletion removes the log and workspace membership; its final backup protects derived caches.
   let res = await post(calls.routes, '/api/session.backup.delete', { sessionId: SESSION })

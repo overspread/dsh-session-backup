@@ -8,12 +8,32 @@ This file records releases of the **dsh-session-backup plugin**. It is separate 
 
 Starting with this preview release, each release preserves its entries under the actual plugin version and release date, newest first. Stable and preview releases both list Added, Changed, Removed, and Fixed, explicitly stating “None” for empty categories, and publish the same notes on the corresponding GitHub Release. Do not reconstruct unverified historical releases.
 
-## 未发布 / Unreleased
+## 0.4.5 — 2026-12-31
 
-以下为当前本地源码的未发布变更，尚未增加版本号或发布包。 / These changes are local and unreleased; no version bump or package publication has occurred.
+以下为本版正式版相对 0.4.5-preview.7 的已发布变更。 / These are the released changes in this stable version relative to 0.4.5-preview.7.
 
 ### 新增功能 / Added
 
+- 垃圾篓单独显示备份中断后的异常残留。相同日志分组展示，核验后支持定位、单选或多选清理。修复 Finder 元数据导致的快照清除失败。
+- Trash groups identical log copies from interrupted backups for review, reveal and confirmed removal. Verified Finder metadata no longer blocks snapshot cleanup.
+
+- 垃圾篓支持多选和全选。永久清除前可核对所选记录和会话数量，清除失败的记录可单独重试。
+- Trash supports selecting multiple entries or all eligible entries. Review the entry and session counts before permanent removal and retry failed entries separately.
+
+- 回收父会话时递归纳入子智能体和侧会话，确认前列出关联范围。组内共享附件不再误报冲突，外部引用按会话分组。整批一起恢复和清除。
+- Session trash now lists and includes nested subagent and side sessions. Inherited uploads no longer block the group. External references are grouped by session. Restoration and purge apply to the entire entry.
+
+- 确认缺失且无法重建的生成文件可在知晓风险并二次确认后排除，垃圾篓和快照清单会记录缺失路径及原因。
+- Confirmed absent outputs with no recoverable version require acknowledgement and a second confirmation. Trash entries and snapshot manifests list the omitted paths and reasons.
+
+- 会话垃圾篓支持逐项选择生成文件。已修改文件按当前版本二次确认，异常文件名旁提供定位和复制路径操作。
+- Session trash supports per-file selection, a second confirmation for modified versions and inline reveal and copy actions for file issues.
+
+- 单条和批量会话删除新增可展开的文件对照。确认前复核勾选类别的版本，冲突后可回到原有选择。垃圾篓显示剩余时间和到期提醒。
+- Single and batch deletion dialogs now compare files on demand, recheck selected categories and preserve choices when adjusting a conflict. Session trash shows time remaining and flags entries expiring within a day.
+
+- Web 会话删除支持七天垃圾篓，可选回收上传副本和生成文件，并可按原路径整批恢复。手动备份独立保留。
+- Web session deletion now supports a seven-day trash. Uploaded copies and generated files are optional, and each batch can be restored to its original paths. Manual backups remain independent.
 - 每条备份的文件明细新增直接“打开”：重新定位并校验该备份中的文件，使用主机默认应用直接打开实际归档路径，与文件管理器定位指向同一文件，不生成预览缓存。仅实际归档文件提供入口，重复提交与过期条目受保护；编辑保存会修改该份备份。
 - Add direct Open actions to each backup's file list: re-resolve and verify the archived file, then open its actual path with the host's default application. Open and file-manager reveal target the same file without creating preview caches. Only archived files offer the action; duplicate submissions and stale references are guarded. Saving edits changes that backup.
 - 备份记录支持逐项勾选、全选、取消选择与批量删除；按备份路径独立选择，逐份执行并保留失败项、逐项结果及操作编号。
@@ -66,6 +86,19 @@ Starting with this preview release, each release preserves its entries under the
 - Remove the file-cleanup selected-application action, application-list queries, and explicit application parameters; retain the other file actions.
 
 ### Bug 修复 / Fixed
+
+- 修复同一批次里同时有缺失文件和编辑记录无法重放的文件时，无法进入二次确认的问题。已核实创建记录的文件按磁盘当前版本确认，缺失文件单独提示恢复风险。
+- Session trash can now review current versions of proven native creations with incomplete edit histories alongside missing files. Missing copies retain their separate acknowledgement.
+
+- 单条和批量回收会话时，选中的附件或生成文件被其他会话引用也可二次确认后移走。未展开文件对照时同样会显示确认页。引用关系有变化时需重新确认。
+- Single and batch session deletion now allow moving shared uploads and selected outputs after a second confirmation, even with the file comparison closed. Reference changes require a fresh review.
+
+- 修复侧栏多选时复选框不可见、点击标题仍会打开会话的问题。带状态图标的会话和已归档会话也可直接勾选。
+- Fixed invisible sidebar checkboxes and session titles opening sessions in selection mode. Archived rows and rows with status icons now show checkboxes too.
+- 会话垃圾篓会单列已确认缺失的上传副本，显示附件名称和路径，支持核对后再次确认。其余附件照常备份，普通备份仍要求完整副本。
+- Session Trash identifies missing uploads by name and path and requires a second confirmation before omitting them. Remaining attachments are verified and saved. Regular backups still require every copy.
+- 会话垃圾篓将生成文件核验、快照写入及移动和还原隔离到独立进程。macOS 文件访问卡住时，Web 服务可以继续响应。文件操作超时会区分尚未移动和需要核对事务记录的状态。
+- Session Trash runs file verification, snapshot writes, moves, and restores in a separate process. If macOS stalls while accessing a folder, the Web service can still respond. Timeout messages distinguish pre-move failures from interruptions that require checking the journal.
 
 - 手动“关联文件管理”的附件上传副本行仅在引用、使用保护与对象内容都核验通过时可选；被引用、被使用保护、未核验、缺失或不安全的行保持只读并显示原因，不再进入删除确认清单。清单不再把上传副本声明为可清理数量，删除全部继续可用并由预览只纳入当次通过检查的行。引用扫描按日志完整身份复用解析结果：未变化的日志不再重复解压解析，日志追加、改写或替换后重新读取，扫描期间变化仍标记未核验并保留。
 - Manual associated-file upload rows are selectable only after reference, use-protection, and object-content checks all pass. Referenced, use-protected, unverified, missing, or unsafe rows stay read-only with their reason and no longer enter the deletion confirmation list. Inventory stops advertising upload copies as removable counts; delete-all remains available and its preview includes only rows that pass its own checks. Reference scans reuse parsed rows by full log identity: unchanged logs are not decompressed and parsed again, appended, rewritten, or replaced logs are reread, and changes during a scan still retain files as unverified.

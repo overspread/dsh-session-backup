@@ -23,7 +23,7 @@ function declaration(name) {
   assert.ok(match, `extract the real ${name} declaration from src/client.mjs`)
   return match[0]
 }
-const script = new Script(`"use strict";\n${declaration('deletionFeedback')}\n${declaration('createActions')}\ncreateActions`, {
+const script = new Script(`"use strict";\n${declaration('visibleBackups')}\n${declaration('deletionFeedback')}\n${declaration('createActions')}\ncreateActions`, {
   filename: clientUrl.pathname,
 })
 const plain = value => structuredClone(value)
@@ -1571,7 +1571,7 @@ for (const mode of ['completion', 'checkpoint']) for (const action of ['create',
       assert.deepEqual(f.failures, [])
       for (const locale of ['zh', 'en']) {
         const { component, t } = backupComponents(f, locale)
-        const rendered = componentText(component(action === 'delete' ? 'FooterActions' : 'BackupsDialog')({ open: true, t, actions: f.actions }))
+        const rendered = componentText(component(action === 'delete' ? 'OperationNotice' : 'BackupsDialog')({ open: true, t, actions: f.actions }))
         assert.ok(rendered.includes('fixture receipt write failed'))
         assert.ok(rendered.includes(operationId))
         assert.ok(rendered.includes(t('operations.recordingWarning', state.operationWarning)))

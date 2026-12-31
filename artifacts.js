@@ -801,6 +801,51 @@ export class SessionArtifactStore {
     }, false)
   }
 
+  async planSessionTrash(sessionId) {
+    sessionIdOf(sessionId)
+    return await this.run(false, () => [], async paths => {
+      const ledger = await readLedger(paths, sessionId)
+      if (ledger === null) return []
+      const result = []
+      for (const entry of ledger.value.entries) {
+        result.push(await verifiedEntry(paths, sessionId, entry, async path => ({
+          id: entry.id, path, info: await lstat(path, { bigint: true }),
+        })))
+      }
+      await expectLedger(paths, sessionId, ledger.stat)
+      return result
+    }, false)
+  }
+
+  /** Renew the ctime changed by a journaled rename of this exact object. */
+  async refreshSessionTrashIdentity(sessionId, moves) {
+    sessionIdOf(sessionId)
+    if (moves.length === 0) return
+    await this.run(false, () => { throw fail('Artifact ledger is missing') }, async paths => {
+      const ledger = await readLedger(paths, sessionId)
+      const candidates = new Map(moves.map(move => [move.artifactId, move]))
+      const stable = STAT_FIELDS.filter(key => key !== 'ctimeNs')
+      let changed = false
+      for (const entry of ledger?.value.entries ?? []) {
+        const candidate = candidates.get(entry.id)
+        if (!candidate) continue
+        const path = await objectPath(paths, sessionId, entry)
+        if (path !== candidate.path || !stable.filter(key => key !== 'birthtimeNs').every(key => entry.stat[key] === candidate.stamp[key])) {
+          throw fail('Artifact ledger no longer matches the moved object')
+        }
+        const info = await lstat(path, { bigint: true })
+        if (!stable.every(key => entry.stat[key] === String(info[key]))) throw fail('Restored artifact identity changed')
+        const updated = snapshot(info)
+        await verifiedEntry(paths, sessionId, { ...entry, stat: updated })
+        changed ||= !same(entry.stat, info)
+        entry.stat = updated
+        candidates.delete(entry.id)
+      }
+      if (candidates.size) throw fail('Restored artifact was not found in its ledger')
+      if (changed) await writeLedger(paths, ledger.value, ledger.stat)
+    }, false)
+  }
+
   /** Only recorded objects are inspected; an optional id avoids hashing unrelated entries. */
   async files(sessionId, { id } = {}) {
     sessionIdOf(sessionId)

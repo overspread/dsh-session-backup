@@ -446,6 +446,8 @@ test('a changing preflight source can be stopped, but the final backup must cont
   const backupPreviewsUrl = new URL('../backup-previews.js', import.meta.url).href
   const backupTrashUrl = new URL('../backup-trash.js', import.meta.url).href
   const source = original
+    .replace("from './session-trash.js'", "from " + JSON.stringify(new URL('../session-trash.js', import.meta.url).href))
+    .replace("from './trash-filesystem.js'", "from " + JSON.stringify(new URL('../trash-filesystem.js', import.meta.url).href))
     .replace('readdir, readFile, realpath', 'readdir, readFile as nativeReadFile, realpath')
     .replace("from './artifacts.js'", `from ${JSON.stringify(artifactsUrl)}`)
     .replace("from './attachments.js'", `from ${JSON.stringify(attachmentsUrl)}`)

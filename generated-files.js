@@ -291,7 +291,7 @@ function inputReason(candidate, refs) {
   return undefined
 }
 
-async function walkSessionLogs(sourceSessionDir) {
+async function walkSessionLogs(sourceSessionDir, { strict = false } = {}) {
   const initial = await checkDirectories(sourceSessionDir)
   const pending = [sourceSessionDir]
   const logs = []
@@ -304,11 +304,16 @@ async function walkSessionLogs(sourceSessionDir) {
     if (++visited > MAX_NODES) throw fail('Session directory tree is too large to scan')
     for (const entry of entries) {
       const path = join(directory, entry.name)
-      if (entry.isSymbolicLink()) continue
+      if (entry.isSymbolicLink()) {
+        if (strict) throw fail('Session reference tree contains a symbolic link')
+        continue
+      }
       if (entry.isDirectory()) pending.push(path)
       else if (entry.isFile() && LOG.test(entry.name)) {
         logs.push(path)
         if (logs.length > MAX_LOGS) throw fail('Session has too many logs to scan')
+      } else if (strict && /^session.*\.jsonl(?:\.|$)/i.test(entry.name)) {
+        throw fail('Session reference tree contains an unsupported log')
       }
     }
   }
@@ -332,6 +337,8 @@ function recordedRoot(records, path, root) {
 }
 
 function recordCreatedFile(resultPath, meta, logCwd, state, { ptc = false } = {}) {
+  state.writeProofs.delete(resultPath)
+  state.unverifiedEdits.delete(resultPath)
   state.candidates.set(resultPath, resultPath)
   recordRoot(state.fileRoots, resultPath, logCwd)
   state.createdPaths.add(resultPath)
@@ -359,7 +366,68 @@ function recordCreatedFile(resultPath, meta, logCwd, state, { ptc = false } = {}
   }
 }
 
-async function parseSessionLog(path, state) {
+function contentProof(content) {
+  return { sha256: hex(content), bytes: Buffer.byteLength(content, 'utf8') }
+}
+
+// A native edit reports a contextual hunk, not the whole file. Only replay
+// one unambiguous literal substitution confirmed by both call and result.
+function replayNativeEdit(content, args, meta) {
+  const { old_string: oldText, new_string: newText, replace_all: all } = args
+  const diff = Array.isArray(meta.diffs) && meta.diffs.length === 1 && meta.diffs[0]
+  if (typeof oldText !== 'string' || !oldText || typeof newText !== 'string'
+      || (all !== false && all !== undefined) || diff?.path !== meta.path
+      || typeof diff.oldText !== 'string' || typeof diff.newText !== 'string') return
+  const offset = content.indexOf(oldText)
+  if (offset < 0 || content.indexOf(oldText, offset + 1) >= 0
+      || !content.includes(diff.oldText) || !diff.oldText.includes(oldText)
+      || diff.oldText.replace(oldText, () => newText) !== diff.newText) return
+  return content.slice(0, offset) + newText + content.slice(offset + oldText.length)
+}
+
+// Only used for an explicitly reviewed trash snapshot of an absent file.
+// Never promote reconstructed text to evidence for moving a live path.
+function logHistory() {
+  const versions = new Map()
+  let bytes = 0
+  const put = (path, value) => {
+    bytes -= versions.get(path)?.bytes ?? 0
+    versions.delete(path)
+    if (!value) return
+    const size = Buffer.byteLength(value.content)
+    if (bytes + size > MAX_LINE) return
+    bytes += size
+    versions.set(path, { ...value, bytes: size })
+  }
+  return { versions, put, creations: new Map() }
+}
+
+function confirmPatch(history, call, meta, log, success) {
+  const diffs = Array.isArray(meta?.diffs) ? meta.diffs : []
+  const paths = new Set(diffs.map(diff => diff?.path))
+  if (call?.filePath) paths.add(call.filePath)
+  for (const path of paths) {
+    const record = history.versions.get(path)
+    if (!record) continue
+    history.put(path, null)
+    if (!success || record.log !== log || call?.prior !== record || call.filePath !== path
+        || paths.size !== 1 || !diffs.length || meta.stopped !== false) continue
+    let content = record.content
+    for (const { oldText, newText } of diffs) {
+      if (typeof oldText !== 'string' || !oldText || typeof newText !== 'string'
+          || content.indexOf(oldText) < 0 || content.indexOf(oldText) !== content.lastIndexOf(oldText)) {
+        content = undefined
+        break
+      }
+      content = content.replace(oldText, () => newText)
+      if (content.length > MAX_LINE) { content = undefined; break }
+    }
+    // Require a complete subsequent tool read to corroborate the patch.
+    if (content !== undefined) history.put(path, { log, content, confirmed: false })
+  }
+}
+
+async function parseSessionLog(path, state, onRecord) {
   const checked = await checkDirectories(dirname(path))
   const before = await lstat(path, { bigint: true })
   assertOwnedRegular(before, `Session log ${path}`)
@@ -372,7 +440,28 @@ async function parseSessionLog(path, state) {
     let headerSeen = false
     let logCwd
     const calls = new Map()
+    const history = state.history
+    const historyCalls = new Map()
     const ptcCalls = new Map()
+    const runners = new Map()
+    const dispatches = new Map()
+    const pendingProofs = new Map()
+    // Keep draft text local to one log and bound its total size. Only the
+    // digest survives scanning. An edit alone can never establish ownership.
+    const drafts = new Map()
+    let draftBytes = 0
+    const trackDraft = (file, cwd, content, initial) => {
+      const previous = drafts.get(file)
+      if (previous) draftBytes -= previous.proof.bytes
+      drafts.delete(file)
+      const proof = contentProof(content)
+      if (initial) proof.initial = initial
+      state.writeProofs.set(file, proof)
+      if (draftBytes + proof.bytes <= MAX_LINE) {
+        drafts.set(file, { cwd, content, proof })
+        draftBytes += proof.bytes
+      }
+    }
     const consume = chunk => {
       pending += chunk
       let cut
@@ -382,6 +471,7 @@ async function parseSessionLog(path, state) {
         if (line.length > MAX_LINE) throw fail('Session log record is too large')
         if (line.trim() === '') continue
         const event = JSON.parse(line)
+        onRecord?.(event, path)
         if (!headerSeen) {
           headerSeen = true
           if (event?.type !== 'session' || typeof event.id !== 'string' || event.id.trim() === '') throw fail(`Session log has no valid first-record header: ${path}`)
@@ -412,12 +502,31 @@ async function parseSessionLog(path, state) {
         }
         if (event?.type === 'tool/call') {
           const callId = event.data?.callId
-          if (typeof callId === 'string' && event.data?.name === 'write' && typeof event.data?.arguments === 'string') {
+          const name = event.data?.name
+          if (history && text(callId) && (name === 'apply_patch' || name === 'read')) {
+            try {
+              const args = JSON.parse(event.data.arguments)
+              const markers = name === 'apply_patch' && typeof args?.input === 'string'
+                ? args.input.split(/\r?\n/u).filter(line => line.startsWith('*** ')) : []
+              const filePath = name === 'read' ? localPath(args.file_path, logCwd)
+                : markers.length === 3 && markers[0] === '*** Begin Patch' && markers[2] === '*** End Patch'
+                  && markers[1].startsWith('*** Update File: ') ? localPath(markers[1].slice(17), logCwd) : undefined
+              const prior = history.versions.get(filePath)
+              if (prior?.log === path) {
+                if (historyCalls.has(callId)) history.put(filePath, null)
+                else historyCalls.set(callId, { name, filePath, prior })
+              }
+            } catch { /* A result with unpaired diffs invalidates the draft. */ }
+          }
+          if (text(callId) && (name === 'run_code' || runners.has(callId))) {
+            runners.set(callId, runners.has(callId) ? null : { cwd: logCwd })
+          }
+          if (typeof callId === 'string' && callId && (name === 'write' || name === 'edit') && typeof event.data?.arguments === 'string') {
             try {
               const args = JSON.parse(event.data.arguments)
               const filePath = localPath(args?.file_path, logCwd)
               calls.set(callId, filePath === undefined ? null : {
-                filePath, cwd: logCwd, content: typeof args?.content === 'string' ? args.content : undefined,
+                filePath, cwd: logCwd, name, args, proof: drafts.get(filePath)?.proof,
               })
             } catch { calls.set(callId, null) }
           }
@@ -428,39 +537,108 @@ async function parseSessionLog(path, state) {
           if (typeof callId === 'string' && callId !== '') {
             const filePath = data.name === 'write' && data.arguments && typeof data.arguments === 'object' && !Array.isArray(data.arguments)
               ? localPath(data.arguments.file_path, logCwd) : undefined
-            ptcCalls.set(callId, data.name === 'write' && filePath !== undefined ? { filePath, cwd: logCwd } : null)
+            const runner = runners.get(data.rootCallId)
+            const eligible = text(callId) && !dispatches.has(callId) && runner && runner.cwd === logCwd && logCwd
+              && !runner.finished && data.parentCallId === data.rootCallId && typeof data.arguments?.content === 'string'
+            dispatches.set(callId, dispatches.has(callId) ? 'duplicate' : 'started')
+            ptcCalls.set(callId, filePath === undefined ? null : { filePath, cwd: logCwd,
+              ...(eligible && { root: data.rootCallId, rawPath: data.arguments.file_path, digest: hex(data.arguments.content) }) })
           }
         }
         if (event?.type === 'tool/ptc-dispatch') {
           const data = event.data
           const callId = data?.subCallId
           const call = typeof callId === 'string' ? ptcCalls.get(callId) : undefined
-          if (typeof callId === 'string') ptcCalls.delete(callId)
+          if (typeof callId === 'string') {
+            ptcCalls.delete(callId)
+            dispatches.set(callId, dispatches.get(callId) === 'started' ? 'finished' : 'duplicate')
+          }
           const resultPath = data?.meta?.path
+          if (history && (data?.name === 'write' || data?.name === 'edit') && absolutePath(resultPath)) history.put(resultPath, null)
+          if (history && data?.name === 'apply_patch' && data?.meta?.diffs?.length) confirmPatch(history, null, data.meta, path, false)
           const resultFilePath = data?.arguments && typeof data.arguments === 'object' && !Array.isArray(data.arguments)
             ? localPath(data.arguments.file_path, call?.cwd) : undefined
           if (call && data?.name === 'write' && resultFilePath === call.filePath
               && data.isError === false && data.error === undefined
               && data.meta?.operation === 'create' && absolutePath(resultPath) && resultPath === call.filePath) {
             recordCreatedFile(resultPath, data.meta, call.cwd, state, { ptc: true })
+            history?.put(resultPath, null)
+            // Legacy run_code writes need matching dispatches and a successful
+            // enclosing tool result in the same log before trusting the bytes.
+            const runner = runners.get(call.root)
+            if (runner && !runner.finished && call.cwd === logCwd && data.rootCallId === call.root
+                && data.parentCallId === call.root && data.arguments.file_path === call.rawPath
+                && data.meta.sessionBackupCreatedFiles === undefined && typeof data.arguments.content === 'string'
+                && hex(data.arguments.content) === call.digest) {
+              trackDraft(resultPath, call.cwd, data.arguments.content)
+              pendingProofs.set(resultPath, { callId, root: call.root, proof: state.writeProofs.get(resultPath) })
+            }
           }
         }
         if (event?.type === 'tool/result') {
           const message = event.data?.message
           const callId = message?.toolCallId
+          const runner = runners.get(callId)
+          if (runner) {
+            runner.ok = !runner.finished && runner.cwd === logCwd && message.role === 'tool' && message.isError === false
+              && message.source?.kind === 'tool' && message.source.callId === callId && event.data.error === undefined
+            runner.finished = true
+          }
           const call = typeof callId === 'string' ? calls.get(callId) : undefined
           if (typeof callId === 'string') calls.delete(callId)
           const meta = event.data?.meta
           const resultPath = meta?.path
+          const success = message?.role === 'tool' && message.isError === false && message.source?.kind === 'tool'
+            && message.source.callId === callId && event.data.error === undefined
+          if (history) {
+            const recorded = historyCalls.get(callId)
+            historyCalls.delete(callId)
+            if (call?.filePath && (!success || resultPath !== call.filePath)) history.put(call.filePath, null)
+            if (recorded?.name === 'apply_patch' || (!call && meta?.diffs?.length)) {
+              confirmPatch(history, recorded, meta, path, success)
+            } else if (recorded?.name === 'read' && success && recorded.filePath === resultPath
+                && history.versions.get(resultPath) === recorded.prior && meta.offset === 1 && Array.isArray(meta.lines)
+                && meta.totalLines === meta.lines.length && meta.lines.every((line, i) => line?.number === i + 1 && typeof line.text === 'string')) {
+              const text = meta.lines.map(line => line.text).join('\n')
+              recorded.prior.confirmed = recorded.prior.content === text || recorded.prior.content === text + '\n'
+            }
+          }
           if (call && message?.source?.kind === 'tool' && message.source.callId === callId
               && message?.isError !== true && event.data?.error === undefined
-              && meta?.operation === 'create' && absolutePath(resultPath) && resultPath === call.filePath) {
+              && absolutePath(resultPath) && resultPath === call.filePath) {
+            if (call.name === 'edit') {
+              const prior = history?.versions.get(resultPath)
+              history?.put(resultPath, null)
+              const proof = state.writeProofs.get(resultPath)
+              if (!proof) continue
+              const draft = drafts.get(resultPath)
+              const content = message.role === 'tool' && message.isError === false && draft && draft.cwd === call.cwd
+                && call.proof === proof && draft.proof === proof ? replayNativeEdit(draft.content, call.args, meta) : undefined
+              if (content === undefined) {
+                state.unverifiedEdits.add(resultPath)
+                // Unreplayable edits may only use the separate current-file review
+                // when the tool results still identify this exact created path.
+                if (!success || !Array.isArray(meta.diffs) || !meta.diffs.length
+                    || meta.diffs.some(diff => diff?.path !== resultPath)) history?.creations.delete(resultPath)
+                drafts.delete(resultPath)
+                if (draft) draftBytes -= draft.proof.bytes
+              } else {
+                trackDraft(resultPath, call.cwd, content, proof.initial ?? proof)
+                if (prior?.log === path && prior.confirmed && prior.content === draft.content) {
+                  history.put(resultPath, { log: path, content, confirmed: true })
+                }
+              }
+              continue
+            }
+            history?.put(resultPath, null)
+            if (meta?.operation !== 'create') continue
             recordCreatedFile(resultPath, meta, call.cwd, state)
-            if (meta.sessionBackupCreatedFiles === undefined && typeof call.content === 'string') {
-              state.writeProofs.set(resultPath, {
-                sha256: createHash('sha256').update(call.content, 'utf8').digest('hex'),
-                bytes: Buffer.byteLength(call.content, 'utf8'),
-              })
+            if (meta.sessionBackupCreatedFiles === undefined && typeof call.args.content === 'string') {
+              trackDraft(resultPath, call.cwd, call.args.content)
+              if (history && success && call.cwd && logCwd === call.cwd) {
+                history.creations.set(resultPath, state.writeProofs.get(resultPath))
+                history.put(resultPath, { log: path, content: call.args.content, confirmed: true })
+              }
             }
           }
         }
@@ -481,6 +659,14 @@ async function parseSessionLog(path, state) {
       if (typeof zlib.createZstdDecompress !== 'function') throw fail('This Node runtime cannot inspect zstd Session logs')
       await pipeline(source, zlib.createZstdDecompress(), sink)
     } else await pipeline(source, sink)
+    for (const call of historyCalls.values()) if (call.name === 'apply_patch') history.put(call.filePath, null)
+    for (const call of calls.values()) if (call) history?.put(call.filePath, null)
+    for (const [file, { callId, root, proof }] of pendingProofs) {
+      const current = state.writeProofs.get(file)
+      if ((current?.initial ?? current) !== proof) continue
+      if (dispatches.get(callId) === 'finished' && runners.get(root)?.ok) state.unverifiedCreatedPaths.delete(file)
+      else state.writeProofs.delete(file)
+    }
     if (pending.trim() !== '') throw fail(`Session log has an incomplete final record: ${path}`)
     if (!headerSeen) throw fail(`Session log is empty: ${path}`)
     if (!sameStamp(await handle.stat({ bigint: true }), beforeStamp)
@@ -660,18 +846,19 @@ export async function writeGeneratedRestoreReceipt(sessionDir, receipt, { home }
   return target
 }
 
-async function scanReferences(sourceSessionDir, { home } = {}) {
+async function scanReferences(sourceSessionDir, { home, strict = false, onRecord, history } = {}) {
   if (!isAbsolute(sourceSessionDir) || resolve(sourceSessionDir) !== sourceSessionDir) throw fail('Session directory must be an absolute normalized path')
-  const logs = await walkSessionLogs(sourceSessionDir)
+  const logs = await walkSessionLogs(sourceSessionDir, { strict })
+  if (strict && logs.length === 0) throw fail('Session reference tree contains no readable log')
   const state = {
-    sessionId: undefined, cwd: undefined, cwdSeen: false, cwdConflict: false,
+    sessionId: undefined, cwd: undefined, cwdSeen: false, cwdConflict: false, history,
     roots: new Set(), fileRoots: new Map(), directoryRoots: new Map(),
     candidates: new Map(), presented: new Set(), createdPaths: new Set(), createdFiles: new Map(), writeProofs: new Map(), directories: new Map(),
-    unverifiedCreatedPaths: new Set(),
+    unverifiedCreatedPaths: new Set(), unverifiedEdits: new Set(),
     restoreFiles: new Map(), restoreDirectories: new Map(),
     inputPaths: new Set(), inputNames: new Set(), skipped: [],
   }
-  for (const path of logs) await parseSessionLog(path, state)
+  for (const path of logs) await parseSessionLog(path, state, onRecord)
   if (state.cwdConflict) state.cwd = undefined
   await applyRestoreReceipts(sourceSessionDir, state, home)
   return { logs, state }
@@ -688,6 +875,7 @@ export async function readGeneratedReferences(sourceSessionDir, options = {}) {
   }))
   const writeProofs = [...state.writeProofs.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([path, proof]) => ({
     path, sha256: proof.sha256, bytes: proof.bytes,
+    ...(proof.initial && { initial: proof.initial }),
   }))
   const directories = [...state.directories.values()].sort((left, right) => left.path.localeCompare(right.path)).map(directory => ({
     ...directory, restoredStamp: state.restoreDirectories.get(directory.path)?.restoredStamp ?? null,
@@ -930,7 +1118,9 @@ export async function validateGeneratedFiles(backupDir, generatedFiles, { home }
       const createdIdentity = creation?.stamp && sameIdentityStamp(creation.stamp, identityStamp(entry.stamp, CREATED_FILE_KEYS), CREATED_FILE_KEYS)
       const restoredIdentity = creation?.restoredStamp && sameIdentityStamp(creation.restoredStamp, identityStamp(entry.stamp, CREATED_FILE_KEYS), CREATED_FILE_KEYS)
       const proof = writeProofs.get(entry.path)
-      const writeContentIdentity = proof !== undefined && proof.sha256 === entry.sha256 && proof.bytes === entry.bytes
+      // Older archives verified only the initial write. Keep them readable,
+      // but never accept the initial digest for a new capture after edits.
+      const writeContentIdentity = [proof, proof?.initial].some(value => value && value.sha256 === entry.sha256 && value.bytes === entry.bytes)
       if (!presented.has(entry.path) && !createdIdentity && !restoredIdentity && !writeContentIdentity) {
         throw fail(`Manifest path lacks durable present or create provenance: ${entry.path}`)
       }
@@ -996,15 +1186,64 @@ async function previousDirectoryEntries(previousBackups, home) {
 
 /** Capture explicitly delivered files and verified write-created files/directories. */
 export async function captureGeneratedFiles(sourceSessionDir, preparedBackupDir, { home, previousBackups = [] } = {}) {
+  return captureOutputs(sourceSessionDir, preparedBackupDir, { home, previousBackups })
+}
+
+// Only direct children of a real system temp directory may qualify outside
+// the workspace. Inspect absence, never open, move or restore an external file.
+export function trashSourceAbsent(path) {
+  if (!absolutePath(path)) return false
+  let current = parse(path).root
+  try {
+    for (const part of relative(current, path).split(sep)) {
+      current = join(current, part)
+      const info = lstatSync(current, { bigint: true })
+      if (!info.isDirectory() || info.isSymbolicLink()) return false
+    }
+  } catch (error) { return error.code === 'ENOENT' }
+  return false
+}
+
+async function saveHistoryCopy(retained, row, content) {
+  const target = join(retained, row.id)
+  const checked = await checkDirectories(retained)
+  const handle = await open(target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW, 0o600)
+  try {
+    await handle.writeFile(content, 'utf8')
+    await handle.sync()
+  } finally { await handle.close() }
+  await unchangedDirectories(checked)
+  const saved = await hashOpenFile(target)
+  if (saved.bytes !== row.bytes || saved.sha256 !== row.sha256) throw fail('Historical snapshot verification failed')
+}
+
+// Keep reviewed bytes separate from ordinary generated-file cleanup entries.
+// Only trash can move a reviewed source with explicit version confirmation.
+export async function captureTrashOutputs(sourceSessionDir, snapshotDir, { home, reviewed = [] }) {
+  const changes = []
+  const revealable = new Set()
+  const expected = new Map(reviewed.map(row => [row.path, row]))
+  const retained = snapshotDir && reviewed.length ? join(snapshotDir, 'retained') : null
+  if (retained) await mkdir(retained, { mode: 0o700 })
+  const target = retained ? join(snapshotDir, 'session') : snapshotDir
+  const generatedFiles = await captureOutputs(sourceSessionDir, target, { home, previousBackups: [], changes, retained, expected, revealable })
+  if (snapshotDir && changes.length !== reviewed.length) throw fail('Changed files no longer match the review', 'GENERATED_FILES_CHANGED')
+  return { generatedFiles, changes, revealable }
+}
+
+async function captureOutputs(sourceSessionDir, preparedBackupDir, { home, previousBackups, changes, retained, expected, revealable }) {
+  const inspectOnly = preparedBackupDir === null
   if (!Array.isArray(previousBackups)) throw fail('previousBackups must be an array')
-  if (!isAbsolute(preparedBackupDir) || resolve(preparedBackupDir) !== preparedBackupDir) throw fail('Prepared backup directory must be an absolute normalized path')
+  if (!inspectOnly && (!isAbsolute(preparedBackupDir) || resolve(preparedBackupDir) !== preparedBackupDir)) throw fail('Prepared backup directory must be an absolute normalized path')
   const dshHome = configuredHome(home)
-  await ensureBackupDirectory(preparedBackupDir)
+  if (!inspectOnly) await ensureBackupDirectory(preparedBackupDir)
+  if (inspectOnly && previousBackups.length) throw fail('Read-only inspection does not use previous backups')
   const prior = previousEntries(previousBackups)
   const priorDirectories = await previousDirectoryEntries(previousBackups, home)
   let logs
   let state
-  try { ({ logs, state } = await scanReferences(sourceSessionDir, { home })) }
+  const history = changes ? logHistory() : null
+  try { ({ logs, state } = await scanReferences(sourceSessionDir, { home, history })) }
   catch (error) {
     if (error?.code === 'GENERATED_FILES_CHANGED') throw error
     if (prior.length) throw fail('Cannot replace the backup: prior generated files cannot be safely recaptured from the Session log', 'GENERATED_FILES_CHANGED')
@@ -1028,10 +1267,50 @@ export async function captureGeneratedFiles(sourceSessionDir, preparedBackupDir,
   const reusedPaths = new Set()
   for (const path of [...state.candidates.keys()].sort()) {
     const root = rootFor(state.fileRoots, path)
-    if (!root) { payload.skipped.push({ path, reason: 'Generated path is outside its eligible event-time work root' }); continue }
+    const temporary = !root && ['/private/tmp', '/tmp'].includes(dirname(path))
+    if (!root && (!history || !temporary)) { payload.skipped.push({ path, reason: 'Generated path is outside its eligible event-time work root' }); continue }
     if (isWithin(dshHome, path)) { payload.skipped.push({ path, reason: 'Generated path is inside DSH_HOME' }); continue }
     const protectedReason = inputReason(path, refs)
     if (protectedReason) { payload.skipped.push({ path, reason: protectedReason }); continue }
+    // Recorded path and root evidence suffice for reveal only.
+    if (root && inspectOnly) revealable?.add(path)
+    const version = history?.versions.get(path)
+    const review = expected?.get(path)
+    const unverifiedEdit = state.unverifiedEdits.has(path)
+    const provenWrite = state.writeProofs.has(path) && !state.unverifiedCreatedPaths.has(path)
+    const canRecover = !unverifiedEdit && version?.confirmed && provenWrite
+    // Only an absent, in-root, recorded output can be omitted. A failed
+    // stat, a link, an input or an incomplete creation record never qualifies.
+    const canOmit = root && !state.unverifiedCreatedPaths.has(path)
+      && (provenWrite || state.createdFiles.get(path) || state.presented.has(path))
+    if (history && logs.length === 1 && (canRecover || canOmit)
+        && (inspectOnly || review?.history) && trashSourceAbsent(path)) {
+      if (!canRecover) {
+        if (!inspectOnly && review?.history !== 'unavailable') throw fail('Missing file review changed', 'GENERATED_FILES_CHANGED')
+        changes.push({ id: hex(path), path, history: 'unavailable', reason: unverifiedEdit ? 'edit-sequence' : 'no-verified-copy',
+          logStamp: stampOf(await lstat(logs[0], { bigint: true })) })
+        continue
+      }
+      const row = { id: hex(path), path, ...contentProof(version.content), history: temporary ? 'outside' : 'missing' }
+      if (!inspectOnly) {
+        if (row.history !== review.history || row.sha256 !== review.sha256 || row.bytes !== review.bytes) {
+          throw fail('Reviewed session history changed', 'GENERATED_FILES_CHANGED')
+        }
+        await saveHistoryCopy(retained, row, version.content)
+      }
+      changes.push(row)
+      continue
+    }
+    // Never infer the final bytes from an incomplete edit history. Only the
+    // trash review can bind a fresh hash and stamp to a proven native creation.
+    const proof = state.writeProofs.get(path)
+    if (unverifiedEdit && !(history && logs.length === 1 && root && provenWrite
+        && history.creations.get(path) === (proof.initial ?? proof) && (inspectOnly || review))) {
+      payload.skipped.push({ path, reason: 'Cannot verify the recorded edit sequence' })
+      continue
+    }
+    if (review?.history) throw fail('Reviewed historical source changed', 'GENERATED_FILES_CHANGED')
+    if (!root) { payload.skipped.push({ path, reason: 'Generated path is outside its eligible event-time work root' }); continue }
     let captured
     try {
       const directories = await checkDirectories(dirname(path))
@@ -1040,7 +1319,6 @@ export async function captureGeneratedFiles(sourceSessionDir, preparedBackupDir,
       if (!state.presented.has(path)) {
         const created = state.createdFiles.get(path)
         const restored = state.restoreFiles.get(path)?.restoredStamp
-        const proof = state.writeProofs.get(path)
         if (!createdFileIdentity(info, created) && !createdFileIdentity(info, restored) && proof === undefined) {
           throw fail('Write/create provenance does not match the current file identity')
         }
@@ -1061,12 +1339,20 @@ export async function captureGeneratedFiles(sourceSessionDir, preparedBackupDir,
       continue
     }
     const id = hex(path)
-    const destination = await backupDestination(preparedBackupDir, id, true)
+    if (review && (!proof || review.original !== proof.sha256 || review.originalBytes !== proof.bytes)) {
+      throw fail('Reviewed write evidence changed', 'GENERATED_FILES_CHANGED')
+    }
+    const destination = inspectOnly ? undefined : review ? { path: join(retained, id) } : await backupDestination(preparedBackupDir, id, true)
     try {
-      const copied = await hashOpenFile(path, { expectedStamp: captured.stamp, streamTo: { path: destination.path, mode: 0o600 } })
-      const proof = state.writeProofs.get(path)
-      if (proof !== undefined && (copied.bytes !== proof.bytes || copied.sha256 !== proof.sha256)) {
-        await unlink(destination.path).catch(() => {})
+      const copied = await hashOpenFile(path, { expectedStamp: review?.stamp ?? captured.stamp, ...(destination && { streamTo: { path: destination.path, mode: 0o600 } }) })
+      if (review && (review.sha256 !== copied.sha256 || review.bytes !== copied.bytes)) throw fail('Reviewed source changed')
+      if (proof !== undefined && (unverifiedEdit || copied.bytes !== proof.bytes || copied.sha256 !== proof.sha256)) {
+        if (changes && (inspectOnly || review)) {
+          changes.push({ id, path, bytes: copied.bytes, sha256: copied.sha256, stamp: copied.stamp,
+            originalBytes: proof.bytes, original: proof.sha256, ...(unverifiedEdit && { reason: 'edit-sequence' }) })
+          continue
+        }
+        if (destination) await unlink(destination.path).catch(() => {})
         payload.skipped.push({ path, reason: 'Write/create content does not match the current file content' })
         continue
       }
@@ -1098,6 +1384,7 @@ export async function captureGeneratedFiles(sourceSessionDir, preparedBackupDir,
       continue
     }
     if (![...capturedPaths].some(file => strictlyWithin(path, file))) continue
+    if (inspectOnly) revealable?.add(path)
     try {
       const checked = await checkDirectories(dirname(path))
       const info = await lstat(path, { bigint: true })
@@ -1130,7 +1417,7 @@ export async function captureGeneratedFiles(sourceSessionDir, preparedBackupDir,
     payload.cwd = roots[0] ?? cwd
     for (const entry of [...payload.entries, ...payload.directories]) delete entry.root
   }
-  if (payload.entries.length > 0 || payload.directories.length > 0) await validateGeneratedFiles(preparedBackupDir, payload, { home })
+  if (!inspectOnly && (payload.entries.length > 0 || payload.directories.length > 0)) await validateGeneratedFiles(preparedBackupDir, payload, { home })
   return payload
 }
 

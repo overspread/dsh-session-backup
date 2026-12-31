@@ -41,8 +41,9 @@ window.__ModuleLoader__.load({
  * Menu-shadow / route / leave-current primitives adapted from
  * `dsh-delete-session` (DDDMUC, MIT).
  */
-const { createElement, Fragment, useEffect, useRef, useState, useSyncExternalStore } = require("react")
-const { Button, Checkbox, IconArchiveOutlineRegular, IconCheckOutlineRegular, IconTrashOutlineRegular, MenuItemButton, Modal } = require("@deepseek-ai/dsh-client-ui-primitives")
+const { createElement, Fragment, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } = require("react")
+const { createPortal } = require("react-dom")
+const { Button, IconArchiveOutlineRegular, IconCheckOutlineRegular, IconTrashOutlineRegular, MenuItemButton, Modal } = require("@deepseek-ai/dsh-client-ui-primitives")
 
 /** Locale namespace; every dictionary key below lives in it. */
 const NS = 'dsh-session-backup'
@@ -55,7 +56,7 @@ function normalizedDeletionScope(value) {
 }
 
 function backupManagerBusy(state) {
-  return state.sessionDeleteBusy || state.sessionBackupBusy || state.removeBusy || state.restoreBusy || state.cleanupRemovalBusy || Boolean(state.operationBusy) || Boolean(state.verificationBusy) || Boolean(state.backupBatchBusy) || state.backupHealthLoading === true
+  return state.sessionDeleteBusy || state.sessionBackupBusy || state.removeBusy || state.restoreBusy || state.cleanupRemovalBusy || Boolean(state.operationBusy) || Boolean(state.verificationBusy) || Boolean(state.backupBatchBusy) || state.trashBusy === true || state.backupHealthLoading === true
 }
 
 /** A backup path can be replaced in place before its session is deleted. */
@@ -104,6 +105,23 @@ function cleanupFileViewActive(state) {
 }
 
 const zh = {
+  'library.search': '搜索会话名称或编号',
+  'library.total': '共 {count} 份备份',
+  'library.matches': '找到 {count} 份备份',
+  'library.selectMatches': '全选结果',
+  'library.noMatch': '没有匹配的备份',
+  'library.guide': '备份说明',
+  'operations.search': '搜索已加载的会话、操作或编号',
+  'operations.attention': '需关注',
+  'operations.loaded': '已加载 {count} 条',
+  'operations.noMatch': '已加载的记录中没有匹配项',
+  'operations.session': '会话 {id}',
+  'operations.stage.created': '已发起',
+  'operations.stage.completed': '已完成',
+  'operations.unknown': '未确认',
+  'operations.details': '操作详情',
+  'operations.status.interrupted': '已中断',
+  'library.trash': '垃圾篓',
   'footer.select': '多选',
   'footer.exit': '退出多选',
   'footer.backups': '备份',
@@ -203,18 +221,18 @@ const zh = {
   'menu.select': '加入选择',
   'menu.deselect': '移出选择',
   'menu.backup': '立即备份',
-  'dialog.delete.title': '删除选中的会话？',
-  'dialog.delete.description': '先自动备份，再删除选中的 {count} 个会话，运行中的会话会跳过；上传副本和生成文件保留，可在备份管理选择清理。',
+  'dialog.delete.title': "将所选会话移入垃圾篓？",
+  'dialog.delete.description': "7 天内可整批恢复。正在运行的会话需先单独停止。",
   'deleteScope.session': '仅删除会话',
   'deleteScope.generated': '删除会话及生成内容',
   'deleteScope.attachments': '删除会话、上传附件',
   'deleteScope.all': '删除会话、上传附件及生成内容',
-  'dialog.delete.confirm': '删除 {count} 个会话',
+  'dialog.delete.confirm': "移入垃圾篓（{count}）",
   'dialog.delete.cancel': '取消',
   'dialog.backups.title': '会话备份',
   'dialog.backups.sharedConfirmation': '以下共享文件将被保留，其余符合条件的原文件及这份备份将移入废纸篓。是否确认继续？',
   'dialog.backups.viewBackups': '备份记录',
-  'dialog.backups.viewLabel': '切换备份记录或操作记录',
+  'dialog.backups.viewLabel': '切换备份记录、操作记录或垃圾篓',
   'dialog.backups.viewOperations': '操作记录',
   'dialog.backups.verify': '验证备份',
   'dialog.backups.verifying': '正在验证…',
@@ -282,7 +300,7 @@ const zh = {
   'operations.moreError': '加载更多记录失败：{message}',
   'operations.moreRetry': '重试加载更多记录',
   'operations.empty': '还没有可读取的操作记录。',
-  'operations.refresh': '刷新操作记录',
+  'operations.refresh': '刷新',
   'operations.more': '加载更多记录',
   'operations.error': '操作记录读取失败：{message}',
   'operations.recordError': '有操作记录无法读取：{message}',
@@ -290,9 +308,9 @@ const zh = {
   'operations.kind.delete': '删除会话',
   'operations.kind.restore': '恢复备份',
   'operations.kind.remove': '删除备份',
-  'operations.status.running': '尚未确认完成',
+  'operations.status.running': '待确认',
   'operations.status.completed': '已完成',
-  'operations.status.failed': '发生错误',
+  'operations.status.failed': '失败',
   'operations.id': '操作编号：{id}',
   'operations.stage': '最后阶段：{stage}',
   'operations.check': '核验当前状态',
@@ -331,7 +349,7 @@ const zh = {
   'operations.stage.remove-backup-complete': '备份已移除',
   'operations.authorization': '本次授权：{details}',
   'operations.stopActivity': '停止会话活动',
-  'dialog.backups.empty': '还没有备份。删除会话时会自动备份，也可以勾选会话后点「备份选中」。',
+  'dialog.backups.empty': '还没有手动备份。在会话菜单中选择「立即备份」，已删除的会话请到垃圾篓查看。',
   'dialog.backups.loading': '正在读取备份…',
   'dialog.backups.restore': '恢复',
   'dialog.backups.remove': '删除备份',
@@ -355,17 +373,17 @@ const zh = {
   'backupFiles.location': '备份目录：',
   'backupFiles.included': '已收录',
   'backupFiles.excluded': '未收录',
-  'backupFiles.sessionOnly': '此备份仅含会话日志，没有归档生成文件、登记对象或上传副本；这不代表会话没有关联文件，会话当前关联的文件见下方“关联文件管理”。',
+  'backupFiles.sessionOnly': '此备份仅含会话日志，没有归档生成文件、登记对象或上传副本；这不代表会话没有关联文件，会话当前关联的文件见“关联文件管理”。',
   'backupFiles.countFiles': '含 {count} 个归档文件',
   'backupFiles.countFilesDirs': '含 {files} 个归档文件、{directories} 个文件夹',
   'backupFiles.countDirs': '含 {count} 个文件夹',
   'backupFiles.countWithSkipped': '{base}，另有 {count} 项未收录',
   'backupFiles.countNoFilesSkipped': '无归档文件（{count} 项未收录）',
-  'backupFiles.countSessionOnly': '仅含会话记录（无归档文件）',
+  'backupFiles.countSessionOnly': '仅会话记录',
   'backupFiles.countUnknown': '无法判断（缺少文件清单）',
   'backupFiles.countPartial': '无法完整判断（部分类别无清单）',
   'backupFiles.countPartialKnown': '已知含 {count} 项归档内容（部分类别无清单）',
-  'backupFiles.listHint': '“文件明细”右侧显示这份备份实际归档的文件数量；仅含会话记录表示这份备份没有归档文件副本，不代表会话没有关联文件（会话当前关联文件见下方“关联文件管理”）。缺少文件清单或清单不完整的旧备份会显示无法判断的原因。',
+  'backupFiles.listHint': '点击归档数量或「仅会话记录」可查看备份目录和文件明细。数量只统计已归档的文件。仅有会话记录不代表会话没有关联文件，可在「关联文件管理」中查看。清单缺失或不完整时会注明原因。',
   'backupFiles.browseLoadFailed': '无法读取文件清单：{message}',
   'backupFiles.browseUnavailable': '此备份缺少文件清单（旧备份或清单缺失），无法判断里面有哪些文件，因此不显示文件数量。',
   'backupFiles.loading': '读取文件清单…',
@@ -421,10 +439,12 @@ const zh = {
   'error.dismiss': '知道了',
   'status.backupCreated': '已备份 {count} 个会话',
   'status.backupWarning': '备份已完成，需注意：{message}',
-  'status.backingUpSessions': '正在备份会话：已完成 {done}/{total} 个…',
+  'status.backingUpSessions': '正在备份 · {done}/{total}',
   'status.backupOneReused': '内容与已有备份一致，未重复备份',
   'status.backupUpdated': '已更新现有备份，未新增副本',
-  'status.backupManyReused': '这 {count} 个会话都已有一致的备份，未重复写入',
+  'status.backupManyReused': '{count} 个会话均无变化，已沿用原备份',
+  'status.backupBreakdown': '备份完成 · 新建 {created} · 更新 {updated} · 沿用 {reused}',
+  'status.backupStopped': '备份中断 · 已确认 {done}/{total} · {message}',
   'status.backupBeforeDelete': '删除前已创建备份',
   'status.batchDeleteBackups': '删除前已确认的备份中，新建 {created} 个，更新 {updated} 个，复用 {reused} 个。',
   'status.stopWarning': '停止任务时发生错误，已复查并确认会话空闲。',
@@ -471,23 +491,202 @@ const zh = {
   'error.restoreDeleting': '该会话正在删除，请等待删除完成后再恢复备份。',
   'error.deleteFailed': '删除失败：{message}',
   'error.backupBlockedDelete': '备份失败，已取消删除：{message}',
-  'menu.deleteOne': '彻底删除…',
-  'deleteOne.title': '删除此会话？',
-  'deleteOne.stopTitle': '停止并删除此会话？',
-  'deleteOne.desc': '先自动备份，再删除“{title}”的会话记录；上传副本和生成文件保留，可在备份管理选择清理。',
+  'menu.deleteOne': "移入会话垃圾篓…",
+  'deleteOne.title': "移入会话垃圾篓？",
+  'deleteOne.stopTitle': "停止工作并移入垃圾篓？",
+  'deleteOne.desc': "7 天内可整条恢复，到期后自动清除。",
   'deleteOne.activity': '删除前将停止的工作',
-  'deleteOne.action': '删除',
-  'deleteOne.stopAction': '停止并删除',
-  'deleteOne.pending': '正在删除会话…',
+  'deleteOne.action': "移入垃圾篓",
+  'deleteOne.stopAction': "停止并移入垃圾篓",
+  'deleteOne.pending': "正在停止工作并移入垃圾篓…",
   'deleteOne.leaseBusy': '会话日志仍被占用：可能有正在收尾的运行，或被其它进程持有。已持续等待仍未释放，请稍等几秒后重试。',
   'status.deletedOne': '已删除「{title}」',
+  'trash.pick': "随会话移走 {name}",
+  'trash.lossDesc': "会话和已备份的内容保留 7 天。下方列出的缺失文件无法恢复。",
+  'trash.lossTitle': "有 {count} 个缺失文件无法重建历史版本",
+  'trash.uploadLoss': "有 {count} 个上传附件的副本已缺失",
+  'trash.mixedLoss': "有 {count} 个附件或生成文件无法备份",
+  'trash.lostUpload': "上传附件 · {size} · 找不到上传副本，无法从快照恢复",
+  'trash.uploadLossHint': "快照将保存会话记录、{uploads} 个可用上传附件及可核验的生成文件。",
+  'trash.uploadFolderFinder': "在 Finder 中打开附件目录",
+  'trash.uploadFolder': "打开附件目录",
+  'trash.openedUploadFolder': "已打开附件目录",
+  'trash.noUploads': "没有可移走的上传副本",
+  'trash.partialUpload': "上传对象缺失，但仍有文件副本。请先核对附件，所有内容暂留原处。",
+  'trash.oldUploads': "当前服务无法处理缺失的上传附件。请重启 Harness 并刷新页面，再查看文件对照。",
+  'trash.mixedIssues': "有 {count} 项附件或生成文件需要核对",
+  'trash.lossHint': "快照将保存会话记录、{uploads} 个上传附件及可核实的生成文件。其中包含 {count} 份已核实的历史版本。",
+  'trash.lossFinal': "继续后，快照不含下列文件的副本。恢复会话时也无法找回这些文件。",
+  'trash.lossAccept': "我已知晓以上 {count} 个缺失文件无法从快照恢复",
+  'trash.lostEdit': "原文件已缺失，无法核验完整编辑记录",
+  'trash.lostCopy': "原文件已缺失，没有可核实的完整副本",
+  'trash.continueMove': "继续移入垃圾篓",
+  'trash.noOriginals': "原路径下没有可移走的生成文件",
+  'trash.notArchived': "有 {count} 个文件在删除前已缺失，快照中没有可恢复的副本。",
+  'trash.historyCopies': "查看可备份的历史版本 · {count}",
+  'trash.absentCount': '另有 {count} 个文件已缺失，仅保存核实过的历史版本，不写回原路径。',
+  'trash.unsafeReveal': '路径未通过安全检查，无法定位',
+  'trash.movedCount': '已移走 {count} 项生成文件',
+  'trash.picked': "生成文件已选 {count} / {total} 项",
+  'trash.selectAll': "全选生成文件",
+  'trash.selectNone': "取消全选",
+  'trash.acceptSnapshot': "确认快照版本，保留未选文件",
+  'trash.snapshotReady': "已确认快照版本，未选文件保留原位。",
+  'trash.confirmStep': "再次确认移入垃圾篓",
+  'trash.confirmTitle': "将移走以下 {count} 个已修改的文件",
+  'trash.confirmHint': "这些文件包含会话写入后的修改。确认后，当前版本将从原路径移入会话垃圾篓，可在 7 天内随会话恢复。",
+  'trash.withUploads': "同时移走上传副本",
+  'trash.back': "返回修改",
+  'trash.confirmMove': "确认移入垃圾篓",
+  'trash.title': "会话垃圾篓",
+  'trash.scope': "移入范围",
+  'trash.records': "会话记录",
+  'trash.required': "必选",
+  'trash.batch': "已选 {count} 个会话",
+  'trash.attachmentHint': "仅移入上传副本，本机原件保留",
+  'trash.generatedHint': "勾选全部，或在文件对照中逐项选择",
+  'trash.keep': "{category}留在原处。",
+  'trash.moveAll': "两类文件均随会话移入垃圾篓。",
+  'trash.referencedBy': '引用会话 · {id}',
+  'trash.parent': '父会话 · {id}',
+  'trash.uploadImage': '上传图片 · {id}',
+  'trash.catalog': '无法核验会话 {id} 的引用记录，文件和会话均未移动。请检查该会话的日志后重试。',
+  'trash.referenceBusy': '检查期间有会话更新，本次未移动任何内容。请稍后重试。',
+  'trash.filesystemTimeout': '文件检查或快照写入超时，未移动会话或原文件。请确认 DSH 主机可以访问相关目录后重试。',
+  'trash.filesystemBusy': '仍有文件操作在处理。请稍等，检查会话垃圾篓后再重试。',
+  'trash.filesystemInterrupted': '文件移动中断，结果需要核对。请先查看会话垃圾篓，确认状态后再重试。',
+  'trash.more': '显示更多',
+  'trash.compare': "查看文件对照",
+  'trash.collapse': "收起文件对照",
+  'trash.moving': "移入垃圾篓",
+  'trash.keeping': "留在原处",
+  'trash.noFiles': "无关联文件",
+  'trash.directory': "文件夹",
+  'trash.loadingFiles': "正在读取会话关联的文件…",
+  'trash.filesError': "无法读取文件对照。{message}",
+  'trash.incomplete': '有 {count} 项生成文件未通过核验',
+  'trash.incompleteHint': '删除前需要完整快照。请核对文件后重新检查，所有内容暂留原处。',
+  'trash.recheck': '重新检查',
+  'trash.modified': '{count} 个生成文件已修改',
+  'trash.modifiedHint': "快照会保存当前版本。移走已修改的文件需要再次确认，未选文件留在原处。",
+  'trash.keepCurrent': '备份当前版本并保留全部生成文件',
+  'trash.retained': '已选择保留全部生成文件',
+  'trash.retainedHint': '确认移入后将备份当前版本。恢复会话不会覆盖工作区文件。',
+  'trash.showChanges': '查看修改的文件',
+  'trash.sizeChange': '会话写入 {before} → 当前 {after}',
+  'trash.blocked': '尚未移动任何内容。',
+  'trash.historyTitle': '可从会话记录备份 {count} 个文件',
+  'trash.historyHint': '原路径上的文件已不存在。快照将保存会话里核实过的历史版本，恢复会话时不会将它们写回磁盘。',
+  'trash.mixedHint': "快照保存当前版本和已核实的历史版本。缺失文件不会写回，移走已修改文件需再次确认。",
+  'trash.keepHistory': '使用会话历史版本备份',
+  'trash.keepMixed': '确认快照版本并保留生成文件',
+  'trash.historySelected': '已选择将历史版本存入快照',
+  'trash.historySelectedHint': '确认移入后才会建立快照。恢复会话时，缺失的文件仍保持缺失。',
+  'trash.showReview': '查看快照中的文件版本',
+  'trash.historyFile': '来自会话记录 · {size}',
+  'trash.openParentFinder': '在 Finder 中打开所在文件夹',
+  'trash.openParentFolder': '打开所在文件夹',
+  'trash.openedParent': '已打开所在文件夹。',
+  'trash.issue.content': '内容与会话记录不一致',
+  'trash.editReview': '已确认由会话创建，编辑记录无法完整核验。将备份当前版本（{size}）。',
+  'trash.extraReview': '另有 {count} 个文件需核对当前版本，可逐个选择是否移走。',
+  'trash.issue.identity': '无法确认仍是原文件或目录',
+  'trash.issue.missing': '原路径下找不到文件',
+  'trash.issue.outside': '路径超出允许范围',
+  'trash.issue.input': '可能是用户提供的原件',
+  'trash.issue.unverified': '无法确认文件来源',
+  'trash.noVerified': '此栏暂无已核验文件',
+  'trash.hostOutdated': '当前服务不支持这项文件操作。请重新加载 DSH 的会话备份插件，或重启 DSH Web 后重试。',
+  'trash.sessionGone': '找不到所选会话。请刷新会话列表后重新选择。',
+  'trash.changed': "会话范围、引用关系或所选文件有变化，本次未执行。请重新核对后再确认。",
+  'trash.soon': "24 小时内到期",
+  'trash.remaining': "剩余 {count} 天",
+  'trash.stopHint': "停止的工作和移除的计划任务无法恢复。",
+  'trash.adjust': "调整删除范围",
+  'trash.groupLoading': "正在核对关联会话…",
+  'trash.groupError': "无法核对关联会话。{message}",
+  'trash.groupTitle': "包含 {count} 个关联子会话",
+  'trash.groupHint': "将一起备份、移入垃圾篓和恢复。",
+  'trash.subagent': "子智能体",
+  'trash.side': "侧会话",
+  'trash.groupTotal': "共 {count} 个会话",
+  'trash.groupParent': "所属会话",
+  'trash.conflictTitle': "有其他会话保留了文件引用",
+  'trash.sharedWarning': "继续后，仍在原处的所选共享文件也会移入垃圾篓。以下会话会保留，但可能无法再打开这些文件。",
+  'trash.moveAnyway': "仍然移入垃圾篓",
+  'trash.conflictHint': "可取消勾选对应类别，或到相关会话解除引用后重试。",
+  'trash.attachments': "上传附件",
+  'trash.generated': "生成文件",
+  'trash.session': "仅会话记录",
+  'trash.all': "上传附件和生成文件",
+  'trash.scopeHint': "附件和生成文件均留在原处。",
+  'trash.shared': "本次回收范围外的会话仍引用所选文件，整批删除已取消。",
+  'trash.sharedLine': "{category} · {path} · 引用会话 {sessionId}",
+  'trash.moreConflicts': "另有 {count} 项冲突。",
+  'trash.deleting': "正在核对并回收会话与选中的文件…",
+  'trash.deleted': "已将 {count} 个会话移入垃圾篓。",
+  'trash.hint': "保留 7 天，到期自动清除。恢复和永久清除均作用于整条记录。",
+  'trash.empty': "会话垃圾篓为空。",
+  'trash.loading': "正在读取会话垃圾篓…",
+  'trash.refresh': "刷新",
+  'trash.damage': "无法读取 {count} 条垃圾篓记录，数据已保留。",
+  'trash.deletedAt': "删除时间 {time}",
+  'trash.expiresAt': "到期时间 {time}",
+  'trash.expired': "已到期，等待清理。",
+  'trash.restore': "恢复整条",
+  'trash.resumeRestore': "继续恢复",
+  'trash.purge': "永久清除…",
+  'trash.confirmPurge': "永久清除整条",
+  'trash.selectEntry': "选择 {title}（{time}）",
+  'trash.regularTab': '回收记录 · {count}',
+  'trash.interruptedTab': '异常残留 · {count}',
+  'trash.interruptedHint': '备份中断，未生成完整快照。以下日志单独保留，不能直接还原，不按 7 天自动清除。',
+  'trash.interruptedRemaining': '另有 {count} 条异常残留未纳入清除。',
+  'trash.interruptedGroup': '{count} 份相同日志 · 共 {size}',
+  'trash.logPath': '查看完整路径',
+  'trash.interruptedLog': '日志副本 · {size}',
+  'trash.interruptedUnavailable': '无法安全确认留存内容，已保护。请核对明细后刷新。',
+  'trash.interruptedPurge': '清理所选残留…',
+  'trash.interruptedWarning': '将永久清除 {sessions} 个会话的 {count} 份日志副本。这可能是最后可用的日志，清除后无法找回。不会删除原会话或原处文件。没有其他会话副本时，将检查并清理无用的会话缓存。',
+  'trash.interruptedPurged': '已清除 {count} 份残留日志，涉及 {sessions} 个会话。',
+  'trash.interruptedChanged': '残留内容已变化或无法核验，请刷新后重新确认。',
+  'trash.selectable': "可选 {count} 条记录",
+  'trash.selected': "已选 {count} 条记录 · {sessions} 个会话",
+  'trash.purgeSelected': "永久清除所选…",
+  'trash.batchWarning': "将永久清除以下 {count} 条记录中的 {sessions} 个会话、已回收的文件和快照。留在原处的文件不受影响。此操作无法撤销。",
+  'trash.confirmSelected': "确认永久清除（{count} 条）",
+  'trash.purgeProgress': "正在永久清除 · 已处理 {done} / {count} 条",
+  'trash.batchPurged': "已永久清除 {count} 条记录，共 {sessions} 个会话。",
+  'trash.batchPartial': "已确认清除 {count} 条，另有 {failed} 条未确认清除。请核对下方记录。",
+  'trash.purgeWarning': "将永久清除 {count} 个会话、已回收的文件和本次快照。留在原处的文件不受影响。此操作无法撤销。",
+  'trash.restored': "已恢复 {count} 个会话。",
+  'trash.purged': "垃圾篓记录已永久清除。",
+  'trash.unavailable': "操作中断，暂时无法恢复。",
+  'trash.scopeSummary': "会话记录、{category}",
 }
 
 const en = {
+  'library.search': 'Search by session name or ID',
+  'library.total': '{count} backups',
+  'library.matches': '{count} matches',
+  'library.selectMatches': 'Select results',
+  'library.noMatch': 'No matching backups',
+  'library.guide': 'Backup guide',
+  'operations.search': 'Search loaded records',
+  'operations.attention': 'Needs attention',
+  'operations.loaded': '{count} loaded',
+  'operations.noMatch': 'No matches in loaded records',
+  'operations.session': 'Session {id}',
+  'operations.stage.created': 'Started',
+  'operations.stage.completed': 'Completed',
+  'operations.unknown': 'Unconfirmed',
+  'operations.details': 'Operation details',
+  'operations.status.interrupted': 'Interrupted',
+  'library.trash': 'Trash',
   'footer.select': 'Select',
   'footer.exit': 'Exit select',
   'footer.backups': 'Backups',
-  'cleanup.manageFiles': 'Associated file management',
+  'cleanup.manageFiles': 'Associated files',
   'cleanup.manageFilesHint': 'View files currently associated with all sessions, with actions to open, select, and clean up.',
   'cleanup.rules': 'Scope and protection rules',
   'cleanup.filesScopeShort': 'Safe, backed-up generated source files can be cleaned up; backup copies remain restorable. Recorded size is not reclaimable space.',
@@ -563,7 +762,7 @@ const en = {
   'cleanup.removeResultMissing': '{count} source files are already missing; not counted as retained or reclaimed.',
   'cleanup.removeResultFailed': '{count} removal or ledger updates failed; check the reasons below.',
   'cleanup.removeResultFailure': '{id}: {reason}',
-  'cleanup.removeResultRetry': 'Fix the cause and preview again in Associated file management.',
+  'cleanup.removeResultRetry': 'Fix the cause and preview again in Associated files.',
   'cleanup.removeResultEmpty': 'No files were removed; retained and failed items are listed above.',
   'status.attachmentsCleaned': 'Reclaimed {count} uploaded file copies ({bytes}).',
   'status.attachmentsMissing': '{count} uploaded copies are already missing; not counted as retained or reclaimed.',
@@ -583,19 +782,19 @@ const en = {
   'menu.select': 'Add to selection',
   'menu.deselect': 'Remove from selection',
   'menu.backup': 'Back up now',
-  'dialog.delete.title': 'Delete the selected sessions?',
-  'dialog.delete.description': 'Save a backup, then delete {count} selected sessions, skipping running ones. Uploaded copies and generated files are kept; choose cleanup in Backups.',
+  'dialog.delete.title': "Move selected sessions to trash?",
+  'dialog.delete.description': "Restore the entire batch within 7 days. Stop running sessions separately first.",
   'deleteScope.session': 'Session only',
   'deleteScope.generated': 'Session and generated content',
   'deleteScope.attachments': 'Session and uploaded attachments',
   'deleteScope.all': 'Session, uploaded attachments, and generated content',
-  'dialog.delete.confirm': 'Delete {count} sessions',
+  'dialog.delete.confirm': "Move to trash ({count})",
   'dialog.delete.cancel': 'Cancel',
   'dialog.backups.title': 'Session backups',
   'dialog.backups.sharedConfirmation': 'Shared files listed below will be kept. Other eligible original files and this backup will be moved to Trash. Continue?',
-  'dialog.backups.viewBackups': 'Backup history',
-  'dialog.backups.viewLabel': 'Choose backup history or operation history',
-  'dialog.backups.viewOperations': 'Operation history',
+  'dialog.backups.viewBackups': 'Backups',
+  'dialog.backups.viewLabel': 'Backup history, operations or trash',
+  'dialog.backups.viewOperations': 'Operations',
   'dialog.backups.verify': 'Verify backup',
   'dialog.backups.verifying': 'Verifying…',
   'dialog.backups.select': 'Select “{title}”',
@@ -617,7 +816,7 @@ const en = {
   'dialog.backups.batchResult.failed': 'Failed: {message}',
   'dialog.backups.batchResult.followUpFailed': 'Follow-up step failed: {message}',
   'dialog.backups.removalDetails': 'View associated files',
-  'dialog.backups.healthScan': 'Scan backup library',
+  'dialog.backups.healthScan': 'Scan library',
   'dialog.backups.healthScanning': 'Scanning and verifying backups…',
   'dialog.backups.healthAnnounced': 'Scan complete: {status}, {count} backups checked',
   'dialog.backups.healthNote': 'Read-only verification of backed-up contents; large libraries may take time.',
@@ -662,7 +861,7 @@ const en = {
   'operations.moreError': 'Could not load more records: {message}',
   'operations.moreRetry': 'Retry loading more records',
   'operations.empty': 'No readable operation records yet.',
-  'operations.refresh': 'Refresh operation history',
+  'operations.refresh': 'Refresh',
   'operations.more': 'Load more records',
   'operations.error': 'Could not load operation history: {message}',
   'operations.recordError': 'An operation record could not be read: {message}',
@@ -670,9 +869,9 @@ const en = {
   'operations.kind.delete': 'Delete session',
   'operations.kind.restore': 'Restore backup',
   'operations.kind.remove': 'Delete backup',
-  'operations.status.running': 'Completion not confirmed',
+  'operations.status.running': 'Unconfirmed',
   'operations.status.completed': 'Completed',
-  'operations.status.failed': 'Error reported',
+  'operations.status.failed': 'Failed',
   'operations.id': 'Operation ID: {id}',
   'operations.stage': 'Last stage: {stage}',
   'operations.check': 'Check current state',
@@ -711,7 +910,7 @@ const en = {
   'operations.stage.remove-backup-complete': 'Backup removed',
   'operations.authorization': 'Authorized scope: {details}',
   'operations.stopActivity': 'stop session activity',
-  'dialog.backups.empty': 'No backups yet. Deleting a session backs it up first; you can also select sessions and press “Back up selected”.',
+  'dialog.backups.empty': 'No manual backups yet. Use the session menu to create a backup. Deleted sessions are in Trash.',
   'dialog.backups.loading': 'Loading backups…',
   'dialog.backups.restore': 'Restore',
   'dialog.backups.remove': 'Delete backup',
@@ -735,17 +934,17 @@ const en = {
   'backupFiles.location': 'Backup directory:',
   'backupFiles.included': 'Included',
   'backupFiles.excluded': 'Not included',
-  'backupFiles.sessionOnly': 'This backup contains only session logs; no generated files, registered objects, or upload copies were archived in it. That does not mean the session has no associated files — see Associated file management below.',
+  'backupFiles.sessionOnly': 'This backup contains only session logs; no generated files, registered objects, or upload copies were archived in it. That does not mean the session has no associated files — see Associated files.',
   'backupFiles.countFiles': 'Archived files: {count}',
   'backupFiles.countFilesDirs': 'Archived files: {files}, folders: {directories}',
   'backupFiles.countDirs': 'Archived folders: {count}',
   'backupFiles.countWithSkipped': '{base}; {count} skipped',
   'backupFiles.countNoFilesSkipped': 'No archived files ({count} skipped)',
-  'backupFiles.countSessionOnly': 'Session records only (no archived files)',
+  'backupFiles.countSessionOnly': 'Session records only',
   'backupFiles.countUnknown': 'Unknown (file list missing)',
   'backupFiles.countPartial': 'Cannot fully determine (some file lists missing)',
   'backupFiles.countPartialKnown': 'Known archived items: {count} (some lists missing)',
-  'backupFiles.listHint': 'The count beside “File details” covers files actually archived in this backup. “Session records only” means this backup contains no archived file copies — it does not mean the session has no associated files (see Associated file management below). Older backups with a missing or incomplete list say why they cannot be determined.',
+  'backupFiles.listHint': 'Select the archive count or “Session records only” to see the backup directory and file details. Counts cover archived files only. “Session records only” means this backup contains no archived file copies — it does not mean the session has no associated files (see Associated files). Older backups with a missing or incomplete list say why they cannot be determined.',
   'backupFiles.browseLoadFailed': 'Could not read the file list: {message}',
   'backupFiles.browseUnavailable': 'This backup has no readable file list (an older backup or a missing list), so its files cannot be determined and no file count is shown.',
   'backupFiles.loading': 'Loading file list…',
@@ -801,10 +1000,12 @@ const en = {
   'error.dismiss': 'Dismiss',
   'status.backupCreated': 'Backed up {count} sessions',
   'status.backupWarning': 'Backup completed with warnings: {message}',
-  'status.backingUpSessions': 'Backing up sessions: {done}/{total} completed…',
+  'status.backingUpSessions': 'Backing up · {done}/{total}',
   'status.backupOneReused': 'Already backed up identically; nothing new was written',
   'status.backupUpdated': 'Updated the existing backup without adding another copy',
-  'status.backupManyReused': 'All {count} sessions already have identical backups; nothing new was written',
+  'status.backupManyReused': 'Reused {count} unchanged backups',
+  'status.backupBreakdown': 'Backups complete · {created} new · {updated} updated · {reused} reused',
+  'status.backupStopped': 'Backup interrupted · {done}/{total} confirmed · {message}',
   'status.backupBeforeDelete': 'Created a backup before deletion',
   'status.batchDeleteBackups': 'Confirmed backups before deletion: {created} created, {updated} updated, {reused} reused.',
   'status.stopWarning': 'The stop service reported an error. A follow-up check confirmed the session was idle.',
@@ -851,16 +1052,178 @@ const en = {
   'error.restoreDeleting': 'This session is being deleted. Wait for deletion to finish, then retry restoring the backup.',
   'error.deleteFailed': 'Delete failed: {message}',
   'error.backupBlockedDelete': 'Backup failed; the delete was cancelled: {message}',
-  'menu.deleteOne': 'Delete session…',
-  'deleteOne.title': 'Delete this session?',
-  'deleteOne.stopTitle': 'Stop and delete this session?',
-  'deleteOne.desc': 'Save a backup, then delete the session record for “{title}”. Uploaded copies and generated files are kept; choose cleanup in Backups.',
+  'menu.deleteOne': "Move to session trash…",
+  'deleteOne.title': "Move to session trash?",
+  'deleteOne.stopTitle': "Stop work and move to trash?",
+  'deleteOne.desc': "Restore the entire entry within 7 days. It is cleared automatically after expiry.",
   'deleteOne.activity': 'Work that will be stopped before deletion',
-  'deleteOne.action': 'Delete',
-  'deleteOne.stopAction': 'Stop and delete',
-  'deleteOne.pending': 'Deleting session…',
+  'deleteOne.action': "Move to trash",
+  'deleteOne.stopAction': "Stop and move to trash",
+  'deleteOne.pending': "Stopping work and moving to trash…",
   'deleteOne.leaseBusy': "The session's log is still held — work may be finishing, or another process owns it. It did not release in time; wait a few seconds and retry.",
   'status.deletedOne': 'Deleted “{title}”',
+  'trash.pick': "Move {name} with the session",
+  'trash.lossDesc': "The session and saved copies are kept for 7 days. Missing files listed below cannot be restored.",
+  'trash.lossTitle': "No recoverable version for {count} missing files",
+  'trash.uploadLoss': "Missing uploaded copies · {count}",
+  'trash.mixedLoss': "Uploads or generated files that cannot be saved · {count}",
+  'trash.lostUpload': "Upload · {size} · The uploaded copy is missing and cannot be restored from this snapshot.",
+  'trash.uploadLossHint': "The snapshot will save the session, {uploads} available uploads and verified generated files.",
+  'trash.uploadFolderFinder': "Open uploads folder in Finder",
+  'trash.uploadFolder': "Open uploads folder",
+  'trash.openedUploadFolder': "Opened uploads folder",
+  'trash.noUploads': "No uploaded copies are available to move",
+  'trash.partialUpload': "An upload is missing but a named copy remains. Check the upload before continuing. Nothing has moved.",
+  'trash.oldUploads': "This host cannot review missing uploads. Restart Harness, refresh the page and compare files again.",
+  'trash.mixedIssues': "Uploads or generated files to check · {count}",
+  'trash.lossHint': "The snapshot will include session records, {uploads} uploads and verified outputs, including {count} versions from session history.",
+  'trash.lossFinal': "The snapshot will omit the following files. Restoring the session cannot recover them.",
+  'trash.lossAccept': "I understand the snapshot cannot restore these {count} missing files",
+  'trash.lostEdit': "The file is missing and its edit history could not be verified",
+  'trash.lostCopy': "The file is missing and no complete copy could be verified",
+  'trash.continueMove': "Continue to trash",
+  'trash.noOriginals': "No generated files remain at the original locations",
+  'trash.notArchived': "No recoverable copies exist for {count} files missing before deletion.",
+  'trash.historyCopies': "View verified historical copies · {count}",
+  'trash.absentCount': 'Another {count} files are missing. Only verified historical copies are saved. Restore leaves those paths absent.',
+  'trash.unsafeReveal': 'This location could not be verified safely',
+  'trash.movedCount': 'Generated items moved · {count}',
+  'trash.picked': "Generated items selected · {count} of {total}",
+  'trash.selectAll': "Select all generated items",
+  'trash.selectNone': "Deselect all",
+  'trash.acceptSnapshot': "Accept snapshot versions and keep unselected files",
+  'trash.snapshotReady': "Snapshot versions confirmed. Unselected files stay in place.",
+  'trash.confirmStep': "Confirm moving modified files",
+  'trash.confirmTitle': "Move these {count} modified files?",
+  'trash.confirmHint': "These files include later edits. Their current versions will leave the original paths and can be restored with the session for 7 days.",
+  'trash.withUploads': "Move uploaded copies too",
+  'trash.back': "Back to selection",
+  'trash.confirmMove': "Confirm move to trash",
+  'trash.title': "Session trash",
+  'trash.scope': "Items to move",
+  'trash.records': "Session records",
+  'trash.required': "Required",
+  'trash.batch': "{count} selected sessions",
+  'trash.attachmentHint': "Only DSH copies move. Local originals stay in place.",
+  'trash.generatedHint': "Select all or choose individual items in Compare files.",
+  'trash.keep': "Kept in place: {category}.",
+  'trash.moveAll': "Both file categories move with the session records.",
+  'trash.referencedBy': 'Referenced by session · {id}',
+  'trash.parent': 'Parent session · {id}',
+  'trash.uploadImage': 'Uploaded image · {id}',
+  'trash.catalog': 'Could not verify references in session {id}. Nothing was moved. Check its log and try again.',
+  'trash.referenceBusy': 'Sessions changed during verification. Nothing was moved. Try again shortly.',
+  'trash.filesystemTimeout': 'File verification or snapshot writing timed out. The session and original files were not moved. Check that the DSH Host can access the folders, then retry.',
+  'trash.filesystemBusy': 'A file operation is still running. Wait a moment and check Session Trash before retrying.',
+  'trash.filesystemInterrupted': 'The file move was interrupted. Check Session Trash to confirm the outcome before retrying.',
+  'trash.more': 'Show more',
+  'trash.compare': "Compare files",
+  'trash.collapse': "Hide comparison",
+  'trash.moving': "Move to trash",
+  'trash.keeping': "Keep in place",
+  'trash.noFiles': "No associated files",
+  'trash.directory': "Folder",
+  'trash.loadingFiles': "Loading associated files…",
+  'trash.filesError': "Could not load the comparison. {message}",
+  'trash.incomplete': 'Unverified generated items · {count}',
+  'trash.incompleteHint': 'Deletion requires a complete snapshot. Everything stays in place until you resolve these issues and check again.',
+  'trash.recheck': 'Check again',
+  'trash.issue.content': 'Contents differ from the session record',
+  'trash.editReview': 'Created by this session. The edit history is incomplete. The current version ({size}) will be saved.',
+  'trash.extraReview': 'Review {count} current files and choose which to move.',
+  'trash.modified': '{count} generated files have changed',
+  'trash.modifiedHint': "The snapshot saves current versions. Moving modified files requires a second confirmation. Unselected files stay in place.",
+  'trash.keepCurrent': 'Back up current versions and keep all outputs',
+  'trash.retained': 'All generated files will stay in place',
+  'trash.retainedHint': 'Confirm to save the current versions. Restoring the session will leave workspace files untouched.',
+  'trash.showChanges': 'View changed files',
+  'trash.sizeChange': 'Recorded {before} → current {after}',
+  'trash.blocked': 'Nothing has been moved.',
+  'trash.historyTitle': 'The session log contains versions of {count} files',
+  'trash.historyHint': 'The files are absent. The snapshot can include verified versions from the session log. Restoring the session leaves the paths absent.',
+  'trash.mixedHint': "The snapshot saves current and verified historical versions. Missing files stay absent. Moving modified files requires a second confirmation.",
+  'trash.keepHistory': 'Use recorded versions for the snapshot',
+  'trash.keepMixed': 'Confirm snapshot versions and keep outputs in place',
+  'trash.historySelected': 'Recorded versions selected for the snapshot',
+  'trash.historySelectedHint': 'Confirm to create the snapshot. The missing files will remain absent when the session is restored.',
+  'trash.showReview': 'Review the file versions in the snapshot',
+  'trash.historyFile': 'From the session record · {size}',
+  'trash.openParentFinder': 'Open containing folder in Finder',
+  'trash.openParentFolder': 'Open containing folder',
+  'trash.openedParent': 'Containing folder opened.',
+  'trash.issue.identity': 'File or directory identity could not be confirmed',
+  'trash.issue.missing': 'Missing at the original path',
+  'trash.issue.outside': 'Outside the permitted location',
+  'trash.issue.input': 'May be an original user input',
+  'trash.issue.unverified': 'Source could not be verified',
+  'trash.noVerified': 'No verified files in this column',
+  'trash.hostOutdated': 'This Host does not support the requested file action. Reload the session backup plugin or restart DSH Web, then retry.',
+  'trash.sessionGone': 'A selected session could not be found. Refresh the session list and select it again.',
+  'trash.changed': "The session group, selected files or their references changed. Nothing was moved. Review the selection again.",
+  'trash.soon': "Expires within 24 hours",
+  'trash.remaining': "{count} days left",
+  'trash.stopHint': "Stopped work and removed scheduled tasks cannot be restored.",
+  'trash.adjust': "Adjust selection",
+  'trash.groupLoading': "Checking linked sessions…",
+  'trash.groupError': "Could not verify linked sessions. {message}",
+  'trash.groupTitle': "Includes {count} linked sessions",
+  'trash.groupHint': "These sessions will be backed up, moved to Trash and restored together.",
+  'trash.subagent': "Subagent",
+  'trash.side': "Side conversation",
+  'trash.groupTotal': "{count} sessions in total",
+  'trash.groupParent': "Parent session",
+  'trash.conflictTitle': "Files referenced by other sessions",
+  'trash.sharedWarning': "Selected shared files still present will also move to Trash. The sessions below will remain but may lose access to these files.",
+  'trash.moveAnyway': "Move to Trash anyway",
+  'trash.conflictHint': "Uncheck the affected categories or remove the references in the listed sessions and try again.",
+  'trash.attachments': "Uploaded attachments",
+  'trash.generated': "Generated files",
+  'trash.session': "Session records only",
+  'trash.all': "upload attachments and generated files",
+  'trash.scopeHint': "Attachments and generated files stay in place.",
+  'trash.shared': "Sessions outside this group reference the selected files. The entire deletion was cancelled.",
+  'trash.sharedLine': "{category} · {path} · referenced by session {sessionId}",
+  'trash.moreConflicts': "{count} more conflicts.",
+  'trash.deleting': "Checking and moving sessions and selected files to the trash…",
+  'trash.deleted': "Moved {count} sessions to the trash.",
+  'trash.hint': "Entries expire after 7 days. Restore and permanent removal apply to the entire entry.",
+  'trash.empty': "The session trash is empty.",
+  'trash.loading': "Loading session trash…",
+  'trash.refresh': "Refresh",
+  'trash.damage': "Could not read {count} trash entries. Their data was kept.",
+  'trash.deletedAt': "Deleted {time}",
+  'trash.expiresAt': "Expires {time}",
+  'trash.expired': "Expired and awaiting cleanup.",
+  'trash.restore': "Restore entry",
+  'trash.resumeRestore': "Resume restore",
+  'trash.purge': "Permanently remove…",
+  'trash.confirmPurge': "Permanently remove entry",
+  'trash.selectEntry': "Select {title} ({time})",
+  'trash.regularTab': 'Trash entries · {count}',
+  'trash.interruptedTab': 'Interrupted · {count}',
+  'trash.interruptedHint': 'Backup stopped before completion. These logs cannot be restored as full snapshots and do not expire after 7 days.',
+  'trash.interruptedRemaining': '{count} interrupted entries were excluded from removal.',
+  'trash.interruptedGroup': '{count} identical logs · {size} total',
+  'trash.logPath': 'Show full path',
+  'trash.interruptedLog': 'Log copy · {size}',
+  'trash.interruptedUnavailable': 'Contents could not be verified and are protected. Review the details and refresh.',
+  'trash.interruptedPurge': 'Remove selected log copies…',
+  'trash.interruptedWarning': 'Permanently remove {count} log copies for {sessions} sessions? These may be the last available copies. Original sessions and files stay in place. Unused projection caches will be checked for cleanup when no copies remain.',
+  'trash.interruptedPurged': 'Removed {count} log copies for {sessions} sessions.',
+  'trash.interruptedChanged': 'The interrupted snapshot changed or could not be verified. Refresh and review it again.',
+  'trash.selectable': "Available to select · {count}",
+  'trash.selected': "Selected entries · {count} / Sessions · {sessions}",
+  'trash.purgeSelected': "Remove selected permanently…",
+  'trash.batchWarning': "Permanently remove the {count} entries below, including {sessions} sessions, their recycled files and snapshots? Files left in place are unaffected. This cannot be undone.",
+  'trash.confirmSelected': "Remove permanently ({count})",
+  'trash.purgeProgress': "Removing permanently · {done} of {count} processed",
+  'trash.batchPurged': "Permanently removed {count} entries containing {sessions} sessions.",
+  'trash.batchPartial': "Confirmed removals · {count}. Could not confirm removal of {failed} entries. Review the details below.",
+  'trash.purgeWarning': "Permanently remove {count} sessions, the files moved with them and this snapshot? Files left in place are unaffected. This cannot be undone.",
+  'trash.restored': "Restored {count} sessions.",
+  'trash.purged': "The trash entry was permanently removed.",
+  'trash.unavailable': "The operation was interrupted and restore is currently unavailable.",
+  'trash.scopeSummary': "Session records and {category}",
 }
 
 const CSS = `
@@ -868,25 +1231,128 @@ const CSS = `
 .dshsb-bar { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 .dshsb-count, .dshsb-status { font-size: 11px; line-height: 16px; opacity: .7; margin: 0; overflow-wrap: anywhere; }
 .dshsb-status:empty { display: none; }
-.dshsb-row { display: inline-flex; align-items: center; }
-.dshsb-rowCheckbox { padding: 2px; }
-.dshsb-rowCheckbox > span { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
-.dshsb-delete-title { background: #f97316; color: #fff; padding: 1px 4px; border-radius: 3px; overflow-wrap: anywhere; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.dshsb-notice { position: fixed; inset-inline-end: max(16px, env(safe-area-inset-right)); inset-block-end: max(16px, env(safe-area-inset-bottom)); width: max-content; max-width: min(410px, calc(100vw - 32px)); max-height: min(40vh, 320px); overflow: auto; display: flex; align-items: flex-start; gap: 12px; box-sizing: border-box; padding: 12px 14px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 12px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); box-shadow: 0 5px 22px rgb(0 0 0 / 16%); font-size: 13px; }
+.dshsb-notice > div { min-width: 0; overflow-wrap: anywhere; }
+.dshsb-notice p { margin: 0; }
+.dshsb-notice p + p { margin-top: 4px; }
+.dshsb-notice button { flex: none; }
+/* Keep the checkbox ahead of status icons and independent of the host label markup. */
+.dshsb-row { order: -1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex: none; width: 22px; height: 26px; }
+.dshsb-row > input.dshsb-rowCheckbox { appearance: auto; box-sizing: border-box; width: 16px; height: 16px; margin: 0; padding: 0; cursor: pointer; accent-color: var(--dsw-alias-button-primary-fill, #2461cb); }
+.dshsb-row > input:disabled { cursor: default; }
+.dshsb-row > input:focus-visible { outline: 2px solid var(--dsw-alias-link, #2461cb); outline-offset: 2px; }
+.dshsb-trash-dialog[role="dialog"] { width: min(492px, calc(100vw - 28px)); max-width: 100%; max-height: 100%; box-sizing: border-box; overflow: hidden; gap: 12px; padding-bottom: 16px; }
+.dshsb-trash-dialog.dshsb-wide[role="dialog"] { width: min(690px, calc(100vw - 28px)); }
+.dshsb-trash-dialog > :last-child { flex-shrink: 0; flex-wrap: wrap; }
+body[data-ds-dark-theme] { --dshsb-generated: #c2a6ff; --dshsb-soon: #ffc77f; }
+.dshsb-trash-content > :last-child { margin-top: 8px; }
+.dshsb-trash-content > p, .dshsb-trash-content > :last-child > p:first-child { margin-top: 0; }
+.dshsb-trash-content > p { color: var(--dsw-alias-label-secondary); font-size: 13px; }
+.dshsb-trash-content { min-width: 0; min-height: 0; flex: 1 1 auto; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; }
+.dshsb-trash-content .dshsb-delete-scope { margin: 8px 0 0; font-size: 14px; line-height: 1.5; }
+.dshsb-trash-box { margin: 0; border: 1px solid var(--dsw-alias-border-l1); border-radius: 13px; overflow: hidden; }
+.dshsb-trash-box .dshsb-delete-scope-option { padding: 13px 14px; align-items: center; gap: 12px; overflow-wrap: anywhere; }
+.dshsb-trash-box .dshsb-delete-scope-option + .dshsb-delete-scope-option { border-top: 1px solid var(--dsw-alias-border-l1); }
+.dshsb-trash-box label:hover { background: var(--dsw-alias-bg-layer-1); }
+.dshsb-trash-box label:has(:checked) { background: color-mix(in srgb, var(--dsw-alias-link) 8%, transparent); }
+.dshsb-trash-box .dshsb-delete-scope-option > span:nth-child(2) { flex: 1; }
+.dshsb-trash-box .dshsb-delete-scope-option > input { margin: 0; accent-color: var(--dsw-alias-link); }
+.dshsb-trash-box .dshsb-trash-record { cursor: default; }
+.dshsb-trash-icon { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 10px; flex: none; color: var(--dsw-alias-label-secondary); background: color-mix(in srgb, currentColor 9%, transparent); }
+.dshsb-trash-icon[data-kind="attachments"] { color: var(--dsw-alias-link); }
+.dshsb-trash-icon[data-kind="generated"] { color: var(--dshsb-generated, #7042c4); }
+.dshsb-trash-badge { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 500; padding: 3px 8px; border-radius: 7px; color: var(--dsw-alias-label-secondary); background: color-mix(in srgb, currentColor 8%, transparent); }
+.dshsb-trash-badge[data-soon="true"] { color: var(--dshsb-soon, #945000); }
+.dshsb-trash-bar { display: flex; flex-wrap: wrap; gap: 4px 12px; justify-content: space-between; align-items: center; color: var(--dsw-alias-label-secondary); font-size: 12px; margin: 4px 0; }
+.dshsb-trash-bar .dshsb-files-toggle { width: auto; gap: 6px; font-size: 13px; }
+.dshsb-trash-retry { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 4px 0; padding: 12px; border-radius: 10px; background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 10%, transparent); font-size: 13px; }
+.dshsb-trash-retry > span { flex: 1 1 200px; overflow-wrap: anywhere; }
+.dshsb-trash-retry small { display: block; margin-top: 3px; font-size: 12px; }
+.dshsb-trash-ack { display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 500; padding: 6px 0; }
+.dshsb-trash-ack input { flex: none; width: 17px; height: 17px; margin: 0; accent-color: var(--dsw-alias-link); }
+.dshsb-trash-issues { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
+.dshsb-trash-issue { padding: 6px 0; border-top: 1px solid var(--dsw-alias-border-l1); }
+.dshsb-trash-issue .dshsb-trash-path { margin: 0; }
+.dshsb-trash-issue .dshsb-trash-path-actions { margin: 0; }
+.dshsb-trash-issue label { display: inline-flex; align-items: center; min-width: 0; gap: 8px; }
+.dshsb-trash-issue .dshsb-trash-path-actions > span { order: 1; margin-inline-start: auto; font-size: 12px; }
+.dshsb-trash-issue .dshsb-trash-reason { flex-basis: 100%; order: 2; margin: 0; }
+.dshsb-trash-issue input, .dshsb-trash-file input { flex: none; width: 16px; height: 16px; accent-color: var(--dsw-alias-link); margin: 0; cursor: pointer; }
+.dshsb-trash-file { display: flex; gap: 8px; align-items: baseline; }
+.dshsb-trash-file details { flex: 1; min-width: 0; }
+.dshsb-trash-bar > strong { margin-inline-end: auto; }
+.dshsb-trash-issues code { font-size: 11px; }
+.dshsb-trash-retry[data-kept=true] { background: color-mix(in srgb, var(--dsw-alias-link) 7%, transparent); }
+.dshsb-trash-retry .dshsb-trash-keep { width: auto; padding: 7px 12px; min-height: 34px; border-radius: 8px; color: var(--dsw-alias-link); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l1); font-size: 13px; font-weight: 500; }
+.dshsb-trash-retry .dshsb-trash-keep:hover { border-color: currentColor; }
+.dshsb-trash-columns { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; padding: 0 0 8px; }
+.dshsb-trash-side { background: color-mix(in srgb, var(--dsw-alias-label-primary) 4%, transparent); border-radius: 12px; padding: 14px; overflow-wrap: anywhere; }
+.dshsb-trash-side:first-child { background: color-mix(in srgb, var(--dsw-alias-link) 7%, transparent); }
+.dshsb-trash-side h4 { font-size: 14px; margin: 0; font-weight: 600; }
+.dshsb-trash-side:first-child h4, .dshsb-trash-bar .dshsb-files-toggle { color: color-mix(in srgb, var(--dsw-alias-link) 80%, var(--dsw-alias-label-primary)); }
+.dshsb-trash-side p { font-size: 12px; margin: 10px 0 4px; color: var(--dsw-alias-label-secondary); }
+.dshsb-trash-side details { font-size: 13px; }
+.dshsb-trash-side summary { cursor: pointer; padding: 7px 0; }
+.dshsb-trash-side summary > span { float: inline-end; margin-inline-start: 6px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.dshsb-trash-side code { font-size: 11px; margin-bottom: 6px; padding: 6px 8px; border-radius: 6px; background: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent); }
+.dshsb-trash-path { min-width: 0; margin: 4px 0 10px; }
+.dshsb-trash-path-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+.dshsb-trash-path-actions .dshsb-file-button { min-height: 32px; padding: 4px 8px; }
+.dshsb-trash-path .dshsb-files-note, .dshsb-trash-path .dshsb-error { margin: 4px 0 0; }
+@media (pointer: coarse) { .dshsb-trash-path-actions .dshsb-file-button { min-height: 44px; } }
+.dshsb-trash-link { background: none; border: 0; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 13px; min-height: 40px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; padding: 0; margin-inline-end: auto; }
+.dshsb-trash-link:hover { color: var(--dsw-alias-link); }
+.dshsb-trash-entry.dshsb-item { padding: 14px; border-radius: 12px; gap: 12px; overflow-wrap: anywhere; }
+.dshsb-trash-entry .dshsb-itemMain { gap: 5px; }
+.dshsb-trash-tabs { display: flex; gap: 4px; flex-wrap: wrap; margin: 0 0 8px; }
+.dshsb-trash-tabs button { border: 0; background: transparent; border-radius: 8px; color: var(--dsw-alias-label-secondary); font: inherit; padding: 6px 12px; cursor: pointer; }
+.dshsb-trash-tabs button[aria-pressed="true"] { color: var(--dsw-alias-link); background: color-mix(in srgb, currentColor 10%, transparent); }
+.dshsb-interrupted-group { list-style: none; padding: 10px 0 2px; display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; overflow-wrap: anywhere; }
+.dshsb-trash-entry .dshsb-trash-path { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.dshsb-trash-entry .dshsb-trash-path-actions { margin: 0; }
+.dshsb-trash-entry .dshsb-trash-path summary { cursor: pointer; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.dshsb-trash-entry .dshsb-impact-path { max-height: 5em; overflow: auto; }
+.dshsb-trash-entry .dshsb-backup-check { align-self: flex-start; min-height: 32px; }
+.dshsb-trash-tools { position: sticky; top: 41px; z-index: 1; background: var(--dsw-alias-bg-layer-2); border-bottom: 1px solid var(--dsw-alias-border-l1); margin-bottom: 8px; }
+.dshsb-trash-tools .dshsb-itemActions { max-width: 100%; margin-inline-start: auto; }
+.dshsb-trash-tools [role="alert"] { flex: 1 1 100%; font-size: 13px; line-height: 1.5; margin: 4px 0; }
+.dshsb-trash-tools .dshsb-danger { color: var(--dsw-alias-state-error-primary); }
+@media (max-height: 500px) { .dshsb-trash-tools { position: static; } }
+.dshsb-trash-entry .dshsb-itemMain > * { margin: 0; }
+.dshsb-trash-entry ul { color: var(--dsw-alias-label-primary); margin: 0; padding: 0; list-style: none; font-size: 14px; font-weight: 600; }
+.dshsb-trash-entry .dshsb-itemActions { gap: 10px; align-items: center; }
+.dshsb-trash-entry .dshsb-itemActions .dshsb-danger:not([data-confirming="true"]) { order: -1; margin-inline-end: auto; }
+.dshsb-trash-group { width: 100%; box-sizing: border-box; border-radius: 10px; background: color-mix(in srgb, var(--dsw-alias-link) 6%, transparent); padding: 10px 12px; font-size: 13px; overflow-wrap: anywhere; }
+.dshsb-trash-group summary { cursor: pointer; line-height: 1.6; }
+.dshsb-trash-group summary span { color: var(--dsw-alias-label-secondary); margin-left: 8px; }
+.dshsb-trash-group > div { padding-top: 8px; margin-top: 8px; border-top: 1px solid var(--dsw-alias-border-l1); }
+.dshsb-trash-group > div strong { margin: 0 6px; }
+.dshsb-trash-group > div small { display: block; color: var(--dsw-alias-label-secondary); }
+.dshsb-trash-retry > .dshsb-trash-conflict { width: 100%; min-width: 0; box-sizing: border-box; margin: 0; }
+.dshsb-trash-conflict { border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px; padding: 12px; margin: 10px 0; overflow-wrap: anywhere; }
+.dshsb-trash-conflict > div { display: flex; gap: 8px; align-items: baseline; border-top: 1px solid var(--dsw-alias-border-l1); margin-top: 8px; }
+.dshsb-trash-conflict > div > :last-child { min-width: 0; }
+.dshsb-trash-conflict > .dshsb-trash-badge { margin-right: 6px; }
+.dshsb-trash-conflict code { margin: 8px 0; font-size: 12px; }
+.dshsb-trash-conflict summary { cursor: pointer; margin: 8px 0; font-size: 14px; }
+.dshsb-trash-conflict .dshsb-itemMeta { display: block; margin-top: 6px; }
+@media (max-width: 540px) { .dshsb-trash-columns { grid-template-columns: minmax(0,1fr); } .dshsb-trash-box .dshsb-delete-scope-option { padding: 11px 10px; gap: 8px; } .dshsb-trash-bar { margin-top: 10px; } }
+@media (pointer: coarse) { .dshsb-trash-side summary, .dshsb-trash-link { min-height: 44px; box-sizing: border-box; } }
 .dshsb-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .dshsb-operation-pagination { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
 .dshsb-operation-pagination > p { flex: 1 1 100%; margin: 0; overflow-wrap: anywhere; }
 .dshsb-backups { max-height: 56vh; overflow: auto; }
 .dshsb-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px; border: 1px solid rgba(127,127,127,.28); border-radius: 8px; }
-.dshsb-backup-row { align-items: flex-start; flex-wrap: wrap; }
+.dshsb-backup-row { flex-wrap: wrap; }
 .dshsb-backup-row > .dshsb-itemMain { flex: 1 1 220px; }
-.dshsb-backup-row > .dshsb-itemActions { flex: 1 1 100%; justify-content: flex-end; }
-.dshsb-backup-check { display: flex; align-items: flex-start; justify-content: center; flex: none; min-width: 44px; min-height: 44px; padding: 8px; box-sizing: border-box; cursor: pointer; }
+.dshsb-backup-row > .dshsb-itemActions { margin-inline-start: auto; align-items: center; }
+.dshsb-backup-check { display: grid; place-items: center; flex: none; width: 32px; min-height: 44px; cursor: pointer; }
 .dshsb-backup-check input, .dshsb-backup-select-all input { width: 18px; height: 18px; margin: 0; accent-color: var(--dsw-alias-accent-primary); }
 .dshsb-backup-check input:focus-visible, .dshsb-backup-select-all input:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 3px; }
-.dshsb-backup-row[data-selected="true"] { border-color: var(--dsw-alias-brand-primary); }
-.dshsb-backup-selection { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; padding: 8px 0; border-top: 1px solid var(--dsw-alias-border-l1); border-bottom: 1px solid var(--dsw-alias-border-l1); }
-.dshsb-backup-select-all { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer; font-size: 12px; }
-.dshsb-backup-selected-count { flex: 1 1 160px; margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; }
+.dshsb-backup-row[data-selected="true"] { background: color-mix(in srgb, var(--dsw-alias-link) 7%, transparent); }
+.dshsb-backup-selection { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; padding: 4px 0; }
+.dshsb-backup-select-all { display: inline-flex; align-items: center; gap: 8px; padding-inline-start: 7px; min-height: 36px; cursor: pointer; font-size: 12px; }
+.dshsb-backup-selected-count { flex: 1 1 auto; margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; }
 .dshsb-backup-batch-results { margin: 8px 0; padding: 8px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; }
 .dshsb-backup-batch-results > p { margin: 4px 0; }
 .dshsb-backup-batch-details > summary, .dshsb-backup-impact-details > summary { min-height: 44px; padding: 10px 0; box-sizing: border-box; cursor: pointer; color: var(--dsw-alias-label-secondary); font-size: 12px; }
@@ -897,7 +1363,6 @@ const CSS = `
 .dshsb-item[data-remove-pending="true"] { flex-wrap: wrap; }
 .dshsb-backup-remove { flex: 1 1 100%; min-width: 0; padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l1); }
 .dshsb-backup-remove > .dshsb-itemTitle { margin: 0; }
-.dshsb-backup-inline-files { flex: 1 1 100%; min-width: 0; border-top: 1px solid var(--dsw-alias-border-l1); }
 .dshsb-files-toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; min-height: 44px; padding: 8px 0; border: 0; border-radius: 4px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12px; text-align: start; cursor: pointer; overflow-wrap: anywhere; }
 .dshsb-files-toggle > span[aria-hidden="true"] { flex: none; }
 .dshsb-files-toggle-label { flex: none; }
@@ -934,8 +1399,6 @@ const CSS = `
 .dshsb-verification-details { border-top: 1px solid var(--dsw-alias-border-l1); }
 .dshsb-verification-details > p { overflow-wrap: anywhere; }
 .dshsb-visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-.dshsb-backup-health-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
-.dshsb-backup-health-toolbar .dshsb-backup-files-note { flex: 1 1 260px; margin: 0; }
 .dshsb-backup-health { margin: 12px 0; padding: 12px; border: 1px solid var(--dsw-alias-border-l1); border-inline-start: 3px solid var(--dsw-alias-brand-primary); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); }
 .dshsb-backup-health[data-status="invalid"], .dshsb-backup-health[data-status="unavailable"] { border-inline-start-color: var(--dsw-alias-state-error-primary); }
 .dshsb-backup-health-title { margin: 0; font-size: 13px; font-weight: 600; line-height: 1.5; }
@@ -972,12 +1435,12 @@ const CSS = `
 .dshsb-cleanup-setting > span { min-width: 0; line-height: 1.5; }
 .dshsb-cleanup-setting small { display: block; margin-top: 6px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
 .dshsb-cleanup-errors { margin: 4px 0 0; padding-left: 18px; overflow-wrap: anywhere; }
-.dshsb-cleanup-dialog[role="dialog"] { width: min(780px, calc(100vw - 32px)); max-width: 100%; box-sizing: border-box; max-height: calc(100vh - 48px); max-height: calc(100dvh - 48px); overflow: hidden; }
+.dshsb-cleanup-dialog[role="dialog"] { gap: 10px; padding-bottom: 14px; width: min(780px, calc(100vw - 32px)); max-width: 100%; box-sizing: border-box; max-height: calc(100vh - 48px); max-height: calc(100dvh - 48px); overflow: hidden; }
 .dshsb-cleanup-dialog > :last-child { flex-shrink: 0; }
 .dshsb-cleanup { flex: 1 1 auto; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-gutter: stable; }
-.dshsb-cleanup-views { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; padding-bottom: 12px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
-.dshsb-cleanup-view { flex: 1 1 140px; padding: 10px 16px; min-height: 44px; font: inherit; font-size: 14px; font-weight: 600; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); cursor: pointer; }
-.dshsb-cleanup-view[aria-pressed="true"] { border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-brand-primary); }
+.dshsb-cleanup-views { position: sticky; top: 0; z-index: 2; display: flex; gap: 22px; background: var(--dsw-alias-bg-layer-2); margin-bottom: 14px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.dshsb-cleanup-view { min-width: min-content; padding: 8px 2px 10px; font: inherit; font-size: 14px; line-height: 20px; font-weight: 500; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; }
+.dshsb-cleanup-view[aria-pressed="true"] { border-color: var(--dsw-alias-link); color: var(--dsw-alias-label-primary); font-weight: 600; }
 .dshsb-cleanup-view:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
 .dshsb-cleanup-view:disabled { opacity: .5; cursor: default; }
 .dshsb-cleanup-panel[hidden] { display: none; }
@@ -1019,8 +1482,66 @@ const CSS = `
 .dshsb-file-button:disabled, .dshsb-cleanup-view:disabled { cursor: not-allowed; color: var(--dsw-alias-label-secondary); }
 .dshsb-file-button:focus-visible, .dshsb-path-trigger:focus-visible, .dshsb-session-toggle:focus-visible, .dshsb-cleanup-view:focus-visible, .dshsb-cleanup summary:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
 @media (max-width: 520px) { .dshsb-path-actions .dshsb-file-button { flex: 1 1 100%; } .dshsb-file-button { min-height: 44px; } }
-@media (max-width: 520px) { .dshsb-backup-row > .dshsb-itemMain { flex-basis: calc(100% - 60px); } .dshsb-backup-row > .dshsb-itemActions { justify-content: flex-start; } .dshsb-backup-row .dshsb-itemActions > * { flex: 1 1 0; min-height: 44px; } .dshsb-backup-selection .dshsb-itemActions { flex: 1 1 100%; } .dshsb-backup-selection .dshsb-itemActions > * { flex: 1 1 auto; min-height: 44px; } }
-@media (max-width: 360px) { .dshsb-backup-row .dshsb-itemActions > :first-child { flex-basis: 100%; } }
+.dshsb-cleanup { scroll-padding-top: 54px; }
+.dshsb-cleanup-dialog:has(.dshsb-cleanup-views) { height: min(760px, calc(100dvh - 48px)); }
+.dshsb-cleanup:has(.dshsb-cleanup-views) > :last-child { flex: 1 0 auto; }
+.dshsb-record-tools { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.dshsb-search { min-width: 0; flex: 1 1 180px; padding: 8px 12px; font: inherit; font-size: 13px; color: inherit; border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px; background: color-mix(in srgb, var(--dsw-alias-label-primary) 3%, transparent); }
+.dshsb-filter, .dshsb-record-tools .dshsb-files-toggle { display: inline-flex; width: auto; gap: 6px; align-items: center; border: 0; background: transparent; font: inherit; font-size: 12px; color: var(--dsw-alias-label-primary); border-radius: 8px; min-height: 34px; padding: 6px 10px; cursor: pointer; }
+.dshsb-filter[aria-pressed=true], .dshsb-record-tools .dshsb-files-toggle[aria-expanded=true] { background: color-mix(in srgb, var(--dsw-alias-link) 10%, transparent); color: var(--dsw-alias-link); }
+.dshsb-record-tools button:hover:not(:disabled), .dshsb-cleanup-view:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.dshsb-search:focus-visible, .dshsb-filter:focus-visible { outline: 2px solid var(--dsw-alias-link); outline-offset: 1px; }
+.dshsb-cleanup-panel .dshsb-empty { padding: 24px 8px; text-align: center; }
+.dshsb-records { gap: 0; }
+.dshsb-records > .dshsb-item { border: 0; border-radius: 0; border-top: 1px solid var(--dsw-alias-border-l1); padding: 11px 0; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
+.dshsb-records .dshsb-itemTitle { font-size: 14px; font-weight: 550; line-height: 1.5; }
+.dshsb-records .dshsb-itemTitle[data-folded=true], .dshsb-operation-details:not([open]) .dshsb-itemTitle { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.dshsb-records .dshsb-itemMeta { font-size: 12px; line-height: 1.6; opacity: 1; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
+.dshsb-records .dshsb-itemWarn { font-size: 12px; margin: 2px 0; }
+.dshsb-record-meta { display: flex; align-items: center; gap: 0 12px; flex-wrap: wrap; }
+.dshsb-record-meta .dshsb-files-toggle { width: auto; max-width: 100%; min-height: 24px; padding: 0; gap: 0; }
+.dshsb-record-meta .dshsb-files-toggle-side { color: var(--dsw-alias-link); gap: 6px; }
+.dshsb-record-meta .dshsb-files-summary { text-align: start; color: color-mix(in srgb, var(--dsw-alias-link) 78%, var(--dsw-alias-label-primary)); }
+.dshsb-record-meta .dshsb-files-toggle:hover .dshsb-files-summary { text-decoration: underline; }
+.dshsb-record-meta .dshsb-files-toggle-side > [aria-hidden], .dshsb-operation-details summary::after { content: ''; display: inline-block; width: 7px; height: 7px; font-size: 0; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-2px) rotate(45deg); flex: none; margin-inline-end: 3px; }
+.dshsb-record-meta [aria-expanded=true] .dshsb-files-toggle-side > [aria-hidden], .dshsb-operation-details[open] summary::after { transform: translateY(2px) rotate(225deg); }
+.dshsb-backup-row > .dshsb-itemActions .dshsb-danger:not(:hover):not(:disabled) { color: var(--dsw-alias-label-secondary); }
+.dshsb-backup-row > .dshsb-itemActions .dshsb-danger:hover:not(:disabled) { color: var(--dsw-alias-state-error-primary); }
+.dshsb-backup-inline-files { flex: 1 1 100%; min-width: 0; background: color-mix(in srgb, var(--dsw-alias-label-primary) 3%, transparent); border: none; border-radius: 10px; padding: 10px 14px; }
+.dshsb-backup-inline-files .dshsb-backup-location { font-size: 12px; user-select: text; }
+.dshsb-operation-details summary { min-height: 44px; cursor: pointer; display: flex; align-items: center; gap: 14px; list-style: none; }
+.dshsb-operation-details summary::-webkit-details-marker { display: none; }
+.dshsb-operation-details summary > .dshsb-itemMain { flex: 1; }
+.dshsb-operation-details summary::after { color: var(--dsw-alias-label-secondary); margin-inline-end: 8px; }
+.dshsb-operation-details[open] summary { margin-bottom: 8px; }
+.dshsb-operation-details > .dshsb-itemMeta { display: block; }
+.dshsb-operation-details > code { font-size: 12px; }
+.dshsb-outcome { font-size: 12px; font-weight: 500; color: var(--dshsb-soon, #945000); background: color-mix(in srgb, currentColor 9%, transparent); padding: 3px 9px; border-radius: 8px; }
+.dshsb-outcome[data-status=completed] { color: var(--dshsb-done, #14734c); }
+body[data-ds-dark-theme] { --dshsb-done: #78d6af; }
+.dshsb-outcome[data-status=interrupted], .dshsb-outcome[data-status=failed] { color: var(--dsw-alias-state-error-primary); }
+.dshsb-operations .dshsb-records { margin-top: 12px; }
+@media (max-width: 560px) {
+  .dshsb-cleanup > :last-child:has(.dshsb-cleanup-views) { padding-inline: 14px; }
+  .dshsb-cleanup-views { gap: 4px; justify-content: space-between; }
+  .dshsb-cleanup-view { font-size: 13px; }
+  .dshsb-search { flex-basis: 100%; }
+  .dshsb-record-tools { gap: 4px; justify-content: space-between; }
+  .dshsb-backup-row > .dshsb-itemMain { flex-basis: calc(100% - 42px); }
+  .dshsb-trash-entry > .dshsb-itemMain { flex-basis: calc(100% - 44px); }
+  .dshsb-backup-row > .dshsb-itemActions { flex: 1 1 100%; padding-inline-start: 40px; }
+  .dshsb-backup-row > .dshsb-itemActions .dshsb-danger { margin-inline-start: auto; }
+  .dshsb-backup-row .dshsb-itemActions > *, .dshsb-backup-selection .dshsb-itemActions > * { min-height: 38px; }
+  .dshsb-operation-details summary { gap: 8px; }
+  .dshsb-record-tools button { max-width: 100%; height: auto; white-space: normal; }
+  .dshsb-backup-row .dshsb-itemActions { max-width: 100%; }
+  .dshsb-backup-row .dshsb-itemActions > * { white-space: normal; height: auto; max-width: 100%; }
+}
+@media (max-width: 360px) {
+  .dshsb-cleanup-view { font-size: 12px; }
+  .dshsb-backup-row > .dshsb-itemActions { padding-inline-start: 0; gap: 0; }
+}
+@media (pointer: coarse) { .dshsb-records button, .dshsb-record-tools button, .dshsb-record-meta .dshsb-files-toggle { min-height: 44px; } }
 `
 
 /**
@@ -1070,12 +1591,19 @@ function cleanupGroupFingerprint(group) {
   return typeof group?.fingerprint === 'string' && group.fingerprint !== '' ? group.fingerprint : null
 }
 
+function visibleBackups(state) {
+  const query = (state.backupQuery ?? '').trim().toLowerCase()
+  const backups = state.backups ?? []
+  return query ? backups.filter(backup => [backup.title, backup.sessionId].some(value => String(value ?? '').toLowerCase().includes(query))) : backups
+}
+
 function createStore() {
   let state = {
     selecting: false,
     ids: [],
     dialog: null,
     deleteReq: null,
+    trashRetry: null,
     sessionDeleteBusy: false,
     sessionBackupBusy: false,
     removePending: null,
@@ -1085,6 +1613,7 @@ function createStore() {
     error: null,
     backups: null,
     backupView: 'backups',
+    backupQuery: '',
     backupFilesExpanded: false,
     backupsLoading: false,
     backupContents: {},
@@ -1150,13 +1679,19 @@ function createStore() {
     toggleId,
     toggleFromMenu: (id) => { if (!backupManagerBusy(state)) set({ selecting: true, ids: state.ids.includes(id) ? state.ids.filter((value) => value !== id) : [...state.ids, id] }) },
     clearSelection: () => { if (!backupManagerBusy(state)) set({ ids: [] }) },
+    setBackupQuery: (backupQuery) => {
+      if (backupManagerBusy(state) || state.removePending !== null || state.backupRemovalPending !== null) return
+      // Changing a filter never leaves hidden targets in a destructive selection.
+      const matches = new Set(visibleBackups({ ...state, backupQuery }).map(backup => backup.path))
+      set({ backupQuery, backupSelection: state.backupSelection.filter(path => matches.has(path)) })
+    },
     toggleBackup: (path) => {
-      if (backupManagerBusy(state) || state.backupRemovalPending !== null || !(state.backups ?? []).some(backup => backup.path === path)) return
+      if (backupManagerBusy(state) || state.backupRemovalPending !== null || !visibleBackups(state).some(backup => backup.path === path)) return
       set({ backupSelection: state.backupSelection.includes(path) ? state.backupSelection.filter(value => value !== path) : [...state.backupSelection, path] })
     },
     toggleAllBackups: () => {
       if (backupManagerBusy(state) || state.backupRemovalPending !== null) return
-      const paths = (state.backups ?? []).map(backup => backup.path)
+      const paths = visibleBackups(state).map(backup => backup.path)
       set({ backupSelection: paths.every(path => state.backupSelection.includes(path)) ? [] : paths })
     },
     clearBackupSelection: () => {
@@ -1198,7 +1733,7 @@ function createStore() {
       if (backupManagerBusy(state)) return
       set({
         dialog,
-        ...(dialog === 'backups' ? { backupView: 'backups', backupFilesExpanded: false, backupStatus: null, backupError: null, backupSelection: [], backupBatchResult: null, operationFailureId: null, operationWarning: null, operationWarnings: [],
+        ...(dialog === 'backups' ? { backupView: 'backups', backupQuery: '', backupFilesExpanded: false, backupStatus: null, backupError: null, backupSelection: [], backupBatchResult: null, operationFailureId: null, operationWarning: null, operationWarnings: [],
           backupHealthScan: null, backupHealthRevision: state.backupHealthRevision + 1 } : {}),
         removePending: null,
         backupRemovalPending: null,
@@ -1208,7 +1743,7 @@ function createStore() {
       })
     },
     setBackupView: (view) => {
-      if (state.dialog !== 'backups' || backupManagerBusy(state) || !['backups', 'operations'].includes(view) || state.backupView === view) return
+      if (state.dialog !== 'backups' || backupManagerBusy(state) || !['backups', 'operations', 'trash'].includes(view) || state.backupView === view) return
       set({ backupView: view, removePending: null, backupRemovalPending: null, removeScope: 'session',
         cleanupDialogRevision: state.cleanupDialogRevision + 1, cleanupRemovalPlan: null, cleanupRemovalError: null })
     },
@@ -1244,8 +1779,12 @@ function createStore() {
       set({ removeScope: deletionScope })
     },
     setStatus: (status) => set({ status }),
+    dismissStatus: (status, warnings) => {
+      if (state.status !== status || state.operationWarnings !== warnings) return
+      set({ status: null, operationWarning: null, operationWarnings: [] })
+    },
     fail: (error) => set({ error, status: error }),
-    dismissError: () => set({ error: null }),
+    dismissError: () => set({ error: null, trashRetry: null, ...(state.status === state.error && { status: null }) }),
   }
 }
 
@@ -1531,6 +2070,78 @@ function createActions() {
     finally { finishSessionDeletion() }
   }
 
+  const loadTrashGroup = sessionIds => call('trash-group', { sessionIds })
+  const loadTrashFiles = sessionIds => call('trash-files', { sessionIds })
+  const revealTrashFile = (sessionIds, path, target) => call('trash-file-reveal', { sessionIds, path, target })
+  const moveSessionsToTrash = async (sessionIds, { attachments = false, generated = false, stopActivity = false, versions, keepChangedVersion, generatedIds, reviewVersion, missingReview, confirmation, group } = {}) => {
+    if (sessionIds.length === 0 || backupManagerBusy(store.getSnapshot())) return null
+    const deletionScope = attachments ? generated ? 'all' : 'attachments' : generated ? 'generated' : 'session'
+    store.set({ sessionDeleteBusy: true, operationFailureId: null, operationWarning: null, operationWarnings: [] })
+    deletionProgress(0, sessionIds.length)
+    try {
+      const preview = confirmation ?? await call('trash-delete-preview', { sessionIds, deletionScope,
+        ...(group?.version && { groupVersion: group.version }),
+        ...(group?.supportsSharedReview === true && deletionScope !== 'session' && { reviewShared: true }),
+        ...(generatedIds && generated ? { generatedIds, reviewVersion } : {}),
+        ...(missingReview && { acknowledgedMissingVersion: missingReview.version }),
+        ...(keepChangedVersion && !generated ? { keepChangedVersion } : {}),
+        ...(versions && deletionScope !== 'session' ? { versions } : {}), ...(stopActivity === true ? { stopActivity: true } : {}) })
+      if (typeof preview?.token !== 'string' || !preview.token) throw new Error('The Host did not provide a session trash confirmation')
+      const members = group?.sessionIds ?? [...sessionIds].sort()
+      if (preview.groupVersion !== group?.version || ((group?.version || preview.sessionIds)
+        && JSON.stringify(preview.sessionIds) !== JSON.stringify(members))) {
+        throw Object.assign(new Error('Session group changed'), { code: 'session-backup/trash-list-changed' })
+      }
+      // An older Host ignores unknown fields and would move the entire category.
+      if (generatedIds && (JSON.stringify(preview.generatedIds) !== JSON.stringify(generatedIds)
+          || !Array.isArray(preview.confirmChanges))) throw Object.assign(new Error('Host cannot confirm the selected files'), { routeMissing: true })
+      if (missingReview || preview.confirmMissing) {
+        const expected = missingReview?.files.filter(row => row.history === 'unavailable')
+        if (!expected?.length || preview.missingVersion !== missingReview.version || !Array.isArray(preview.confirmChanges)
+            || !Array.isArray(preview.confirmMissing) || preview.confirmMissing.length !== expected.length
+            || expected.some(({ sessionId, path, reason, category, name, bytes }, i) => {
+              const row = preview.confirmMissing[i]
+              return !row || row.path !== path || row.sessionId !== sessionId || row.reason !== reason
+                || row.category !== category || (category === 'attachments' && (row.name !== name || row.bytes !== bytes))
+            })) throw Object.assign(new Error('Missing file review changed'), { code: 'session-backup/trash-list-changed' })
+      }
+      const shared = preview.confirmShared
+      if (shared !== undefined && (!shared || !/^[a-f0-9]{64}$/.test(shared.version) || !Array.isArray(preview.confirmChanges)
+        || !Array.isArray(shared.conflicts) || !shared.conflicts.length || shared.conflicts.length !== shared.conflictCount
+        || shared.conflicts.some(row => !row || typeof row.path !== 'string' || !row.path
+          || typeof row.sessionId !== 'string' || !row.sessionId || members.includes(row.sessionId)
+          || !(row.category === 'attachments' ? attachments : row.category === 'generated' && generated)))) {
+        throw Object.assign(new Error('Shared file review changed'), { code: 'session-backup/trash-list-changed' })
+      }
+      if (!confirmation && (shared || missingReview || preview.confirmChanges?.length)) return { confirmation: preview }
+      const result = await call('trash-delete', { token: preview.token,
+        ...(group?.version && { confirmedGroupVersion: group.version }),
+        ...(confirmation?.confirmShared && { confirmedSharedVersion: confirmation.confirmShared.version }),
+        ...(confirmation && { confirmedChangedIds: confirmation.confirmChanges.map(row => row.id) }),
+        ...(missingReview && { confirmedMissingVersion: preview.missingVersion }) })
+      if (result?.deleted !== true) throw new Error('The Host did not confirm the move to session trash')
+      store.set({ cleanupFileRevision: store.getSnapshot().cleanupFileRevision + 1 })
+      store.removeIds(members)
+      refreshList()
+      for (const id of members) leaveIfCurrent(id)
+      return result
+    } finally { finishSessionDeletion() }
+  }
+  const loadSessionTrash = () => call('trash-list')
+  const restoreSessionTrash = async id => {
+    const result = await call('trash-restore', { id })
+    if (result?.restored !== true) throw new Error('The Host did not confirm restoration')
+    store.set({ cleanupFileRevision: store.getSnapshot().cleanupFileRevision + 1 })
+    refreshList()
+    return result
+  }
+  const revealInterrupted = (id, interruptedVersion) => call('trash-interrupted-reveal', { id, interruptedVersion })
+  const purgeSessionTrash = async (id, interruptedVersion) => {
+    const result = await call('trash-purge', { id, confirmed: true, ...(interruptedVersion && { interruptedVersion }) })
+    if (result?.purged !== true) throw new Error('The Host did not confirm permanent removal')
+    return result
+  }
+
   const backupWarningDetails = (backup, sessionId) => (Array.isArray(backup?.warnings) ? backup.warnings : [])
     .map(warning => String(warning ?? '').trim()).filter(Boolean)
     .map(message => ({ key: 'status.backupWarning', params: { message: sessionId ? `${sessionId}: ${message}` : message } }))
@@ -1560,22 +2171,30 @@ function createActions() {
     store.set({ sessionBackupBusy: true, error: null, operationWarning: null, operationWarnings: [] })
     backupProgress(0, sessionIds.length)
     const details = []
+    const counts = { created: 0, updated: 0, reused: 0 }
+    let done = 0
     try {
-      let created = 0
-      let done = 0
       for (const sessionId of sessionIds) {
         const { backup } = await mutate('create', { sessionId })
-        if (backup?.reused !== true) created += 1
+        if (backup?.reused === true) counts.reused++
+        else if (backup?.updated === true) counts.updated++
+        else counts.created++
         details.push(...backupWarningDetails(backup, sessionId))
         backupProgress(++done, sessionIds.length)
       }
+      const breakdown = counts.updated > 0 || (counts.created > 0 && counts.reused > 0)
       publishBackupStatus({
-        key: created === 0 ? 'status.backupManyReused' : 'status.backupCreated',
-        params: { count: sessionIds.length },
+        key: breakdown ? 'status.backupBreakdown' : counts.created === 0 ? 'status.backupManyReused' : 'status.backupCreated',
+        params: breakdown ? counts : { count: sessionIds.length },
         ...(details.length > 0 ? { details } : {}),
       })
     } catch (error) {
-      publishBackupError({ key: 'error.requestFailed', params: { message: messageOf(error) }, ...(details.length > 0 ? { details } : {}) })
+      const message = messageOf(error)
+      publishBackupError({
+        key: sessionIds.length > 1 ? 'status.backupStopped' : 'error.requestFailed',
+        params: sessionIds.length > 1 ? { done, total: sessionIds.length, message } : { message },
+        ...(details.length > 0 ? { details } : {}),
+      })
     } finally { finishSessionBackup() }
   }
 
@@ -1682,7 +2301,8 @@ function createActions() {
       const unknownPaths = new Set(snapshot.backupBatchResult?.kind === 'remove'
         ? (snapshot.backupBatchResult.items ?? []).filter(item => item.outcomeUnknown === true).map(item => item.path) : [])
       const unconfirmed = (snapshot.backups ?? []).filter(backup => unknownPaths.has(backup.path) && !byPath.has(backup.path))
-      const unconfirmedPaths = new Set(unconfirmed.map(backup => backup.path))
+      const nextBackups = [...backups, ...unconfirmed]
+      const visiblePaths = new Set(visibleBackups({ ...snapshot, backups: nextBackups }).map(backup => backup.path))
       const invalidated = new Set((snapshot.backups ?? []).filter(backup => !sameBackupVersion(backup, byPath.get(backup.path))).map(backup => backup.path))
       for (const path of backupContentsRevision.keys()) if (!byPath.has(path)) invalidated.add(path)
       for (const path of invalidated) {
@@ -1690,13 +2310,13 @@ function createActions() {
         backupContentsRequests.delete(path)
       }
       const confirmationChanged = (Array.isArray(snapshot.backupRemovalPending)
-        && snapshot.backupRemovalPending.some(backup => !sameBackupVersion(backup, byPath.get(backup?.path))))
-        || (snapshot.removePending !== null && invalidated.has(snapshot.removePending))
+        && snapshot.backupRemovalPending.some(backup => !visiblePaths.has(backup.path) || !sameBackupVersion(backup, byPath.get(backup?.path))))
+        || (snapshot.removePending !== null && (!visiblePaths.has(snapshot.removePending) || invalidated.has(snapshot.removePending)))
       const currentEntries = entries => Object.fromEntries(Object.entries(entries ?? {}).filter(([path]) => byPath.has(path) && !invalidated.has(path)))
       store.set({
-        backups: [...backups, ...unconfirmed],
+        backups: nextBackups,
         backupsLoading: false,
-        backupSelection: snapshot.backupSelection.filter(path => byPath.has(path) || unconfirmedPaths.has(path)),
+        backupSelection: snapshot.backupSelection.filter(path => visiblePaths.has(path)),
         ...(confirmationChanged ? { removePending: null, backupRemovalPending: null, removeScope: 'session',
           backupStatus: { key: 'dialog.backups.selectionChanged' }, backupError: null } : {}),
         backupContents: currentEntries(snapshot.backupContents),
@@ -2075,7 +2695,7 @@ function createActions() {
   }
   const selectedBackupSnapshot = () => {
     const snapshot = store.getSnapshot()
-    const byPath = new Map((snapshot.backups ?? []).map(backup => [backup.path, backup]))
+    const byPath = new Map(visibleBackups(snapshot).map(backup => [backup.path, backup]))
     return snapshot.backupSelection.map(path => byPath.get(path)).filter(backup => backup && typeof backup.path === 'string')
   }
   const prepareBackupRemoval = async () => {
@@ -2114,7 +2734,7 @@ function createActions() {
     const initial = store.getSnapshot()
     const pending = Array.isArray(initial.backupRemovalPending) ? [...initial.backupRemovalPending] : []
     if (backupManagerBusy(initial) || initial.dialog !== 'backups' || initial.backupView !== 'backups' || pending.length === 0) return null
-    const currentByPath = new Map((initial.backups ?? []).map(backup => [backup.path, backup]))
+    const currentByPath = new Map(visibleBackups(initial).map(backup => [backup.path, backup]))
     if (pending.some(backup => !sameBackupVersion(backup, currentByPath.get(backup?.path)))) {
       store.set({ backupRemovalPending: null, removeScope: 'session', backupStatus: { key: 'dialog.backups.selectionChanged' }, backupError: null })
       return null
@@ -2295,7 +2915,7 @@ function createActions() {
   const backupFileAction = (reference, action) => call('backup-file-action', {
     path: reference.path, itemId: reference.itemId, itemToken: reference.itemToken, action,
   })
-  return { deleteOne, backupOne, backupMany, deleteMany, refreshBackups, loadBackupContents, restoreOne, removeOne, prepareBackupRemoval, removeSelectedBackups, refreshOperations, loadMoreOperations, checkOperation, retryOperation, verifyBackup, scanBackupLibrary, previewCleanupRemoval, confirmCleanupRemoval, cancelCleanupRemoval, loadCleanupInventory, loadCleanupFiles, cleanupFileAction, backupFileAction }
+  return { deleteOne, backupOne, backupMany, deleteMany, moveSessionsToTrash, loadTrashGroup, loadTrashFiles, revealTrashFile, loadSessionTrash, restoreSessionTrash, purgeSessionTrash, revealInterrupted, refreshBackups, loadBackupContents, restoreOne, removeOne, prepareBackupRemoval, removeSelectedBackups, refreshOperations, loadMoreOperations, checkOperation, retryOperation, verifyBackup, scanBackupLibrary, previewCleanupRemoval, confirmCleanupRemoval, cancelCleanupRemoval, loadCleanupInventory, loadCleanupFiles, cleanupFileAction, backupFileAction }
 }
 
 // ---------------------------------------------------------------------------
@@ -2325,26 +2945,56 @@ function formatWhen(iso) {
 // Components
 // ---------------------------------------------------------------------------
 
-/** `sidebar.session.row.leading`: a checkbox on rows that show no status dots. */
-function RowSelectCheckbox({ sessionId, t }) {
+// The host replaces the leading slot with status dots and omits it on
+// archived rows. The action slot mounts on every saved row, even off hover.
+function RowSelectCheckbox({ sessionId, displayTitle, t }) {
   const state = useStore()
   if (!state.selecting) return null
-  return createElement(
-    'div',
-    {
-      className: 'dshsb-row',
-      // The row's own onClick opens the session; selecting must not navigate.
-      onClick: (event) => event.stopPropagation(),
-    },
-    createElement(Checkbox, {
-      checked: state.ids.includes(sessionId),
-      disabled: backupManagerBusy(state),
-      onChange: () => store.toggleId(sessionId),
-      label: t('row.toggle'),
-      title: t('row.toggle'),
-      className: 'dshsb-rowCheckbox',
-    }),
-  )
+  return createElement(SessionSelection, {
+    key: sessionId, sessionId, title: displayTitle, label: t('row.toggle'),
+    checked: state.ids.includes(sessionId), disabled: backupManagerBusy(state) || !!state.dialog || !!state.error,
+  })
+}
+
+function SessionSelection({ sessionId, title, label, checked, disabled }) {
+  const anchor = useRef(null)
+  const [row, setRow] = useState(null)
+  useLayoutEffect(() => {
+    const host = anchor.current?.closest('[role="treeitem"][data-row-key]')
+    if (!host || host.dataset.rowKey !== 'session:' + sessionId) return
+    setRow(host)
+    // Intercept before the host's open/rename handlers, leaving the checkbox,
+    // menu, other slot actions and modified clicks to their own handlers.
+    const select = event => {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+      if (event.type === 'keydown') {
+        if (event.target !== host || (event.key !== 'Enter' && event.key !== ' ')) return
+      } else {
+        if (event.button !== 0 || event.target.closest('[role="treeitem"]') !== host) return
+        const action = event.target.closest('label,input,button,a,select,textarea,[role="button"],[contenteditable],[data-slot]')
+        if (action && host.contains(action)) return
+      }
+      const current = store.getSnapshot()
+      if (!current.selecting) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (event.type === 'dblclick' || event.repeat || event.detail > 1) return
+      if (!current.dialog && !current.error && !backupManagerBusy(current)) store.toggleId(sessionId)
+    }
+    const events = ['click', 'dblclick', 'keydown']
+    for (const type of events) host.addEventListener(type, select, true)
+    return () => {
+      for (const type of events) host.removeEventListener(type, select, true)
+    }
+  }, [sessionId])
+  // Render outside the hover-only action strip without replacing status icons.
+  return createElement(Fragment, null, createElement('span', { hidden: true, ref: anchor }),
+    row && createPortal(createElement('label', {
+      className: 'dshsb-row', title: label, onClick: event => event.stopPropagation(),
+    }, createElement('input', {
+      type: 'checkbox', className: 'dshsb-rowCheckbox', 'aria-label': title ? label + ' ' + title : label,
+      checked, disabled, onChange: () => store.toggleId(sessionId),
+    })), row))
 }
 
 /** `sidebar.workspaces.session.menu.item`: select toggle + immediate backup. */
@@ -2375,10 +3025,6 @@ function SessionMenuItems({ sessionId, t, actions }) {
 /** `sidebar.footer.action`: the select-mode switch and the batch action bar. */
 function FooterActions({ wide, t, actions }) {
   const state = useStore()
-  const statusDetails = Array.isArray(state.status?.details)
-    ? state.status.details
-    : state.status?.details == null ? [] : [state.status.details]
-  const announce = state.dialog !== 'backups'
   const deleting = backupManagerBusy(state)
   const count = state.ids.length
   const children = []
@@ -2459,21 +3105,34 @@ function FooterActions({ wide, t, actions }) {
     'div',
     { className: 'dshsb-footer', 'data-wide': wide === true ? 'true' : undefined },
     createElement('div', { className: 'dshsb-bar' }, ...children),
-    createElement(
-      'p',
-      { className: 'dshsb-status', role: announce ? 'status' : undefined, 'aria-live': announce ? undefined : 'off' },
-      state.status === null ? '' : t(state.status.key, state.status.params ?? {}),
-    ),
-    ...statusDetails.map((detail, index) => createElement('p', {
-      key: `status-detail-${index}`,
-      className: ['status.attachmentsFailed', 'status.artifactsFailed', 'status.previewsFailed', 'status.backupCleanupWarning'].includes(detail?.key) ? 'dshsb-error' : 'dshsb-status',
-      role: announce && ['status.attachmentsFailed', 'status.artifactsFailed', 'status.previewsFailed', 'status.backupCleanupWarning'].includes(detail?.key) ? 'alert' : undefined,
-      'aria-live': announce ? undefined : 'off',
-    }, typeof detail === 'string' ? detail : t(detail.key, detail.params ?? {})),
-    ),
-    ...(state.dialog !== 'backups' ? operationWarningsOf(state).map(warning => createElement('p', {
-      key: `recording-${warning.id}`, className: 'dshsb-status', role: 'status',
-    }, t('operations.recordingWarning', warning))) : []),
+  )
+}
+
+/** App-wide operation feedback. The session list and title never host it. */
+function OperationNotice({ t }) {
+  const state = useStore()
+  const { status, operationWarnings } = state
+  const warnings = operationWarningsOf(state)
+  const visible = state.dialog === null && state.error === null && (status || warnings.length)
+  const details = Array.isArray(status?.details) ? status.details : status?.details == null ? [] : [status.details]
+  const progress = ['status.backingUpSessions', 'status.deletingSessions'].includes(status?.key)
+  const dismiss = () => store.dismissStatus(status, operationWarnings)
+  useEffect(() => {
+    if (!visible || progress || details.length || warnings.length) return
+    const timer = setTimeout(dismiss, 6000)
+    return () => clearTimeout(timer)
+  }, [visible, progress, status, operationWarnings, details.length, warnings.length])
+  if (!visible) return null
+  return createElement('div', { className: 'dshsb-notice' },
+    createElement('div', { role: 'status', 'aria-atomic': true },
+      status ? createElement('p', null, t(status.key, status.params ?? {})) : null,
+      ...details.map((detail, index) => {
+        const warning = ['status.attachmentsFailed', 'status.artifactsFailed', 'status.previewsFailed', 'status.backupCleanupWarning'].includes(detail?.key)
+        return createElement('p', { key: 'detail-' + index, className: warning ? 'dshsb-error' : undefined },
+          typeof detail === 'string' ? detail : t(detail.key, detail.params ?? {}))
+      }),
+      ...warnings.map(warning => createElement('p', { key: warning.id }, t('operations.recordingWarning', warning)))),
+    progress ? null : createElement(Button, { size: 'sm', variant: 'outline', onClick: dismiss, children: t('dialog.close') }),
   )
 }
 
@@ -2548,42 +3207,540 @@ function DeleteScopeOptions({ value, onChange, t, disabled = false, name = 'dele
   )
 }
 
-/** The batch-delete confirmation. */
+/** A comparison reads live sources only on demand. A response belongs to one dialog and selection. */
+function useTrashComparison(open, ids, actions) {
+  const key = open && ids.length && ids.every(Boolean) ? JSON.stringify(ids) : null
+  const [expandedKey, setExpandedKey] = useState(null)
+  const expanded = key !== null && expandedKey === key
+  const [inventory, setInventory] = useState(null)
+  const [revision, setRevision] = useState(0)
+  const [membership, setMembership] = useState(null)
+  // Shared files need review even when the file comparison was never opened.
+  const [reviewState, setReviewState] = useState(null)
+  const groupState = membership?.key === key && membership.revision === revision ? membership : null
+  useEffect(() => {
+    setMembership(null)
+    if (!key) return
+    let active = true
+    const roots = JSON.parse(key)
+    void actions.loadTrashGroup(roots).then(group => {
+      if (!Array.isArray(group?.children) || !Array.isArray(group.sessionIds)
+        || (group.children.length ? !/^[a-f0-9]{64}$/.test(group.version) : group.version !== undefined)) throw new Error('Invalid session group')
+      const seen = new Set(roots)
+      const descendants = new Set()
+      for (const child of group.children) {
+        if (!child || !seen.has(child.parentSessionId) || !['subagent', 'side'].includes(child.origin)
+          || typeof child.sessionId !== 'string' || !child.sessionId || child.sessionId === child.parentSessionId
+          || descendants.has(child.sessionId)) throw new Error('Invalid child session')
+        descendants.add(child.sessionId)
+        seen.add(child.sessionId)
+      }
+      if (JSON.stringify([...seen].sort()) !== JSON.stringify(group.sessionIds)) throw new Error('Invalid session membership')
+      if (active) setMembership({ key, revision, group })
+    }).catch(error => {
+      if (active) setMembership({ key, revision, error })
+    })
+    return () => { active = false }
+  }, [key, revision])
+  const showIncomplete = (reason, fromFileList = false) => {
+    const error = reason?.cause ?? reason
+    if (error?.code !== 'session-backup/trash-coverage') return false
+    if ((error.details?.reviewChanges || error.details?.reloadInventory) && !fromFileList) {
+      setInventory(null)
+      setExpandedKey(key)
+      setRevision(n => n + 1)
+      return true
+    }
+    const rows = error.details?.files
+    const issues = Array.isArray(rows) && rows.length ? rows : [{}]
+    setInventory({ key, issues, count: error.details?.count ?? issues.length })
+    setExpandedKey(key)
+    return true
+  }
+  useEffect(() => { setExpandedKey(null); setInventory(null); setReviewState(null) }, [key])
+  useEffect(() => {
+    if (!key || !expanded || (inventory?.key === key && (inventory.files || inventory.issues))) return
+    let active = true
+    setInventory(null)
+    void actions.loadTrashFiles(JSON.parse(key)).then(value => {
+      if (!Array.isArray(value?.files) || (value.issues !== undefined && !Array.isArray(value.issues))
+        || !['attachments', 'generated'].every(k => typeof value.versions?.[k] === 'string' && value.versions[k])
+        || !value.files.every(file => ['attachments', 'generated'].includes(file?.category) && typeof file.name === 'string'
+          && Array.isArray(file.paths) && file.paths.length && file.paths.every(path => typeof path === 'string'))) {
+        throw new Error('Invalid session file list')
+      }
+      const members = value.sessionIds ?? ids
+      if (!Array.isArray(members) || !ids.every(id => members.includes(id))) throw new Error('Invalid file list membership')
+      const review = value.lossReview ?? value.review
+      if (review && (!/^[a-f0-9]{64}$/.test(review.version) || !value.issues?.length
+          || !Array.isArray(review.files) || review.files.length !== value.issues.length
+          || Boolean(value.lossReview) !== review.files.some(row => row?.history === 'unavailable')
+          || value.issues.some((issue, i) => {
+            const row = review.files[i]
+            if (!row || typeof row.path !== 'string' || issue.path !== row.path || issue.sessionId !== row.sessionId) return true
+            if (issue.category === 'attachments' || row.category === 'attachments') {
+              return issue.category !== 'attachments' || row.category !== 'attachments' || row.history !== 'unavailable'
+                || issue.code !== 'unavailable' || row.reason !== 'missing-upload' || row.selectId !== undefined
+                || !members.includes(row.sessionId) || row.name !== issue.name || (row.name !== undefined && typeof row.name !== 'string')
+                || !Number.isSafeInteger(row.bytes) || row.bytes < 0
+            }
+            if (row.history === 'unavailable') return issue.code !== 'unavailable' || row.selectId !== undefined
+              || !['edit-sequence', 'no-verified-copy'].includes(row.reason) || !members.includes(row.sessionId)
+            return !Number.isSafeInteger(row.bytes) || row.bytes < 0
+              || (row.history === undefined ? issue.code !== 'content' : !['missing', 'outside'].includes(row.history) || issue.code !== row.history)
+          }))) throw new Error('Invalid changed file review')
+      if (active) setInventory({ ...value, review, key, accepted: false })
+    }).catch(error => {
+      if (!active || showIncomplete(error, true)) return
+      const errorKey = error?.routeMissing ? 'trash.hostOutdated'
+        : error?.code === 'session/not-found' ? 'trash.sessionGone' : trashFilesystemMessage(error) ?? 'trash.filesError'
+      setInventory({ key, error: { key: errorKey, message: messageOf(error) } })
+    })
+    return () => { active = false }
+  }, [key, expanded, revision])
+  const data = inventory?.key === key ? inventory : null
+  const group = groupState?.group
+  const mismatch = group && data?.files && (group.version !== data.groupVersion || (group.version && JSON.stringify(group.sessionIds) !== JSON.stringify(data.sessionIds)))
+  return { expanded, data, pending: expanded && !data, showIncomplete,
+    group, groupPending: open && !groupState, groupError: groupState?.error, groupMismatch: mismatch,
+    reloadGroup: () => { setInventory(null); setRevision(n => n + 1) },
+    reveal: (path, target) => actions.revealTrashFile(ids, path, target),
+    confirmation: reviewState?.key === key && reviewState.revision === revision ? reviewState.value : null,
+    setConfirmation: value => setReviewState(value ? { key, revision, value } : null),
+    keepChangedVersion: data?.accepted ? data.review?.version : undefined,
+    accept: accepted => setInventory(current => current === data ? { ...current, accepted } : current),
+    toggle: () => setExpandedKey(expanded ? null : key),
+    refresh: () => { setInventory(null); setExpandedKey(key); setRevision(n => n + 1) } }
+}
+
+function trashIcon(kind) {
+  const paths = {
+    records: 'M5 4h14q2 0 2 2v10q0 2-2 2H10l-6 3v-3q-1 0-1-2V6q0-2 2-2zM8 9h8m-8 4h5',
+    attachments: 'M21 11 12 20A6 6 0 0 1 3.5 11.5l9-9a4 4 0 0 1 5.7 5.7l-9 9a2 2 0 0 1-2.8-2.8l8.3-8.3',
+    generated: 'M10 4l2.2 6L18 12l-5.8 2L10 20l-2.2-6L2 12l5.8-2zM19 2v6m-3-3h6M19 16v5m-2.5-2.5h5',
+  }
+  return createElement('span', { className: 'dshsb-trash-icon', 'data-kind': kind, 'aria-hidden': true },
+    createElement('svg', { width: 19, height: 19, viewBox: '0 0 24 24', stroke: 'currentColor', fill: 'none', strokeWidth: 1.7,
+      strokeLinecap: 'round', strokeLinejoin: 'round' }, createElement('path', { d: paths[kind] })))
+}
+
+function trashImageLabel(path, t) {
+  const parts = path?.split('/') ?? []
+  const hash = parts.at(-1)
+  if (parts.at(-3) !== 'objects' || !/^[a-f0-9]{64}$/.test(hash) || parts.at(-2) !== hash.slice(0, 2)) return null
+  return t('trash.uploadImage', { id: hash.slice(0, 8) + '…' + hash.slice(-6) })
+}
+
+function TrashPathActions({ path, desktop, target, reveal, t, children, blockedTarget, compact = false }) {
+  const pending = useRef(false)
+  const [busy, setBusy] = useState(false)
+  const [feedback, setFeedback] = useState(null)
+  const canReveal = Boolean(target && desktop?.available === true && reveal)
+  const finder = desktop?.fileManager === 'finder'
+  const act = async copy => {
+    if (pending.current || (!copy && !canReveal)) return
+    pending.current = true
+    setBusy(true)
+    setFeedback(null)
+    try {
+      if (copy) {
+        await globalThis.navigator.clipboard.writeText(path)
+        setFeedback({ key: 'cleanup.copied' })
+      } else {
+        const result = await reveal(path, target)
+        if (result?.opened !== true) throw new Error(t('cleanup.openUnavailable'))
+        setFeedback({ key: target === 'upload-folder' ? 'trash.openedUploadFolder' : target === 'parent' ? 'trash.openedParent' : 'cleanup.revealed' })
+      }
+    } catch (error) {
+      setFeedback(copy ? { key: 'cleanup.copyFailed', error: true }
+        : { key: 'cleanup.openError', error: true, params: { message: trashFailureMessage(error, t) } })
+    } finally { pending.current = false; setBusy(false) }
+  }
+  return createElement('div', { className: 'dshsb-trash-path', 'aria-busy': busy },
+    children || path.startsWith('/') ? createElement('div', { className: 'dshsb-trash-path-actions' },
+      children,
+      path.startsWith('/') ? createElement(Fragment, null,
+        canReveal || (desktop?.available && blockedTarget) ? createElement('button', {
+          type: 'button', className: 'dshsb-file-button', disabled: busy || !canReveal,
+          title: canReveal ? undefined : t('trash.unsafeReveal'), onClick: () => act(false),
+        }, t(target === 'upload-folder' ? finder ? 'trash.uploadFolderFinder' : 'trash.uploadFolder'
+          : (target ?? blockedTarget) === 'parent' ? finder ? 'trash.openParentFinder' : 'trash.openParentFolder' : finder ? 'cleanup.openFinder' : 'cleanup.openReveal')) : null,
+        createElement('button', { type: 'button', className: 'dshsb-file-button', disabled: busy, onClick: () => act(true) }, t('cleanup.openCopy'))) : null) : null,
+    compact ? createElement('details', null, createElement('summary', null, t('trash.logPath')),
+      createElement('code', { className: 'dshsb-impact-path', dir: 'auto' }, path))
+      : createElement('code', { className: 'dshsb-impact-path', dir: 'auto' }, path),
+    feedback ? createElement('p', { role: feedback.error ? 'alert' : 'status',
+      className: feedback.error ? 'dshsb-error' : 'dshsb-files-note' }, t(feedback.key, feedback.params)) : null)
+}
+
+function trashChoices(data, selection) {
+  const rows = (data?.files ?? []).filter(row => row.category === 'generated')
+  const changed = new Map((data?.review?.files ?? []).filter(row => !row.history).map(row => [row.path, row]))
+  const all = [...rows, ...changed.values()]
+  const available = all.length > 0 && all.every(row => /^[a-f0-9]{64}$/.test(row.selectId))
+  const ids = available ? all.map(row => row.selectId) : []
+  const selected = new Set(selection.generated ? selection.generatedIds ?? ids : [])
+  const availableIds = new Set(ids)
+  const stale = !!selection.generatedIds && (!available || selection.generatedIds.some(id => !availableIds.has(id)))
+  const movingChanged = [...changed.values()].filter(row => selected.has(row.selectId))
+  const toggle = (row, checked) => {
+    const next = new Set(selected)
+    if (checked) {
+      next.add(row.selectId)
+      if (row.directory) {
+        for (const item of all) if ((item.path ?? item.paths[0]).startsWith(row.paths[0] + '/')) next.add(item.selectId)
+      }
+    } else {
+      next.delete(row.selectId)
+      // A directory cannot be moved over a file the user wants to keep.
+      const path = row.path ?? row.paths[0]
+      for (const dir of rows) if (dir.directory && path.startsWith(dir.paths[0] + '/')) next.delete(dir.selectId)
+    }
+    return choose(ids.filter(id => next.has(id)))
+  }
+  const choose = list => ({ ...selection, generated: !!list.length, generatedIds: list.length ? list : undefined })
+  return { available, ids, selected, stale, movingChanged, changed, toggle, choose }
+}
+
+function trashSubmission(comparison, selection) {
+  const { data, confirmation, keepChangedVersion } = comparison
+  const { selected, available } = trashChoices(data, selection)
+  return { ...selection, group: comparison.group, versions: data?.versions, confirmation, keepChangedVersion, missingReview: data?.lossReview,
+    ...(available && selection.generated && { generatedIds: [...selected], reviewVersion: data.review?.version }) }
+}
+
+function TrashCompareColumns({ files, selection, t, incomplete, desktop, reveal, choices, change }) {
+  const [limit, setLimit] = useState(30)
+  return createElement('div', { className: 'dshsb-trash-columns' }, ...[true, false].map(moving => {
+    const modified = choices?.available ? [...choices.changed.values()].filter(row => choices.selected.has(row.selectId) === moving) : []
+    const rows = files.filter(file => (file.category === 'generated' && choices?.available
+      ? choices.selected.has(file.selectId) : Boolean(selection[file.category])) === moving)
+    return createElement('section', { key: String(moving), className: 'dshsb-trash-side' },
+      createElement('h4', null, t(moving ? 'trash.moving' : 'trash.keeping')),
+      moving ? createElement('p', null, t('trash.records')) : null,
+      modified.length ? createElement('p', null, t('trash.modified', { count: modified.length }), ' · ',
+        modified.slice(0, 3).map(row => row.path.split('/').pop()).join(', '), modified.length > 3 ? ' …' : '') : null,
+      !modified.length && rows.length === 0 ? createElement('p', null, t(incomplete ? 'trash.noVerified' : 'trash.noFiles')) : null,
+      ...['attachments', 'generated'].map(category => {
+        const items = rows.filter(row => row.category === category)
+        if (!items.length) return null
+        return createElement('div', { key: category },
+          createElement('p', null, t('trash.' + category) + ' · ' + items.length),
+          ...items.slice(0, limit).map(item => createElement('div', { key: item.paths[0], className: 'dshsb-trash-file' },
+            category === 'generated' && choices?.available ? createElement('input', { type: 'checkbox', checked: moving,
+              'aria-label': t('trash.pick', { name: item.name }), onChange: event => change(choices.toggle(item, event.currentTarget.checked)) }) : null,
+            createElement('details', null,
+            createElement('summary', null, createElement('span', null, item.directory ? t('trash.directory') : formatBytes(item.bytes)),
+              category === 'attachments' ? trashImageLabel(item.paths[0], t) ?? item.name : item.name),
+            ...item.paths.map(path => createElement(TrashPathActions, { key: path, path, desktop, target: 'item', reveal, t }))))),
+          items.length > limit ? createElement(Button, { size: 'sm', onClick: () => setLimit(n => n + 30), children: t('trash.more') }) : null)
+      }))
+  }))
+}
+
+function trashReviewBlocked(comparison, selection) {
+  const { pending, data, keepChangedVersion } = comparison
+  const choices = trashChoices(data, selection)
+  return !!(comparison.groupPending || comparison.groupError || comparison.groupMismatch) || pending || choices.stale || Boolean((data?.issues?.length && (!data.review || (!keepChangedVersion && (data.lossReview || !choices.movingChanged.length))
+    || (selection.generated && !choices.available))) || (data?.error && (selection.attachments || selection.generated)))
+}
+
+function TrashFileOptions({ selection, onChange, disabled, t, title, comparison }) {
+  const { expanded, data, pending, toggle, refresh, reveal, confirmation } = comparison
+  const issues = data?.issues ?? []
+  const review = data?.review
+  const missing = review?.files.filter(row => row.history === 'unavailable') ?? []
+  const historic = review?.files.filter(row => row.history && row.history !== 'unavailable').length ?? 0
+  const mixed = historic && historic !== review.files.length
+  const accepted = Boolean(comparison.keepChangedVersion)
+  const choices = trashChoices(data, selection)
+  const { selected, available, ids, movingChanged } = choices
+  const change = next => {
+    if (accepted) comparison.accept(false)
+    onChange(next)
+  }
+  const partial = selected.size > 0 && selected.size < ids.length
+  const summary = t('trash.picked', { count: selected.size, total: ids.length })
+  const keep = selection.attachments ? 'generated' : 'attachments'
+  const lostUploads = missing.filter(row => row.category === 'attachments').length
+  const uploads = data?.files?.filter(row => row.category === 'attachments').length ?? 0
+  const noUploads = lostUploads > 0 && !uploads
+  const hint = lostUploads && !available ? noUploads ? t('trash.noUploads') : t(selection.attachments ? 'trash.withUploads' : 'trash.keep', { category: t('trash.attachments') })
+    : missing.length && !available ? t('trash.noOriginals') : available ? summary + ' · ' + t(selection.attachments ? 'trash.withUploads' : 'trash.keep', { category: t('trash.attachments') })
+    : selection.attachments && selection.generated ? t('trash.moveAll')
+      : selection.attachments || selection.generated ? t('trash.keep', { category: t('trash.' + keep) }) : t('trash.scopeHint')
+  const issueTitle = !review && issues.some(issue => issue.category === 'attachments') ? 'trash.mixedIssues' : !review || mixed ? 'trash.incomplete' : historic ? 'trash.historyTitle' : 'trash.modified'
+  const issueHint = !review ? 'trash.incompleteHint' : mixed ? 'trash.mixedHint' : historic ? 'trash.historyHint' : 'trash.modifiedHint'
+  const lossTitle = t(!lostUploads ? 'trash.lossTitle' : lostUploads === missing.length ? 'trash.uploadLoss' : 'trash.mixedLoss', { count: missing.length })
+  const lossHint = t(lostUploads && !historic ? 'trash.uploadLossHint' : 'trash.lossHint', { count: historic, uploads })
+  const children = comparison.group?.children ?? []
+  const sources = new Map(children.map(child => [child.sessionId, child.title || child.label || child.sessionId]))
+  const sourceName = id => sources.get(id) || (comparison.group.sessionIds.length === children.length + 1 ? title : id)
+  const groupNotice = comparison.groupPending ? createElement('small', { role: 'status' }, t('trash.groupLoading'))
+    : comparison.groupError || comparison.groupMismatch ? createElement('div', { className: 'dshsb-trash-retry', role: 'alert' },
+      createElement('span', null, comparison.groupMismatch ? t('trash.changed') : t('trash.groupError', { message: trashFailureMessage(comparison.groupError, t) })),
+      createElement(Button, { size: 'sm', variant: 'outline', onClick: comparison.reloadGroup, children: t('trash.recheck') }))
+    : children.length ? createElement('details', { className: 'dshsb-trash-group', open: children.length <= 2 },
+      createElement('summary', null, createElement('strong', null, t('trash.groupTitle', { count: children.length })),
+        createElement('span', null, t('trash.groupHint'))),
+      ...children.map(child => createElement('div', { key: child.sessionId },
+        createElement('span', { className: 'dshsb-trash-badge' }, t('trash.' + child.origin)),
+        createElement('strong', null, child.label || child.title || child.sessionId),
+        child.label && child.title && child.label !== child.title ? createElement('small', null, child.title) : null,
+        createElement('code', { className: 'dshsb-impact-path' }, child.sessionId),
+        children.length > 1 || comparison.group.sessionIds.length > children.length + 1
+          ? createElement('small', null, t('trash.groupParent') + ' · ' + (child.parentTitle || child.parentSessionId)) : null))) : null
+  const unavailable = category => category === 'attachments' ? noUploads : !!missing.length && !available
+  if (confirmation) {
+    const group = (rows, heading, note) => rows?.length ? createElement('div', { className: 'dshsb-trash-issues' },
+      createElement('strong', null, heading), createElement('small', null, note), ...rows.map(({ id, sessionId, path, name, category }) =>
+        createElement('div', { key: sessionId ? sessionId + ':' + path : id, className: 'dshsb-trash-issue' },
+          createElement('strong', null, category === 'attachments' ? t('trash.attachments') + ' · ' + (name || trashImageLabel(path, t) || path.split('/').pop()) : path.split('/').pop()), createElement('code', { className: 'dshsb-impact-path' }, path)))) : null
+    return createElement('div', { className: 'dshsb-trash-retry', role: 'alert' },
+      ...(confirmation.confirmShared ? [createElement('strong', { key: 'warning' }, t('trash.sharedWarning')),
+        ...trashDetailRows(trashConflictDetails(confirmation, t), true, t)] : []),
+      groupNotice,
+      group(confirmation.confirmMissing, lossTitle, t('trash.lossFinal')),
+      group(confirmation.confirmChanges, t('trash.confirmTitle', { count: confirmation.confirmChanges.length }), t('trash.confirmHint')),
+      createElement('span', null, missing.length ? createElement('small', null, lossHint)
+        : historic ? createElement('small', null, t('trash.absentCount', { count: historic })) : null,
+        hint))
+  }
+  return createElement('fieldset', { className: 'dshsb-delete-scope', disabled, 'aria-label': t('trash.scope') },
+    groupNotice,
+    createElement('div', { className: 'dshsb-trash-bar' },
+      createElement('span', { role: 'status' }, issues.length && !review ? t('trash.blocked') : hint),
+      createElement('button', { type: 'button', className: 'dshsb-files-toggle', 'aria-expanded': expanded, onClick: toggle },
+        t(expanded ? 'trash.collapse' : 'trash.compare'), createElement('span', { 'aria-hidden': true }, expanded ? '−' : '+'))),
+    pending ? createElement('p', { role: 'status', className: 'dshsb-itemMeta' }, t('trash.loadingFiles')) : null,
+    data?.error ? createElement('div', { role: 'alert', className: 'dshsb-trash-retry' },
+      createElement('span', null, t(data.error.key, { message: data.error.message })),
+      createElement(Button, { size: 'sm', variant: 'outline', onClick: refresh, children: t('backupFiles.retry') })) : null,
+    choices.stale && !pending ? createElement('div', { role: 'alert', className: 'dshsb-trash-retry' }, t('trash.changed'),
+      createElement(Button, { size: 'sm', onClick: () => change(choices.choose([])), children: t('trash.selectNone') })) : null,
+    issues.length ? createElement('div', { role: accepted ? 'status' : 'alert', className: 'dshsb-trash-retry', 'data-kept': accepted },
+      createElement('span', null, createElement('strong', null, missing.length ? lossTitle : t(issueTitle, { count: data.count ?? issues.length })),
+        createElement('small', null, missing.length ? lossHint : t(accepted ? 'trash.snapshotReady' : issueHint)),
+        missing.length && choices.changed.size ? createElement('small', null, t('trash.extraReview', { count: choices.changed.size })) : null),
+      createElement(Button, { size: 'sm', variant: 'outline', onClick: refresh, children: t('trash.recheck') }),
+      expanded || missing.length ? createElement('div', { className: 'dshsb-trash-issues' }, ...issues.map((issue, index) => {
+        const row = review?.files[index]
+        if (missing.length && row?.history !== 'unavailable' && (!expanded || row.history)) return null
+        const path = issue?.path || issue?.name || ''
+        const code = ['missing', 'content', 'identity', 'outside', 'input'].includes(issue?.code) ? issue.code : 'unverified'
+        const upload = issue.category === 'attachments'
+        const name = (upload && (issue.name || trashImageLabel(path, t))) || path.split('/').pop()
+        const reason = upload ? t('trash.lostUpload', { size: formatBytes(row?.bytes ?? issue.bytes) })
+          : row?.history === 'unavailable' || issue.code === 'unavailable' ? t(row?.reason === 'edit-sequence' ? 'trash.lostEdit' : 'trash.lostCopy')
+          : row?.reason === 'edit-sequence' ? t('trash.editReview', { size: formatBytes(row.bytes) })
+          : t('trash.issue.' + code) + (!row ? '' : ' · ' + (row.history
+            ? t('trash.historyFile', { size: formatBytes(row.bytes) })
+            : t('trash.sizeChange', { before: formatBytes(row.originalBytes), after: formatBytes(row.bytes) })))
+        const target = data.issueTargets ? data.issueTargets[index] : row?.history ? row.revealParent ? 'parent' : null : row ? 'item' : null
+        return createElement('div', { className: 'dshsb-trash-issue', key: index + ':' + path },
+          createElement(TrashPathActions, { path, desktop: data.desktop, target, reveal, t, blockedTarget: upload || code === 'missing' || row?.history ? 'parent' : 'item' },
+            createElement('label', null,
+              available && row?.selectId ? createElement('input', { type: 'checkbox', checked: selected.has(row.selectId),
+                'aria-label': t('trash.pick', { name }), onChange: event => change(choices.toggle(row, event.currentTarget.checked)) }) : null,
+              createElement('strong', null, name)),
+            row?.selectId ? createElement('span', null, t(selected.has(row.selectId) ? 'trash.moving' : 'trash.keeping')) : null,
+            createElement('small', { className: 'dshsb-trash-reason' }, reason)))
+      })) : null,
+      missing.length && historic && expanded ? createElement('details', { className: 'dshsb-trash-issues' },
+        createElement('summary', null, t('trash.historyCopies', { count: historic })),
+        ...review.files.filter(row => row.history && row.history !== 'unavailable').map(row =>
+          createElement(TrashPathActions, { key: row.sessionId + ':' + row.path, path: row.path, desktop: data.desktop,
+            target: row.revealParent ? 'parent' : null, reveal, t }, createElement('strong', null, row.path.split('/').pop()),
+            createElement('span', null, formatBytes(row.bytes)),
+            children.length ? createElement('small', { className: 'dshsb-trash-reason' }, sourceName(row.sessionId)) : null))) : null,
+      missing.length ? createElement('label', { className: 'dshsb-trash-ack' },
+        createElement('input', { type: 'checkbox', checked: accepted, onChange: event => {
+          if (!available || noUploads) onChange({ ...(!available ? choices.choose([]) : selection), ...(noUploads && { attachments: false }) })
+          comparison.accept(event.currentTarget.checked)
+        } }), t('trash.lossAccept', { count: missing.length }))
+      : review && !accepted && !movingChanged.length ? createElement('button', { type: 'button', className: 'dshsb-files-toggle dshsb-trash-keep',
+        onClick: () => { if (!available) onChange(choices.choose([])); comparison.accept(true) } },
+        t(available ? 'trash.acceptSnapshot' : mixed ? 'trash.keepMixed' : historic ? 'trash.keepHistory' : 'trash.keepCurrent')) : null) : null,
+    createElement('div', { className: 'dshsb-trash-box' },
+      createElement('div', { className: 'dshsb-delete-scope-option dshsb-trash-record' },
+        trashIcon('records'), createElement('span', null, createElement('strong', null, title), createElement('small', null, children.length ? t('trash.groupTotal', { count: comparison.group.sessionIds.length }) : t('trash.records'))),
+        createElement('span', { className: 'dshsb-trash-badge' }, createElement(IconCheckOutlineRegular, { size: 13, 'aria-hidden': true }), t('trash.required'))),
+      ...['attachments', 'generated'].map(category => createElement('label', { key: category, className: 'dshsb-delete-scope-option' },
+        trashIcon(category),
+        createElement('span', null, createElement('strong', null, t('trash.' + category)),
+          createElement('small', null, t(category === 'attachments' ? noUploads ? 'trash.noUploads' : 'trash.attachmentHint' : missing.length && !available ? 'trash.noOriginals' : 'trash.generatedHint'))),
+        createElement('input', { type: 'checkbox', disabled: unavailable(category),
+          checked: unavailable(category) ? false : selection[category] === true && !(category === 'generated' && partial),
+          'aria-checked': category === 'generated' && partial ? 'mixed' : undefined,
+          ref: node => { if (node && category === 'generated') node.indeterminate = partial },
+          onChange: event => {
+            const checked = event.currentTarget.checked
+            if (category === 'attachments') change({ ...selection, attachments: checked })
+            else change(available ? choices.choose(checked ? ids : []) : { ...selection, generated: checked, generatedIds: undefined })
+          } })))),
+    expanded && available ? createElement('div', { className: 'dshsb-trash-bar' },
+      createElement('strong', null, summary), ...[true, false].map(all => createElement('button', { type: 'button', key: String(all),
+        className: 'dshsb-files-toggle', disabled: all ? selected.size === ids.length : selected.size === 0,
+        onClick: () => change(choices.choose(all ? ids : [])) }, t(all ? 'trash.selectAll' : 'trash.selectNone')))) : null,
+    expanded && data?.files && (data.files.length || !issues.length || available)
+      ? createElement(TrashCompareColumns, { files: data.files, choices, change, selection, t, incomplete: issues.length > 0, desktop: data.desktop, reveal }) : null,
+  )
+}
+
+function TrashShortcut({ t, disabled }) {
+  return createElement('button', { type: 'button', className: 'dshsb-trash-link', disabled, onClick: () => {
+    if (backupManagerBusy(store.getSnapshot())) return
+    store.openDialog('backups')
+    store.set({ deleteReq: null })
+    store.setBackupView('trash')
+  } }, createElement(IconTrashOutlineRegular, { size: 15, 'aria-hidden': true }), t('trash.title'))
+}
+
+function trashFailureMessage(reason, t) {
+  const error = reason?.cause ?? reason
+  if (error?.routeMissing) return t('trash.hostOutdated')
+  if (error?.code === 'session-backup/trash-list-changed') return t('trash.changed')
+  if (error?.code === 'session/not-found') return t('trash.sessionGone')
+  const filesystem = trashFilesystemMessage(error)
+  if (filesystem) return t(filesystem)
+  if (error?.code === 'session-backup/trash-references-changed') return t('trash.referenceBusy')
+  if (error?.code === 'session-backup/trash-catalog' || error?.message === 'A session on disk is missing from the active session catalog') {
+    return t('trash.catalog', { id: error?.details?.sessionId ?? '' })
+  }
+  return messageOf(reason)
+}
+
+function trashFilesystemMessage(error) {
+  if (error?.code === 'ATTACHMENT_PARTIAL') return 'trash.partialUpload'
+  if (/^Missing (canonical upload|attachment canonical) object:/.test(error?.message)) return 'trash.oldUploads'
+  if (error?.code === 'session-backup/trash-filesystem-timeout') return 'trash.filesystemTimeout'
+  if (error?.code === 'session-backup/trash-filesystem-busy') return 'trash.filesystemBusy'
+  if (error?.code === 'session-backup/trash-filesystem-interrupted') return 'trash.filesystemInterrupted'
+  return null
+}
+
+function trashDetailRows(details, shared, t) {
+  const readers = new Map()
+  const otherDetails = details.filter(detail => {
+    if (!shared || detail.key !== 'trash.sharedLine') return true
+    const { sessionId } = detail.params
+    if (!readers.has(sessionId)) readers.set(sessionId, [])
+    readers.get(sessionId).push(detail.params)
+    return false
+  })
+  return [
+    ...Array.from(readers, ([id, files]) => createElement('section', { key: id, className: 'dshsb-trash-conflict' },
+      files[0].origin ? createElement('span', { className: 'dshsb-trash-badge' }, files[0].origin) : null,
+      createElement('strong', null, t('trash.referencedBy', { id })),
+      files[0].parent ? createElement('span', { className: 'dshsb-itemMeta' }, t('trash.parent', { id: files[0].parent })) : null,
+      ...files.map(({ category, label, path, paths }, index) => createElement('div', { key: index },
+        createElement('span', { className: 'dshsb-trash-badge' }, category),
+        label ? createElement('details', null, createElement('summary', null, label),
+          ...(paths ?? [path]).map(value => createElement('code', { key: value, className: 'dshsb-impact-path' }, value)))
+          : createElement('code', { className: 'dshsb-impact-path' }, path))))),
+    ...otherDetails.map((detail, index) => createElement('p', { key: index, className: 'dshsb-error' },
+      typeof detail === 'string' ? detail : t(detail.key, detail.params ?? {}))),
+  ]
+}
+
+function trashConflictDetails(reason, t) {
+  const error = reason?.cause ?? reason
+  const shared = error?.code === 'session-backup/trash-shared' ? error.details ?? {} : reason?.confirmShared
+  if (!shared) return null
+  const rows = Array.isArray(shared.conflicts) ? shared.conflicts : []
+  // A named upload has a canonical object and one or more named paths.
+  // Show it once per reader, with every affected path available on expansion.
+  const uploads = new Map()
+  const files = []
+  for (const row of rows) {
+    if (row.category !== 'attachments' || !row.id) { files.push(row); continue }
+    const key = JSON.stringify([row.sessionId, row.id])
+    if (!uploads.has(key)) {
+      const file = { ...row, paths: [], names: [] }
+      uploads.set(key, file)
+      files.push(file)
+    }
+    const file = uploads.get(key)
+    file.paths.push(row.path)
+    if (row.path.includes('/attachments/v1/files/')) file.names.push(row.path.split('/').pop())
+  }
+  const details = files.map(row => ({ key: 'trash.sharedLine', params: {
+    category: t(row.category === 'attachments' ? 'trash.attachments' : 'trash.generated'), path: row.path,
+    sessionId: row.title ? row.title + ' · ' + row.sessionId : row.sessionId,
+    ...(row.parentSessionId && { parent: row.parentTitle || row.parentSessionId }),
+    ...(['subagent', 'side'].includes(row.origin) && { origin: t('trash.' + row.origin) }),
+    ...(row.category === 'attachments' && { label: row.names?.join(', ') || trashImageLabel(row.path, t) }),
+    ...(row.paths && { paths: row.paths }),
+  } }))
+  const count = Number(shared.conflictCount) - rows.length
+  if (count > 0) details.push({ key: 'trash.moreConflicts', params: { count } })
+  return details
+}
+
 function ConfirmDeleteDialog({ open, t, actions }) {
   const state = useStore()
   const pending = useRef(false)
   const [busy, setBusy] = useState(false)
-  const close = () => {
-    if (!pending.current && !busy) store.closeDialog()
-  }
-  const confirm = () => {
+  const [selection, setSelection] = useState({})
+  const comparison = useTrashComparison(open, state.ids, actions)
+  const reviewing = trashReviewBlocked(comparison, selection)
+  const second = comparison.confirmation
+  const [changed, setChanged] = useState(false)
+  useEffect(() => {
+    setSelection(open && state.trashRetry?.ids ? state.trashRetry.selection : {})
+    if (open && state.trashRetry?.selection?.generatedIds) comparison.refresh()
+    if (open && state.trashRetry) store.set({ trashRetry: null })
+    setChanged(false)
+  }, [open, JSON.stringify(state.ids)])
+  const close = () => { if (!pending.current) store.closeDialog() }
+  const confirm = async () => {
     const snapshot = store.getSnapshot()
     const ids = snapshot.ids
-    if (pending.current || busy || backupManagerBusy(snapshot) || snapshot.dialog !== 'confirmDelete' || ids.length === 0) return
+    if (pending.current || reviewing || backupManagerBusy(snapshot) || snapshot.dialog !== 'confirmDelete'
+      || !ids.length || JSON.stringify(ids) !== JSON.stringify(state.ids)) return
     pending.current = true
     setBusy(true)
-    store.closeDialog()
-    void actions.deleteMany(ids).finally(() => { pending.current = false; setBusy(false) })
+    try {
+      const result = await actions.moveSessionsToTrash(ids, trashSubmission(comparison, selection))
+      if (result?.confirmation) return comparison.setConfirmation(result.confirmation)
+      if (result === null) return
+      store.closeDialog()
+      store.setStatus({ key: 'trash.deleted', params: { count: result.sessionIds?.length ?? ids.length }, details: result.warnings })
+    } catch (error) {
+      if (second) comparison.setConfirmation(null)
+      if (comparison.showIncomplete(error)) return
+      if (error?.code === 'session-backup/trash-list-changed') {
+        setChanged(true)
+        comparison.refresh()
+        return
+      }
+      store.closeDialog()
+      const conflicts = trashConflictDetails(error, t)
+      if (conflicts) store.set({ trashRetry: { ids, selection } })
+      store.fail(conflicts === null ? { key: 'error.deleteFailed', params: { message: trashFailureMessage(error, t) } }
+        : { key: 'trash.shared', details: conflicts })
+    } finally { pending.current = false; setBusy(false) }
   }
   return createElement(Modal, {
     open,
     onClose: close,
-    title: t('dialog.delete.title'),
-    description: t('dialog.delete.description', { count: state.ids.length }),
+    title: t(second?.confirmShared ? 'trash.conflictTitle' : second ? 'trash.confirmStep' : 'dialog.delete.title'),
+    className: comparison.expanded ? 'dshsb-trash-dialog dshsb-wide' : 'dshsb-trash-dialog',
+    contentClassName: 'dshsb-trash-content',
+    tone: second?.confirmShared ? 'warning' : undefined,
+    description: t(comparison.data?.lossReview ? 'trash.lossDesc' : 'dialog.delete.description', { count: state.ids.length }),
     closeLabel: t('dialog.close'),
-    footer: createElement(
-      Fragment,
-      null,
-      createElement(
-        Button,
-        { key: 'cancel', onClick: close, disabled: busy, 'data-modal-autofocus': true, children: t('dialog.delete.cancel') },
-      ),
-      createElement(Button, {
-        key: 'confirm',
-        variant: 'primary',
-        onClick: confirm,
-        disabled: busy || backupManagerBusy(state) || state.ids.length === 0,
-        children: t('dialog.delete.confirm', { count: state.ids.length }),
+    children: createElement(Fragment, null,
+      busy ? createElement('p', { role: 'status', className: 'dshsb-itemMeta' }, t('trash.deleting')) : null,
+      changed ? createElement('p', { role: 'alert', className: 'dshsb-itemWarn' }, t('trash.changed')) : null,
+      createElement(TrashFileOptions, { t, selection, onChange: setSelection, disabled: busy, comparison, title: t('trash.batch', { count: state.ids.length }) }),
+    ),
+    footer: createElement(Fragment, null,
+      second ? null : createElement(TrashShortcut, { t, disabled: busy }),
+      createElement(Button, { key: 'cancel', variant: 'outline', onClick: second ? () => comparison.setConfirmation(null) : close, disabled: busy, 'data-modal-autofocus': true, children: t(second?.confirmShared ? 'trash.adjust' : second ? 'trash.back' : 'dialog.delete.cancel') }),
+      createElement(Button, { key: second?.confirmShared ? 'reviewed' : 'confirm', variant: 'primary', onClick: event => { if (!(second && event?.detail > 1)) void confirm() },
+        disabled: busy || reviewing || backupManagerBusy(state) || state.ids.length === 0,
+        children: t(second?.confirmShared ? 'trash.moveAnyway' : second ? 'trash.confirmMove' : comparison.data?.lossReview ? 'trash.continueMove' : 'dialog.delete.confirm', { count: state.ids.length }),
       }),
     ),
   })
@@ -2732,9 +3889,33 @@ function OperationHistory({ t, actions }) {
   const busy = backupManagerBusy(state) || state.operationsLoading
   const errors = Array.isArray(state.operationsReadErrors) ? state.operationsReadErrors : []
   const records = Array.isArray(state.operations) ? state.operations : []
+  const [search, setSearch] = useState('')
+  const [attention, setAttention] = useState(false)
+  const query = search.trim().toLowerCase()
+  const bySession = new Map()
+  const byPath = new Map()
+  for (const backup of state.backups ?? []) {
+    if (backup.sessionId && !bySession.has(backup.sessionId)) bySession.set(backup.sessionId, backup.title)
+    if (backup.path) byPath.set(backup.path, backup.title)
+  }
+  const titleOf = record => byPath.get(record.path) || bySession.get(record.sessionId)
+  const needsAttention = record => record.status !== 'completed' || record.error || recordingWarningOf(record)
+    || state.operationErrors?.[record.operationId] || state.operationBusy?.id === record.operationId
+    || ['canRetryCaches', 'canRetryAttachment', 'canRecoverBackup'].some(key => state.operationAssessments?.[record.operationId]?.[key] === true)
+  const flagged = records.filter(needsAttention)
+  const filtered = (attention ? flagged : records).filter(record => !query ||
+    [titleOf(record), record.sessionId, record.operationId, record.path, t('operations.kind.' + record.kind)]
+      .some(value => String(value ?? '').toLowerCase().includes(query)))
   return createElement('div', { className: 'dshsb-operations', 'aria-busy': state.operationsLoading || busy },
-    createElement(Button, { key: 'refresh-operations', size: 'sm', disabled: busy || state.operationsLoading,
-      onClick: () => void actions.refreshOperations(), children: t('operations.refresh') }),
+    createElement('div', { className: 'dshsb-record-tools' },
+      createElement('input', { type: 'search', className: 'dshsb-search', value: search, disabled: busy,
+        placeholder: t('operations.search'), 'aria-label': t('operations.search'), onChange: event => setSearch(event.target.value) }),
+      createElement('button', { type: 'button', className: 'dshsb-filter', disabled: busy, 'aria-pressed': attention,
+        onClick: () => setAttention(value => !value) }, t('operations.attention'), ' · ', flagged.length),
+      createElement(Button, { key: 'refresh-operations', size: 'sm', disabled: busy,
+        onClick: () => void actions.refreshOperations(), children: t('operations.refresh') }),
+    ),
+    records.length > 0 && !filtered.length ? createElement('p', { className: 'dshsb-empty', role: 'status' }, t('operations.noMatch')) : null,
     state.operationsLoading && !state.operationsNextCursor ? createElement('p', { role: 'status', className: 'dshsb-pending' }, t('operations.loading')) : null,
     state.operationsError ? createElement('p', { role: 'alert', className: 'dshsb-error' }, t('operations.error', { message: state.operationsError })) : null,
     // Read diagnostics arrive after a successful page load, so the live region
@@ -2746,14 +3927,14 @@ function OperationHistory({ t, actions }) {
         t('operations.recordError', { message: String(issue?.reason ?? issue?.message ?? issue) })))),
     records.length === 0 && !state.operationsLoading && !state.operationsError && errors.length === 0
       ? createElement('p', { className: 'dshsb-empty' }, t('operations.empty')) : null,
-    createElement('ul', { className: 'dshsb-list' }, ...records.map(record => {
+    createElement('ul', { className: 'dshsb-list dshsb-records' }, ...filtered.map(record => {
       const id = record?.operationId
       const assessment = state.operationAssessments?.[id]
       const issue = state.operationErrors?.[id]
       const working = state.operationBusy?.id === id
       const receipt = backupRemovalReceipt({ path: record.path }, record.receipt, null, id)
       const recordingWarning = recordingWarningOf(record)
-      const status = ['running', 'completed', 'failed'].includes(record.status) ? t(`operations.status.${record.status}`) : String(record.status ?? '')
+      const status = ['running', 'completed', 'failed', 'interrupted'].includes(record.status) ? t(`operations.status.${record.status}`) : t('operations.unknown')
       const stageKey = `operations.stage.${record.stage}`
       const translatedStage = t(stageKey)
       const stage = translatedStage === stageKey ? String(record.stage ?? '') : translatedStage
@@ -2765,10 +3946,18 @@ function OperationHistory({ t, actions }) {
       const retry = (flag, label) => assessment?.[flag] === true ? createElement(Button, {
         key: flag, size: 'sm', disabled: busy, onClick: () => void actions.retryOperation(record), children: t(label),
       }) : null
+      const name = titleOf(record) || (record.sessionId ? t('operations.session', { id: String(record.sessionId).replace(/^session-/, '').slice(0, 8) })
+        : String(record.path ?? '').split('/').pop() || id)
       return createElement('li', { key: id, className: 'dshsb-item dshsb-operation', 'data-operation-id': id },
-        createElement('div', { className: 'dshsb-itemMain' },
-          createElement('span', { className: 'dshsb-itemTitle' }, t(`operations.kind.${record.kind}`), ' · ', status),
-          createElement('span', { className: 'dshsb-itemMeta' }, formatWhen(record.updatedAt ?? record.createdAt)),
+        createElement('details', { className: 'dshsb-operation-details' },
+          createElement('summary', null,
+            createElement('span', { className: 'dshsb-itemMain' },
+              createElement('span', { className: 'dshsb-itemTitle', title: name }, name),
+              createElement('span', { className: 'dshsb-itemMeta' }, t('operations.kind.' + record.kind), ' · ', formatWhen(record.updatedAt ?? record.createdAt)),
+            ),
+            createElement('span', { className: 'dshsb-outcome', 'data-status': record.status }, status),
+            createElement('span', { className: 'dshsb-visually-hidden' }, t('operations.details')),
+          ),
           record.sessionId ? createElement('code', { className: 'dshsb-impact-path' }, String(record.sessionId)) : null,
           record.path ? createElement('p', { className: 'dshsb-backup-location' },
             t('operations.backupPath'), ' ', createElement('code', { className: 'dshsb-impact-path' }, String(record.path))) : null,
@@ -2781,12 +3970,6 @@ function OperationHistory({ t, actions }) {
           createElement('span', { className: 'dshsb-itemMeta' }, t('operations.stage', { stage })),
           authorizationDetails.length > 0 ? createElement('span', { className: 'dshsb-itemMeta' },
             t('operations.authorization', { details: authorizationDetails.join(' · ') })) : null,
-          record.error ? createElement('p', { className: 'dshsb-error' }, messageOf(record.error)) : null,
-          recordingWarning ? createElement('p', { className: 'dshsb-itemWarn' }, t('operations.recordingWarning', { id, message: recordingWarning })) : null,
-          assessment ? createElement('p', { role: 'status', className: 'dshsb-status' }, assessment.summary) : null,
-          issue ? createElement('p', { role: 'alert', className: 'dshsb-error' }, t('operations.actionError', { message: issue })) : null,
-          assessment?.canRetryCaches === true || assessment?.canRetryAttachment === true || assessment?.canRecoverBackup === true
-            ? createElement('p', { className: 'dshsb-pending' }, t('operations.retryHint')) : null,
           createElement('div', { className: 'dshsb-itemActions' },
             createElement(Button, { key: 'check-operation', size: 'sm', disabled: busy,
               onClick: () => void actions.checkOperation(record),
@@ -2796,9 +3979,16 @@ function OperationHistory({ t, actions }) {
             retry('canRecoverBackup', 'operations.recoverBackup'),
           ),
         ),
+        record.error ? createElement('p', { className: 'dshsb-error' }, messageOf(record.error)) : null,
+        recordingWarning ? createElement('p', { className: 'dshsb-itemWarn' }, t('operations.recordingWarning', { id, message: recordingWarning })) : null,
+        assessment ? createElement('p', { role: 'status', className: 'dshsb-status' }, assessment.summary) : null,
+        issue ? createElement('p', { role: 'alert', className: 'dshsb-error' }, t('operations.actionError', { message: issue })) : null,
+        assessment?.canRetryCaches === true || assessment?.canRetryAttachment === true || assessment?.canRecoverBackup === true
+          ? createElement('p', { className: 'dshsb-pending' }, t('operations.retryHint')) : null,
       )
     })),
     state.operationsNextCursor ? createElement('div', { className: 'dshsb-operation-pagination' },
+      createElement('span', { className: 'dshsb-itemMeta' }, t('operations.loaded', { count: records.length })),
       state.operationsLoading ? createElement('p', { role: 'status', className: 'dshsb-pending' }, t('operations.moreLoading')) : null,
       state.operationsAppendError ? createElement('p', { role: 'alert', className: 'dshsb-error' },
         t('operations.moreError', { message: state.operationsAppendError })) : null,
@@ -2813,9 +4003,10 @@ function OperationHistory({ t, actions }) {
 /** Actions for the independent backup-snapshot selection. */
 function BackupSelectionToolbar({ t, actions }) {
   const state = useStore()
-  const backups = Array.isArray(state.backups) ? state.backups : []
+  const backups = visibleBackups(state)
   const paths = backups.map(backup => backup.path).filter(path => typeof path === 'string' && path !== '')
-  const selected = (state.backupSelection ?? []).filter(path => paths.includes(path))
+  const selectedPaths = new Set(state.backupSelection)
+  const selected = paths.filter(path => selectedPaths.has(path))
   const locked = backupManagerBusy(state) || Array.isArray(state.backupRemovalPending) || state.removePending !== null
   const all = paths.length > 0 && selected.length === paths.length
   const progress = state.backupBatchBusy
@@ -2823,18 +4014,20 @@ function BackupSelectionToolbar({ t, actions }) {
   return createElement('div', { className: 'dshsb-backup-selection', 'aria-busy': progress ? true : undefined },
     createElement('label', { className: 'dshsb-backup-select-all' },
       createElement('input', { type: 'checkbox', name: 'backupSelectAll', checked: all,
+        ref: node => { if (node) node.indeterminate = !all && selected.length > 0 },
         disabled: locked || paths.length === 0, onChange: () => store.toggleAllBackups() }),
-      t('dialog.backups.selectAll'),
+      t(state.backupQuery.trim() ? 'library.selectMatches' : 'dialog.backups.selectAll'),
     ),
     createElement('p', { className: 'dshsb-backup-selected-count', 'aria-live': 'polite' },
-      t('dialog.backups.selected', { count: selected.length })),
-    createElement('div', { className: 'dshsb-itemActions' },
+      selected.length ? t('dialog.backups.selected', { count: selected.length })
+        : t(state.backupQuery.trim() ? 'library.matches' : 'library.total', { count: paths.length })),
+    selected.length ? createElement('div', { className: 'dshsb-itemActions' },
       createElement(Button, { key: 'removeSelected', size: 'sm', className: 'dshsb-danger', disabled: locked || selected.length === 0,
         onClick: () => { if (!locked) void actions.prepareBackupRemoval() },
         children: t('dialog.backups.removeSelected') }),
-      selected.length > 0 ? createElement(Button, { key: 'clearSelection', size: 'sm', disabled: locked,
-        onClick: () => { if (!locked) store.clearBackupSelection() }, children: t('dialog.backups.clearSelection') }) : null,
-    ),
+      createElement(Button, { key: 'clearSelection', size: 'sm', disabled: locked,
+        onClick: () => { if (!locked) store.clearBackupSelection() }, children: t('dialog.backups.clearSelection') }),
+    ) : null,
     progress ? createElement('p', { className: 'dshsb-pending', role: 'status' },
       t(`dialog.backups.batchProgress.${progress.kind}`, { done: progress.done, total: progress.total })) : null,
     result ? createElement('section', { className: 'dshsb-backup-batch-results', 'data-kind': result.kind, role: 'status' },
@@ -2975,14 +4168,21 @@ function BackupRow({ backup, pending, t, actions }) {
     createElement(
       'div',
       { className: 'dshsb-itemMain' },
-      createElement('span', { className: 'dshsb-itemTitle' }, backup.title),
-      createElement(
-        'span',
-        { className: 'dshsb-itemMeta' },
-        `${formatWhen(backup.createdAt)} · ${formatBytes(backup.bytes)}`,
+      createElement('span', { className: 'dshsb-itemTitle', title: backup.title, 'data-folded': !expanded && !pending }, backup.title || backup.sessionId || backup.path),
+      createElement('div', { className: 'dshsb-record-meta' },
+        createElement('span', { className: 'dshsb-itemMeta' }, [formatWhen(backup.createdAt), formatBytes(backup.bytes)].filter(Boolean).join(' · ')),
+        !pending ? createElement('button', {
+          type: 'button', className: 'dshsb-files-toggle', disabled: busy, title: t('backupFiles.details'),
+          'aria-expanded': expanded, 'aria-controls': contentsId,
+          onClick: () => { if (!backupManagerBusy(store.getSnapshot())) setExpanded(value => !value) },
+        },
+          createElement('span', { className: summaryText ? 'dshsb-visually-hidden' : 'dshsb-files-toggle-label' }, t('backupFiles.details')),
+          createElement('span', { className: 'dshsb-files-toggle-side' },
+            summaryText ? createElement('span', { className: 'dshsb-files-summary' }, summaryText) : null,
+            createElement('span', { 'aria-hidden': true }),
+          ),
+        ) : null,
       ),
-      createElement('p', { className: 'dshsb-backup-location' },
-        t('backupFiles.location'), ' ', createElement('code', null, backup.path)),
       ...notices.map((notice, index) => createElement('p', { key: `backup-notice-${index}`, className: 'dshsb-itemWarn' }, notice)),
       verification?.data ? createElement('div', { className: 'dshsb-backup-verification' },
         createElement('p', { className: verification.data.status === 'invalid' ? 'dshsb-error' : 'dshsb-status', role: verification.data.status === 'invalid' ? 'alert' : 'status' },
@@ -3014,21 +4214,22 @@ function BackupRow({ backup, pending, t, actions }) {
       createElement(Button, {
         key: 'restore',
         size: 'sm',
-        variant: 'primary',
+        variant: 'outline',
         disabled: rowActionsBlocked || backup.restorable === false,
         title: backup.restorable === false ? backup.warning || t('dialog.backups.notRestorable') : undefined,
         onClick: restore,
         children: t(restoring ? 'dialog.backups.restoring' : 'dialog.backups.restore'),
       }),
       createElement(Button, {
-        key: 'verify', size: 'sm', variant: 'outline', disabled: rowActionsBlocked,
+        key: 'verify', size: 'sm', variant: 'ghost', disabled: rowActionsBlocked,
         onClick: () => { const current = store.getSnapshot(); if (!current.removePending && !Array.isArray(current.backupRemovalPending)) void actions.verifyBackup(backup) },
         children: t(verification?.loading ? 'dialog.backups.verifying' : 'dialog.backups.verify'),
       }),
       createElement(Button, {
         key: 'remove',
         size: 'sm',
-        variant: 'outline',
+        variant: 'ghost',
+        title: t('dialog.backups.remove'), 'aria-label': t('dialog.backups.remove'),
         className: 'dshsb-danger',
         disabled: rowActionsBlocked || pending,
         'aria-expanded': pending,
@@ -3039,23 +4240,15 @@ function BackupRow({ backup, pending, t, actions }) {
            store.setRemovePending(backup.path)
            void actions.loadBackupContents(backup, { force: true })
          },
-        children: t('dialog.backups.remove'),
+        children: createElement(IconTrashOutlineRegular, { size: 16, 'aria-hidden': true }),
       }),
     ),
-    !pending ? createElement('div', { className: 'dshsb-backup-inline-files' },
-      createElement('button', {
-        type: 'button', className: 'dshsb-files-toggle', disabled: busy,
-        'aria-expanded': expanded, 'aria-controls': contentsId,
-        onClick: () => { if (!backupManagerBusy(store.getSnapshot())) setExpanded(value => !value) },
-      },
-        createElement('span', { className: 'dshsb-files-toggle-label' }, t('backupFiles.details')),
-        createElement('span', { className: 'dshsb-files-toggle-side' },
-          summaryText ? createElement('span', { className: 'dshsb-files-summary' }, summaryText) : null,
-          createElement('span', { 'aria-hidden': true }, expanded ? '−' : '+'),
-        ),
-      ),
-      expanded ? createElement('div', { id: contentsId }, createElement(BackupContents, { contents, backup, mode: 'browse', t, actions })) : null,
-    ) : null,
+    createElement('div', { id: contentsId, hidden: !expanded && !pending, className: 'dshsb-backup-inline-files' },
+      backup.sessionId ? createElement('span', { className: 'dshsb-itemMeta' }, t('cleanup.sessionId', { id: backup.sessionId })) : null,
+      createElement('p', { className: 'dshsb-backup-location' },
+        t('backupFiles.location'), ' ', createElement('code', null, backup.path)),
+      expanded && !pending ? createElement(BackupContents, { contents, backup, mode: 'browse', t, actions }) : null,
+    ),
     pending ? createElement('div', { id: confirmationId, className: 'dshsb-backup-remove' },
       createElement('p', { className: 'dshsb-itemTitle' }, t('dialog.backups.removeTitle', { title: backup.title })),
       createElement('p', { className: 'dshsb-pending' }, t('dialog.backups.removeDescription')),
@@ -3122,6 +4315,223 @@ function BackupHealthPanel({ t }) {
   )
 }
 
+function SessionTrashPanel({ t, actions }) {
+  const state = useStore()
+  const pending = useRef(false)
+  const [listing, setListing] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState(null)
+  const [feedback, setFeedback] = useState(null)
+  const [confirmation, setConfirmation] = useState(null)
+  const [selection, setSelection] = useState(new Set())
+  const [progress, setProgress] = useState(null)
+  const [, tick] = useState(0)
+  const [showInterrupted, setShowInterrupted] = useState(null)
+  const records = listing?.entries ?? []
+  const interrupted = records.filter(entry => entry.state === 'preparing')
+  const regular = records.filter(entry => entry.state !== 'preparing')
+  const reviewing = interrupted.length > 0 && (showInterrupted ?? !regular.length)
+  const groupKey = row => row.interrupted ? row.sessions[0].sessionId + '/' + row.interrupted.digest : row.id
+  const entries = reviewing ? interrupted : regular
+  const canRemove = entry => entry.state === 'deleted' || entry.state === 'purging'
+    || (entry.state === 'preparing' && !!entry.interrupted?.version)
+  const eligible = entries.filter(canRemove)
+  const selected = eligible.filter(entry => selection.has(entry.id))
+  const all = eligible.length > 0 && selected.length === eligible.length
+  const batch = Array.isArray(confirmation) ? confirmation : null
+  const reviewedGroups = new Map()
+  if (reviewing) for (const row of batch ?? entries) {
+    const key = groupKey(row)
+    if (!reviewedGroups.has(key)) reviewedGroups.set(key, [])
+    reviewedGroups.get(key).push(row)
+  }
+  const visible = reviewing ? [...reviewedGroups.values()].flat() : batch ?? entries
+  const sessionCount = rows => reviewing
+    ? new Set(rows.flatMap(row => row.sessions.map(session => session.sessionId))).size
+    : rows.reduce((total, row) => total + row.sessions.length, 0)
+  const entryTitle = entry => entry.sessions[0]?.title || entry.sessions[0]?.sessionId || entry.id
+  const entryTime = entry => Number.isFinite(entry.deletedAt) ? formatWhen(entry.deletedAt) : entry.id
+  const select = ids => {
+    if (pending.current || loading || batch) return
+    setConfirmation(null)
+    setFeedback(null)
+    setSelection(new Set(ids))
+  }
+  useEffect(() => {
+    if (!listing?.entries?.length || typeof window === 'undefined') return
+    const timer = window.setInterval(() => tick(n => n + 1), 60_000)
+    return () => window.clearInterval(timer)
+  }, [listing])
+  const refresh = async (retry = new Set()) => {
+    setLoading(true)
+    setError(null)
+    setConfirmation(null)
+    setSelection(new Set())
+    try {
+      const next = await actions.loadSessionTrash()
+      setListing(next)
+      if (retry.size) setSelection(new Set(next.entries.filter(row => canRemove(row) && retry.has(row.id)).map(row => row.id)))
+    } catch (issue) { setError(messageOf(issue)); setListing(null) }
+    finally { setLoading(false) }
+  }
+  useEffect(() => { void refresh() }, [])
+  const mutate = async (operation, entry) => {
+    if (pending.current || loading || backupManagerBusy(store.getSnapshot())) return
+    if (operation === 'batch') {
+      if (!batch?.length || batch.length !== selected.length || batch.some((row, i) => row !== selected[i])) return
+    } else if (!entry || selected.length || (operation === 'purge' && confirmation !== entry.id)) return
+    if (operation === 'restore' && entry.state === 'deleted' && Date.now() >= entry.expiresAt) {
+      tick(n => n + 1)
+      return
+    }
+    pending.current = true
+    store.set({ trashBusy: true })
+    setFeedback(null)
+    try {
+      if (operation === 'batch') {
+        // Each entry owns its snapshots. Keep the reviewed set fixed and let
+        // the Host verify every entry separately, even after an earlier error.
+        const retry = new Set()
+        const warnings = []
+        for (const [done, row] of batch.entries()) {
+          setProgress({ done, count: batch.length })
+          try { await actions.purgeSessionTrash(row.id, row.interrupted?.version) }
+          catch (issue) {
+            retry.add(row.id)
+            const reason = row.interrupted && issue?.status === 409 ? t('trash.interruptedChanged') : trashFailureMessage(issue, t)
+            warnings.push([entryTitle(row), entryTime(row), reason].join(' · '))
+          }
+        }
+        setProgress(null)
+        setFeedback({ interrupted: reviewing, key: retry.size ? 'trash.batchPartial' : reviewing ? 'trash.interruptedPurged' : 'trash.batchPurged', count: batch.length - retry.size,
+          sessions: sessionCount(batch), failed: retry.size, warnings })
+        await refresh(retry)
+        return
+      }
+      const purge = operation === 'purge'
+      const result = await (purge ? actions.purgeSessionTrash(entry.id) : actions.restoreSessionTrash(entry.id))
+      const missing = purge ? [] : entry.sessions.flatMap(session => [...(session.omittedAttachments ?? []), ...(session.omittedGeneratedFiles ?? [])])
+      setFeedback({ key: purge ? 'trash.purged' : 'trash.restored', count: entry.sessions.length,
+        warnings: [...(result.warnings ?? []), ...(missing.length ? [t('trash.notArchived', { count: missing.length })] : [])] })
+      await refresh()
+    } catch (issue) {
+      await refresh()
+      setError(trashFailureMessage(issue, t))
+    } finally {
+      setProgress(null)
+      pending.current = false
+      store.set({ trashBusy: false })
+    }
+  }
+  const disabled = loading || backupManagerBusy(state)
+  const rowDisabled = disabled || selected.length > 0
+  return createElement('section', { id: 'dshsb-backups-trash', className: 'dshsb-cleanup-panel', 'aria-label': t('trash.title'), 'aria-busy': disabled },
+    createElement('div', { className: 'dshsb-trash-bar' },
+      createElement('p', { className: 'dshsb-backup-files-note' }, t(reviewing ? 'trash.interruptedHint' : 'trash.hint')),
+      createElement(Button, { size: 'sm', disabled, onClick: () => { setFeedback(null); void refresh() }, children: t('trash.refresh') })),
+    loading ? createElement('p', { role: 'status' }, t('trash.loading')) : null,
+    error ? createElement('p', { role: 'alert', className: 'dshsb-error' }, t('error.requestFailed', { message: error })) : null,
+    feedback ? createElement('div', { role: 'status', className: 'dshsb-status' },
+      createElement('p', null, t(feedback.key, { count: feedback.count, sessions: feedback.sessions, failed: feedback.failed })),
+      !loading && !feedback.interrupted && interrupted.length && ['trash.purged', 'trash.batchPurged', 'trash.batchPartial'].includes(feedback.key)
+        ? createElement('p', null, t('trash.interruptedRemaining', { count: interrupted.length })) : null,
+      ...feedback.warnings.map((warning, index) => createElement('p', { key: index, className: 'dshsb-itemWarn' }, warning)),
+    ) : null,
+    interrupted.length && !batch && !progress ? createElement('div', { className: 'dshsb-trash-tabs' },
+      ...[false, true].map(value => createElement('button', { type: 'button', key: String(value), disabled,
+        'aria-pressed': reviewing === value, onClick: () => {
+          if (disabled || pending.current || reviewing === value) return
+          select([])
+          setShowInterrupted(value)
+        } }, t(value ? 'trash.interruptedTab' : 'trash.regularTab', { count: value ? interrupted.length : regular.length })))) : null,
+    listing?.damaged?.length ? createElement('p', { role: 'alert', className: 'dshsb-error' }, t('trash.damage', { count: listing.damaged.length })) : null,
+    !loading && !error && entries.length === 0 ? createElement('p', { className: 'dshsb-empty' }, t('trash.empty')) : null,
+    eligible.length ? createElement('div', { className: 'dshsb-backup-selection dshsb-trash-tools' },
+      progress ? createElement('p', { role: 'status', className: 'dshsb-pending' }, t('trash.purgeProgress', progress))
+      : batch ? createElement(Fragment, null,
+        createElement('p', { role: 'alert', className: 'dshsb-itemWarn' }, t(reviewing ? 'trash.interruptedWarning' : 'trash.batchWarning', { count: batch.length, sessions: sessionCount(batch) })),
+        createElement('div', { className: 'dshsb-itemActions' },
+          createElement(Button, { size: 'sm', disabled, onClick: () => setConfirmation(null), children: t('dialog.delete.cancel') }),
+          createElement(Button, { key: 'confirmBatch', size: 'sm', variant: 'outline', className: 'dshsb-danger', disabled,
+            onClick: event => { if (!(event?.detail > 1)) void mutate('batch') }, children: t('trash.confirmSelected', { count: batch.length }) })))
+      : createElement(Fragment, null,
+        createElement('label', { className: 'dshsb-backup-select-all' },
+          createElement('input', { type: 'checkbox', name: 'trashSelectAll', checked: all, disabled,
+            ref: node => { if (node) node.indeterminate = !all && selected.length > 0 },
+            onChange: () => select(all ? [] : eligible.map(row => row.id)) }), t('dialog.backups.selectAll')),
+        createElement('p', { className: 'dshsb-backup-selected-count', 'aria-live': 'polite' }, selected.length
+          ? t('trash.selected', { count: selected.length, sessions: sessionCount(selected) }) : t('trash.selectable', { count: eligible.length })),
+        selected.length ? createElement('div', { className: 'dshsb-itemActions' },
+          createElement(Button, { size: 'sm', disabled, onClick: () => select([]), children: t('dialog.backups.clearSelection') }),
+          createElement(Button, { key: 'purgeSelected', size: 'sm', variant: 'outline', className: 'dshsb-danger', disabled,
+            onClick: event => {
+              if (pending.current || disabled) return
+              setFeedback(null)
+              setConfirmation(selected)
+              event?.currentTarget?.closest('.dshsb-cleanup')?.scrollTo({ top: 0 })
+            }, children: t(reviewing ? 'trash.interruptedPurge' : 'trash.purgeSelected') })) : null)) : null,
+    createElement('ul', { className: 'dshsb-list' }, ...visible.map(entry => {
+      const omitted = entry.sessions.flatMap(session => [...(session.omittedAttachments ?? []), ...(session.omittedGeneratedFiles ?? [])])
+      const expired = Number.isFinite(entry.expiresAt) && Date.now() >= entry.expiresAt
+      const restored = entry.state === 'restored'
+      const canRestore = (entry.state === 'deleted' && !expired) || (restored && !entry.restoreComplete)
+      const canPurge = canRemove(entry)
+      const confirming = confirmation === entry.id && canPurge
+      const days = Math.ceil((entry.expiresAt - Date.now()) / 86_400_000)
+      const checked = canPurge && selection.has(entry.id)
+      const checkbox = createElement('label', { className: 'dshsb-backup-check' },
+          createElement('input', { type: 'checkbox', name: 'trashSelection', value: entry.id, 'aria-label': t('trash.selectEntry', { title: entryTitle(entry), time: entryTime(entry) }),
+            checked, disabled: disabled || !!batch || !canPurge,
+            onChange: () => select(checked ? [...selection].filter(id => id !== entry.id) : [...selection, entry.id]) }))
+      const rowProps = { key: entry.id, className: 'dshsb-item dshsb-backup-row dshsb-trash-entry', 'data-selected': checked || undefined }
+      if (reviewing) {
+        const log = entry.interrupted
+        const members = reviewedGroups.get(groupKey(entry))
+        return createElement(Fragment, { key: entry.id },
+          members[0] === entry ? createElement('li', { className: 'dshsb-interrupted-group' },
+            createElement('strong', null, entryTitle(entry)),
+            members.length > 1 ? createElement('span', { className: 'dshsb-trash-badge' },
+              t('trash.interruptedGroup', { count: members.length, size: formatBytes(log.bytes * members.length) })) : null) : null,
+          createElement('li', rowProps, checkbox, createElement('div', { className: 'dshsb-itemMain' },
+            createElement('div', { className: 'dshsb-trash-bar' },
+              createElement('code', { title: entry.id }, entry.id.slice(0, 8)),
+              log ? t('trash.interruptedLog', { size: formatBytes(log.bytes) }) : null),
+            log ? createElement(TrashPathActions, { t, compact: true, path: log.file, desktop: listing.desktop, target: 'item',
+              reveal: () => actions.revealInterrupted(entry.id, log.version) }) : createElement('details', { className: 'dshsb-itemWarn' },
+              createElement('summary', null, t('trash.interruptedUnavailable')),
+              ...(entry.warnings ?? []).map((warning, i) => createElement('p', { key: i }, warning))))))
+      }
+      return createElement('li', rowProps, checkbox,
+        createElement('div', { className: 'dshsb-itemMain' },
+          omitted.length ? createElement('details', { className: 'dshsb-itemWarn' },
+            createElement('summary', null, t('trash.notArchived', { count: omitted.length })),
+            ...omitted.map(({ path, name, category }, i) => createElement('code', { key: i, className: 'dshsb-impact-path' }, category === 'attachments' ? [t('trash.attachments'), name, path].filter(Boolean).join(' · ') : path))) : null,
+          createElement('div', { className: 'dshsb-trash-bar' },
+            createElement('ul', null, ...entry.sessions.map(session => createElement('li', { key: session.sessionId },
+              ['subagent', 'side'].includes(session.origin) ? t('trash.' + session.origin) + ' · ' : null, session.title || session.sessionId))),
+            entry.state === 'deleted' && days > 0 ? createElement('span', { className: 'dshsb-trash-badge', 'data-soon': days === 1 },
+              t(days === 1 ? 'trash.soon' : 'trash.remaining', { count: days })) : null),
+          createElement('p', null, entry.scope === 'session' ? t('trash.session') : t('trash.scopeSummary', { category: t('trash.' + entry.scope) }),
+            entry.generatedCount ? ' · ' + t('trash.movedCount', { count: entry.generatedCount }) : null),
+          createElement('div', { className: 'dshsb-trash-bar' },
+            Number.isFinite(entry.deletedAt) ? createElement('span', null, t('trash.deletedAt', { time: formatWhen(entry.deletedAt) })) : null,
+            Number.isFinite(entry.expiresAt) ? createElement('span', null, t('trash.expiresAt', { time: formatWhen(entry.expiresAt) })) : null),
+          !canRestore && !entry.restoreComplete ? createElement('p', { className: 'dshsb-itemWarn' }, t(expired ? 'trash.expired' : 'trash.unavailable')) : null,
+          ...(entry.warnings ?? []).map((warning, index) => createElement('p', { key: index, className: 'dshsb-itemWarn' }, warning)),
+          confirming ? createElement('p', { role: 'alert', className: 'dshsb-itemWarn' }, t('trash.purgeWarning', { count: entry.sessions.length })) : null,
+        ),
+        batch ? null : createElement('div', { className: 'dshsb-itemActions' },
+          confirming ? createElement(Button, { size: 'sm', disabled, onClick: () => setConfirmation(null), children: t('dialog.delete.cancel') })
+            : canRestore ? createElement(Button, { size: 'sm', variant: 'primary', disabled: rowDisabled, onClick: () => void mutate('restore', entry), children: t(restored ? 'trash.resumeRestore' : 'trash.restore') }) : null,
+          canPurge ? createElement(Button, { size: 'sm', variant: confirming ? 'outline' : 'ghost', 'data-confirming': confirming, className: 'dshsb-danger', disabled: rowDisabled,
+            onClick: () => confirming ? void mutate('purge', entry) : setConfirmation(entry.id), children: t(confirming ? 'trash.confirmPurge' : 'trash.purge'),
+          }) : null,
+        ),
+      )
+    })),
+  )
+}
+
 /** One backup manager for snapshots, session files, and operation assessments. */
 function BackupsDialog({ open, t, actions }) {
   const state = useStore()
@@ -3132,7 +4542,7 @@ function BackupsDialog({ open, t, actions }) {
     if (view === 'backups') void actions.refreshBackups()
     else if (view === 'operations') void actions.refreshOperations()
   }, [open, view])
-  const rows = (state.backups ?? []).map((backup) =>
+  const rows = visibleBackups(state).map((backup) =>
     createElement(BackupRow, {
       key: backup.path,
       backup,
@@ -3146,10 +4556,10 @@ function BackupsDialog({ open, t, actions }) {
     body = createElement(
       'p',
       { className: 'dshsb-empty' },
-      state.backupsLoading ? t('dialog.backups.loading') : t('dialog.backups.empty'),
+      state.backupsLoading ? t('dialog.backups.loading') : t(state.backupQuery.trim() ? 'library.noMatch' : 'dialog.backups.empty'),
     )
   } else {
-    body = createElement('ul', { className: 'dshsb-list' }, ...rows)
+    body = createElement('ul', { className: 'dshsb-list dshsb-records' }, ...rows)
   }
   const feedback = state.backupStatus
   const details = Array.isArray(feedback?.details) ? feedback.details : feedback?.details == null ? [] : [feedback.details]
@@ -3165,15 +4575,19 @@ function BackupsDialog({ open, t, actions }) {
     contentClassName: 'dshsb-cleanup',
     children: createElement(Fragment, null,
       createElement('div', { className: 'dshsb-cleanup-views', role: 'group', 'aria-label': t('dialog.backups.viewLabel') },
-        ...[['backups', 'dialog.backups.viewBackups'], ['operations', 'dialog.backups.viewOperations']].map(([option, label]) => createElement('button', {
+        ...[['backups', 'dialog.backups.viewBackups'], ['operations', 'dialog.backups.viewOperations'], ['trash', 'library.trash']].map(([option, label]) => createElement('button', {
           type: 'button', key: option, className: 'dshsb-cleanup-view', disabled: busy,
           'aria-pressed': view === option, 'aria-controls': `dshsb-backups-${option}`,
-          onClick: () => store.setBackupView(option),
+          onClick: event => {
+            store.setBackupView(option)
+            event?.currentTarget.closest('.dshsb-cleanup')?.scrollTo({ top: 0 })
+          },
         }, t(label))),
       ),
       ...operationWarningsOf(state).map(warning => createElement('p', {
         key: `recording-${warning.id}`, className: 'dshsb-status', role: 'status',
       }, t('operations.recordingWarning', warning))),
+      open && view === 'trash' ? createElement(SessionTrashPanel, { t, actions }) : null,
       createElement('section', { id: 'dshsb-backups-backups', className: 'dshsb-cleanup-panel', hidden: view !== 'backups', 'aria-label': t('dialog.backups.viewBackups') },
       createElement('div', { key: 'backup-status', role: 'status', 'aria-atomic': true },
         feedback ? createElement(Fragment, null,
@@ -3193,7 +4607,11 @@ function BackupsDialog({ open, t, actions }) {
           key: `backup-error-detail-${index}`, className: 'dshsb-error',
         }, typeof detail === 'string' ? detail : t(detail.key, detail.params ?? {}))),
       ) : null,
-      createElement('div', { className: 'dshsb-backup-health-toolbar' },
+      createElement('div', { className: 'dshsb-record-tools' },
+        createElement('input', { type: 'search', className: 'dshsb-search', value: state.backupQuery,
+          placeholder: t('library.search'), 'aria-label': t('library.search'),
+          disabled: busy || state.removePending !== null || state.backupRemovalPending !== null,
+          onChange: event => store.setBackupQuery(event.target.value) }),
         createElement('p', { className: 'dshsb-visually-hidden', role: 'status', 'aria-live': 'polite', 'aria-atomic': true },
           state.backupHealthLoading ? t('dialog.backups.healthScanning')
             : scan && !scan.error ? t('dialog.backups.healthAnnounced', {
@@ -3202,23 +4620,24 @@ function BackupsDialog({ open, t, actions }) {
         createElement(Button, { key: 'health-scan', size: 'sm', disabled: busy || state.backupsLoading,
           onClick: () => void actions.scanBackupLibrary(),
           children: t(state.backupHealthLoading ? 'dialog.backups.healthScanning' : 'dialog.backups.healthScan') }),
-        createElement('p', { className: 'dshsb-backup-files-note' }, t('dialog.backups.healthNote')),
-      ),
-      createElement(BackupHealthPanel, { t }),
-      view === 'backups' && (rows.length > 0 || state.backupBatchBusy || state.backupBatchResult) ? createElement(BackupSelectionToolbar, { t, actions }) : null,
-      view === 'backups' ? createElement(BackupRemovalConfirmation, { t, actions }) : null,
-      view === 'backups' && rows.length > 0 ? createElement('p', { className: 'dshsb-backup-files-note' }, t('backupFiles.listHint')) : null,
-      createElement('div', { 'aria-busy': busy || state.backupsLoading }, body),
-      createElement('section', { className: 'dshsb-associated-files', 'aria-label': t('cleanup.manageFiles') },
         createElement('button', {
-          type: 'button', className: 'dshsb-files-toggle', disabled: busy,
+          type: 'button', className: 'dshsb-files-toggle', disabled: busy || state.removePending !== null || state.backupRemovalPending !== null,
           'aria-expanded': state.backupFilesExpanded, 'aria-controls': 'dshsb-associated-files-content',
           onClick: () => store.setBackupFilesExpanded(!store.getSnapshot().backupFilesExpanded),
         }, t('cleanup.manageFiles'), createElement('span', { 'aria-hidden': true }, state.backupFilesExpanded ? '−' : '+')),
-        open && cleanupFileViewActive(state) ? createElement('div', { id: 'dshsb-associated-files-content' },
-          createElement('p', { className: 'dshsb-backup-files-note' }, t('cleanup.manageFilesHint')),
-          createElement(CleanupFileInventory, { revision: state.cleanupFileRevision, t, actions }),
-        ) : null,
+      ),
+      open && cleanupFileViewActive(state) ? createElement('section', { className: 'dshsb-associated-files', id: 'dshsb-associated-files-content', 'aria-label': t('cleanup.manageFiles') },
+        createElement('p', { className: 'dshsb-backup-files-note' }, t('cleanup.manageFilesHint')),
+        createElement(CleanupFileInventory, { revision: state.cleanupFileRevision, t, actions }),
+      ) : null,
+      createElement(BackupHealthPanel, { t }),
+      view === 'backups' && (rows.length > 0 || state.backupBatchBusy || state.backupBatchResult) ? createElement(BackupSelectionToolbar, { t, actions }) : null,
+      view === 'backups' ? createElement(BackupRemovalConfirmation, { t, actions }) : null,
+      createElement('div', { 'aria-busy': busy || state.backupsLoading }, body),
+      createElement('details', { className: 'dshsb-cleanup-rules' },
+        createElement('summary', null, t('library.guide')),
+        createElement('p', null, t('dialog.backups.healthNote')),
+        createElement('p', null, t('backupFiles.listHint')),
       ),
       ),
       createElement('section', { id: 'dshsb-backups-operations', className: 'dshsb-cleanup-panel', hidden: view !== 'operations', 'aria-label': t('dialog.backups.viewOperations') },
@@ -3520,27 +4939,38 @@ function CleanupRemovalDialog({ open, t, actions }) {
 
 function ErrorDialog({ open, t }) {
   const state = useStore()
+  const shared = state.error?.key === 'trash.shared'
+  const retry = () => {
+    const { trashRetry } = store.getSnapshot()
+    if (!trashRetry || backupManagerBusy(store.getSnapshot())) return
+    store.set({ error: null, status: null })
+    if (trashRetry.request) store.openDeleteOne(trashRetry.request.sessionId, trashRetry.request.displayTitle)
+    else {
+      store.set({ ids: trashRetry.ids })
+      store.openDialog('confirmDelete')
+    }
+  }
   const details = Array.isArray(state.error?.details)
     ? state.error.details
     : state.error?.details == null ? [] : [state.error.details]
   return createElement(Modal, {
     open,
     onClose: () => store.dismissError(),
-    title: t('error.title'),
+    title: t(shared ? 'trash.conflictTitle' : 'error.title'),
+    tone: shared ? 'warning' : undefined,
+    className: shared ? 'dshsb-trash-dialog' : undefined,
+    contentClassName: shared ? 'dshsb-trash-content' : undefined,
     closeLabel: t('dialog.close'),
     children: createElement(Fragment, null,
       createElement('p', null, state.error === null ? '' : t(state.error.key, state.error.params ?? {})),
       state.error && state.operationFailureId ? createElement('p', { className: 'dshsb-status' }, t('operations.failureId', { id: state.operationFailureId })) : null,
-      ...details.map((detail, index) => createElement('p', {
-        key: `error-detail-${index}`,
-        className: 'dshsb-error',
-      }, typeof detail === 'string' ? detail : t(detail.key, detail.params ?? {})),
-      ),
+      ...trashDetailRows(details, shared, t),
+      shared ? createElement('p', { className: 'dshsb-itemMeta' }, t('trash.conflictHint')) : null,
     ),
-    footer: createElement(
-      Button,
-      { variant: 'primary', onClick: () => store.dismissError(), children: t('error.dismiss') },
-    ),
+    footer: shared && state.trashRetry ? createElement(Fragment, null,
+      createElement(Button, { variant: 'outline', onClick: () => store.dismissError(), children: t('dialog.close') }),
+      createElement(Button, { variant: 'primary', onClick: retry, children: t('trash.adjust') }))
+      : createElement(Button, { variant: 'primary', onClick: () => store.dismissError(), children: t('error.dismiss') }),
   })
 }
 
@@ -3550,6 +4980,7 @@ function BackupOverlay({ t, actions }) {
   return createElement(
     Fragment,
     null,
+    createElement(OperationNotice, { t }),
     createElement(DeleteOneDialog, { t, actions, open: state.dialog === 'deleteOne' }),
     createElement(ConfirmDeleteDialog, { t, actions, open: state.dialog === 'confirmDelete' }),
     createElement(BackupsDialog, { t, actions, open: state.dialog === 'backups' }),
@@ -3590,13 +5021,18 @@ function DeleteMenuRow({ sessionId, displayTitle, t, useMenuOpenState }) {
 function DeleteOneDialog({ open, t, actions }) {
   const state = useStore()
   const request = state.deleteReq
+  const comparison = useTrashComparison(open, [request?.sessionId], actions)
   const pending = useRef(false)
   const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState(null)
-  const [operationId, setOperationId] = useState(null)
+  const [selection, setSelection] = useState({})
+  const reviewing = trashReviewBlocked(comparison, selection)
+  const second = comparison.confirmation
   useEffect(() => {
     setError(null)
-    setOperationId(null)
+    setSelection(open && request && state.trashRetry?.request?.sessionId === request.sessionId ? state.trashRetry.selection : {})
+    if (open && state.trashRetry?.selection?.generatedIds) comparison.refresh()
+    if (open && state.trashRetry) store.set({ trashRetry: null })
   }, [request?.sessionId, open])
   if (request === null || request === undefined) return null
   const busy = Array.isArray(request.activity) && request.activity.length > 0
@@ -3606,38 +5042,44 @@ function DeleteOneDialog({ open, t, actions }) {
   }
   const confirm = () => {
     const snapshot = store.getSnapshot()
-    if (pending.current || deleting || backupManagerBusy(snapshot) || snapshot.deleteReq !== request || snapshot.dialog !== 'deleteOne') return
+    if (pending.current || deleting || reviewing || backupManagerBusy(snapshot) || snapshot.deleteReq !== request || snapshot.dialog !== 'deleteOne') return
     pending.current = true
-    setOperationId(null)
     setDeleting(true)
     setError(null)
     actions
-      .deleteOne(request.sessionId, {
+      .moveSessionsToTrash([request.sessionId], {
+        ...trashSubmission(comparison, selection),
         ...(busy ? { stopActivity: true } : {}),
       })
       .then((result) => {
         pending.current = false
         setDeleting(false)
+        if (result?.confirmation) return comparison.setConfirmation(result.confirmation)
         if (result === null) return
-        store.removeIds([request.sessionId])
         if (store.getSnapshot().deleteReq === request) store.closeDeleteOne()
-        const feedback = deletionFeedback()
-        feedback.add(result)
-        const details = feedback.details(false)
         store.setStatus({
-          key: 'status.deletedOne',
-          params: { title: request.displayTitle },
-          ...(details.length > 0 ? { details } : {}),
+          key: 'trash.deleted', params: { count: result.sessionIds?.length ?? 1 }, details: result.warnings,
         })
-        refreshList()
-        leaveIfCurrent(request.sessionId)
       })
       .catch((reason) => {
         pending.current = false
         setDeleting(false)
         if (store.getSnapshot().deleteReq !== request) return
+        if (second) comparison.setConfirmation(null)
+        if (comparison.showIncomplete(reason)) return
         const cause = reason?.cause ?? reason
-        setOperationId(typeof reason?.operationId === 'string' ? reason.operationId : null)
+        const conflicts = trashConflictDetails(reason, t)
+        if (conflicts !== null) {
+          store.closeDeleteOne()
+          store.set({ trashRetry: { request, selection } })
+          store.fail({ key: 'trash.shared', details: conflicts })
+          return
+        }
+        if (cause?.code === 'session-backup/trash-list-changed') {
+          comparison.refresh()
+          setError({ sessionId: request.sessionId, message: t('trash.changed') })
+          return
+        }
         const activity = busyActivityOf(cause)
         if (activity !== null) {
           // Upgrade this dialog to the stop-first variant; the user confirms again.
@@ -3650,39 +5092,41 @@ function DeleteOneDialog({ open, t, actions }) {
         // actually happening instead.
         setError({
           sessionId: request.sessionId,
-          message: cause?.code === 'workspace/session-active' ? t('deleteOne.leaseBusy') : messageOf(reason),
-          operationId: reason?.operationId,
+          message: cause?.code === 'workspace/session-active' ? t('deleteOne.leaseBusy') : trashFailureMessage(reason, t),
         })
       })
   }
   const visibleError = error?.sessionId === request.sessionId ? error.message : null
-  const [descriptionBefore, descriptionAfter] = t('deleteOne.desc', { title: '{title}' }).split('{title}')
   return createElement(Modal, {
     open: open === true,
     onClose: close,
-    title: t(busy ? 'deleteOne.stopTitle' : 'deleteOne.title'),
-    description: createElement(Fragment, null,
-      descriptionBefore,
-      createElement('span', { className: 'dshsb-delete-title' }, request.displayTitle),
-      descriptionAfter,
-    ),
+    title: t(second?.confirmShared ? 'trash.conflictTitle' : second ? 'trash.confirmStep' : busy ? 'deleteOne.stopTitle' : 'deleteOne.title'),
+    description: t(comparison.data?.lossReview ? 'trash.lossDesc' : 'deleteOne.desc'),
+    className: comparison.expanded ? 'dshsb-trash-dialog dshsb-wide' : 'dshsb-trash-dialog',
+    contentClassName: 'dshsb-trash-content',
+    tone: busy || second?.confirmShared ? 'warning' : undefined,
     closeLabel: t('dialog.close'),
     footer: createElement(
       Fragment,
       null,
-      createElement(Button, { key: 'cancel', variant: 'outline', disabled: deleting, onClick: close, 'data-modal-autofocus': true, children: t('dialog.delete.cancel') }),
+      second ? null : createElement(TrashShortcut, { t, disabled: deleting }),
+      createElement(Button, { key: 'cancel', variant: 'outline', disabled: deleting, onClick: second ? () => comparison.setConfirmation(null) : close, 'data-modal-autofocus': true, children: t(second?.confirmShared ? 'trash.adjust' : second ? 'trash.back' : 'dialog.delete.cancel') }),
       createElement(Button, {
-        key: 'confirm',
-        variant: 'outline',
-        className: 'dshsb-danger',
-        disabled: deleting || backupManagerBusy(state),
-        onClick: confirm,
-        children: t(busy ? 'deleteOne.stopAction' : 'deleteOne.action'),
+        key: second?.confirmShared ? 'reviewed' : 'confirm',
+        variant: busy ? 'outline' : 'primary',
+        className: busy ? 'dshsb-danger' : undefined,
+        disabled: deleting || reviewing || backupManagerBusy(state),
+        onClick: event => { if (!(second && event?.detail > 1)) confirm() },
+        children: t(second?.confirmShared ? 'trash.moveAnyway' : second ? 'trash.confirmMove' : busy ? 'deleteOne.stopAction' : comparison.data?.lossReview ? 'trash.continueMove' : 'deleteOne.action'),
       }),
     ),
     children: createElement(
       Fragment,
       null,
+      deleting ? createElement('div', { className: 'dshsb-pending', role: 'status' }, t(busy ? 'deleteOne.pending' : 'trash.deleting')) : null,
+      visibleError !== null ? createElement('div', { className: 'dshsb-error', role: 'alert' }, visibleError) : null,
+      busy ? createElement('p', { className: 'dshsb-itemWarn' }, t('trash.stopHint')) : null,
+      createElement(TrashFileOptions, { t, selection, onChange: setSelection, disabled: deleting, comparison, title: request.displayTitle || request.sessionId }),
       busy
         ? createElement(
             'ul',
@@ -3692,9 +5136,6 @@ function DeleteOneDialog({ open, t, actions }) {
             ),
           )
         : null,
-      deleting ? createElement('div', { className: 'dshsb-pending', role: 'status' }, t('deleteOne.pending')) : null,
-      visibleError !== null ? createElement('div', { className: 'dshsb-error', role: 'alert' }, visibleError) : null,
-      operationId ? createElement('p', { className: 'dshsb-status' }, t('operations.failureId', { id: operationId })) : null,
     ),
   })
 }
@@ -3720,8 +5161,8 @@ function apply(ctx) {
   const actions = createActions()
   injectStyles()
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'session-backup: locale')
-  ctx.slots.inject('sidebar.session.row.leading', () =>
-    ctx.slots.register({ name: 'sidebar.session.row.leading', id: 'session-backup', order: 20, locale: NS }, RowSelectCheckbox),
+  ctx.slots.inject('sidebar.workspaces.session.row.action', () =>
+    ctx.slots.register({ name: 'sidebar.workspaces.session.row.action', id: 'session-backup', order: 20, locale: NS }, RowSelectCheckbox),
   )
   // Exactly one permanent-delete row on every version, without racing the
   // kernel's registration (list slots throw on a duplicate id at the same

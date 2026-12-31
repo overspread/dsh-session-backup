@@ -1,5 +1,5 @@
 /** Reference-aware collection of explicitly queued local upload objects. */
-import { constants, lstatSync, unlinkSync } from 'node:fs'
+import { constants, lstatSync } from 'node:fs'
 import { access, lstat, mkdir, open, readdir, realpath, rename, unlink } from 'node:fs/promises'
 import { createHash, randomBytes } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -140,6 +140,8 @@ export function attachmentRefs(value, target = new Map(), coverage) {
           const details = coverage.get(keyOf(entry)) ?? { bytes: new Set(), names: new Set() }
           details.bytes.add(entry.bytes)
           if (!image) details.names.add(item.name)
+          // A display label is never an alias or a path for filesystem access.
+          if (typeof item.name === 'string' && /^[^/\\\x00-\x1f\x7f]{1,255}$/u.test(item.name)) details.label ??= item.name
           coverage.set(keyOf(entry), details)
         }
       }
@@ -227,6 +229,7 @@ function mergeLogReferences(cached, refs, coverage) {
       const target = coverage.get(key) ?? { bytes: new Set(), names: new Set() }
       for (const bytes of details.bytes) target.bytes.add(bytes)
       for (const name of details.names) target.names.add(name)
+      target.label ??= details.label
       coverage.set(key, target)
     }
   }
@@ -278,7 +281,7 @@ async function scanLog(path, refs, stamps, coverage) {
     const cached = {
       identity: expected,
       entries: [...localRefs.values()].map(entry => ({ kind: entry.kind, sha256: entry.sha256, bytes: entry.bytes })),
-      coverage: [...localCoverage].map(([key, details]) => [key, { bytes: [...details.bytes], names: [...details.names] }]),
+      coverage: [...localCoverage].map(([key, details]) => [key, { bytes: [...details.bytes], names: [...details.names], label: details.label }]),
     }
     mergeLogReferences(cached, refs, coverage)
     logReferences.delete(path)
@@ -311,6 +314,23 @@ async function scanTree(home, root, refs, stamps, { optional = true, backupCandi
       else if (/^session.*\.jsonl(?:\.|$)/i.test(entry.name)) throw fail(`Unsupported session log encoding or generation retained: ${child}`)
     }
   }
+}
+
+/** Read upload identities from a single persisted session without consulting backup history. */
+export async function readSessionUploadReferences(home, sessionDirectory) {
+  const refs = new Map()
+  const stamps = new Map()
+  const coverage = new Map()
+  await scanTree(home, sessionDirectory, refs, stamps, { optional: false, coverage })
+  await unchanged(stamps)
+  const logStamp = createHash('sha256').update(JSON.stringify([...stamps].filter(([path]) => LOG.test(basename(path))).sort())).digest('hex')
+  for (const [key, entry] of refs) {
+    const details = coverage.get(key)
+    if (details.bytes.size !== 1) throw fail('Conflicting upload sizes in session log')
+    entry.label = details.label
+    entry.logStamp = logStamp
+  }
+  return refs
 }
 
 async function attachmentManifest(path, sessionId, stamps) {
@@ -617,6 +637,33 @@ async function objectFiles(home, entry) {
     }
   }
   return files
+}
+
+/** Trash can review a missing upload only when no managed copy survives. */
+export async function missingSessionUpload(home, id, entry) {
+  const root = join(home, 'attachments', 'v1')
+  await checkedPath(home, root)
+  const prefix = entry.sha256.slice(0, 2)
+  const path = join(root, entry.kind === 'image' ? 'objects' : 'file-objects', prefix, entry.sha256)
+  if (await checkedPath(home, dirname(path), true) && await infoOf(path) !== null) return null
+  const row = { category: 'attachments', id, path, name: entry.label, bytes: entry.bytes,
+    history: 'unavailable', reason: 'missing-upload', logStamp: entry.logStamp }
+  if (entry.kind === 'file') {
+    const aliases = join(root, 'files', prefix, entry.sha256)
+    if (await checkedPath(home, aliases, true)) {
+      if ((await readdir(aliases)).length) throw fail('A named upload copy still exists without its canonical object', 'ATTACHMENT_PARTIAL')
+      row.emptyAliases = aliases
+    } else row.absentAliases = aliases
+  }
+  return row
+}
+
+/** Verify the canonical object and all managed names of one upload. */
+export async function planSessionUpload(home, id, entry) {
+  const files = await objectFiles(home, entry)
+  const expected = join(home, 'attachments', 'v1', entry.kind === 'image' ? 'objects' : 'file-objects', entry.sha256.slice(0, 2), entry.sha256)
+  if (files[0]?.path !== expected) throw fail('Missing canonical upload object: ' + expected)
+  return files.map(({ path, info }) => ({ id, path, info })).sort((a, b) => a.path.localeCompare(b.path))
 }
 
 /** Inspect only a journaled family, retaining individually safe paths on failure. */
@@ -982,7 +1029,7 @@ export class AttachmentCleanupStore {
         }
         for (const file of files.slice().reverse()) {
           if (typeof this.trashItem === 'function') await this.trashItem(file.path, { expected: file.info })
-          else unlinkSync(file.path)
+          else throw fail('Trash adapter unavailable. Upload retained.', 'ATTACHMENTS_TRASH_UNAVAILABLE')
           removedPaths.push(file.path)
         }
         familyComplete = true
